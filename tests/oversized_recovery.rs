@@ -283,3 +283,34 @@ fn oversized_v3_uses_effective_phase_and_rejects_corruption_after_preview() {
         assert_eq!(marker_snapshot(&marker), original_marker);
     }
 }
+
+#[test]
+fn recovery_descriptions_do_not_control_the_terminal() {
+    let case = RecoveryCase::new();
+    for (remote, state) in [(false, &case.state), (true, &case.remote_state)] {
+        let marker = marker_path(state);
+        let contents = "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 1\n\
+                        operation-count: 1\nunstaged-operation-count: 0\n\
+                        committed-operation: add-file bad\x1b[2J\x07name\n";
+        fs::write(&marker, contents).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+
+        for clear in [false, true] {
+            let output = case.recover(remote, clear);
+            assert_success(&output);
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                text.lines()
+                    .any(|line| line == r"committed-operation: add-file bad\u{1b}[2J\u{7}name"),
+                "{:?}",
+                text
+            );
+            assert!(
+                !text.contains(|c: char| c.is_control() && c != '\n'),
+                "{:?}",
+                text
+            );
+        }
+        assert!(!marker.exists());
+    }
+}

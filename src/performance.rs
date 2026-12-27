@@ -195,26 +195,31 @@ pub struct DetailTransferStats {
     pub max_batch_payload_bytes: u64,
 }
 
+/// Some of the counted lengths are what the other side claims, not what it sent.
+fn add(counter: &mut u64, value: u64) {
+    *counter = counter.saturating_add(value);
+}
+
 impl DetailTransferStats {
     pub fn record_file_byte_chunk(&mut self, len: u64) {
-        self.batches += 1;
-        self.frames += 1;
-        self.file_byte_frames += 1;
-        self.file_bytes += len;
-        self.message_payload_bytes += len;
-        self.reconstructed_bytes += len;
+        add(&mut self.batches, 1);
+        add(&mut self.frames, 1);
+        add(&mut self.file_byte_frames, 1);
+        add(&mut self.file_bytes, len);
+        add(&mut self.message_payload_bytes, len);
+        add(&mut self.reconstructed_bytes, len);
         self.max_batch_frames = self.max_batch_frames.max(1);
         self.max_batch_payload_bytes = self.max_batch_payload_bytes.max(len);
     }
 
     pub fn record_batch(&mut self, frames: &[DetailFrame]) {
-        self.batches += 1;
+        add(&mut self.batches, 1);
         if frames.is_empty() {
-            self.empty_batches += 1;
+            add(&mut self.empty_batches, 1);
             return;
         }
 
-        self.frames += frames.len() as u64;
+        add(&mut self.frames, frames.len() as u64);
         self.max_batch_frames = self.max_batch_frames.max(frames.len() as u64);
         let mut batch_payload_bytes = 0;
 
@@ -222,24 +227,24 @@ impl DetailTransferStats {
             match &frame.payload {
                 DetailPayload::FileBytes(bytes) => {
                     let len = bytes.len() as u64;
-                    self.file_byte_frames += 1;
-                    self.file_bytes += len;
-                    self.message_payload_bytes += len;
-                    self.reconstructed_bytes += len;
-                    batch_payload_bytes += len;
+                    add(&mut self.file_byte_frames, 1);
+                    add(&mut self.file_bytes, len);
+                    add(&mut self.message_payload_bytes, len);
+                    add(&mut self.reconstructed_bytes, len);
+                    add(&mut batch_payload_bytes, len);
                 }
                 DetailPayload::DiffBytes(bytes) => {
                     let len = bytes.len() as u64;
-                    self.diff_literal_frames += 1;
-                    self.diff_literal_bytes += len;
-                    self.message_payload_bytes += len;
-                    self.reconstructed_bytes += len;
-                    batch_payload_bytes += len;
+                    add(&mut self.diff_literal_frames, 1);
+                    add(&mut self.diff_literal_bytes, len);
+                    add(&mut self.message_payload_bytes, len);
+                    add(&mut self.reconstructed_bytes, len);
+                    add(&mut batch_payload_bytes, len);
                 }
                 DetailPayload::DiffCopy { len, .. } => {
-                    self.diff_copy_frames += 1;
-                    self.diff_copy_bytes += *len;
-                    self.reconstructed_bytes += *len;
+                    add(&mut self.diff_copy_frames, 1);
+                    add(&mut self.diff_copy_bytes, *len);
+                    add(&mut self.reconstructed_bytes, *len);
                 }
                 DetailPayload::FileBegin
                 | DetailPayload::FileEnd
@@ -286,5 +291,23 @@ mod tests {
 
         assert_eq!(profile.phases.len(), 1);
         assert_eq!(profile.phases[0].ms, 1);
+    }
+
+    #[test]
+    fn claimed_lengths_do_not_overflow_the_counters() {
+        let copy = DetailFrame {
+            action_index: 0,
+            payload: DetailPayload::DiffCopy {
+                offset: u64::MAX,
+                len: u64::MAX,
+            },
+        };
+        let mut stats = DetailTransferStats::default();
+        stats.record_batch(&[copy.clone(), copy]);
+        stats.record_file_byte_chunk(1);
+
+        assert_eq!(stats.diff_copy_bytes, u64::MAX);
+        assert_eq!(stats.reconstructed_bytes, u64::MAX);
+        assert_eq!((stats.diff_copy_frames, stats.file_bytes), (2, 1));
     }
 }

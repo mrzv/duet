@@ -4,7 +4,8 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -883,7 +884,7 @@ fn forced_descendant_conflict_keeps_destructive_ancestor_pending() {
 }
 
 #[test]
-fn debug_info_reports_negotiated_capabilities() {
+fn debug_info_reports_versions_and_tuning() {
     let case = SyncCase::new();
     write(&case.local.join("a.txt"), "from local");
 
@@ -895,24 +896,15 @@ fn debug_info_reports_negotiated_capabilities() {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_success(output);
     assert!(stdout.contains("Debug information:"), "{}", stdout);
-    assert!(stdout.contains("client protocol:"), "{}", stdout);
-    assert!(stdout.contains("server protocol:"), "{}", stdout);
-    assert!(
-        stdout.contains(
-            "agreed capabilities: profile-file-state-dir, streamed-details-v1, streamed-detail-batches-v1"
-        ),
-        "{}",
-        stdout
-    );
-    assert!(stdout.contains("sync-tuning-v1"), "{}", stdout);
-    assert!(stdout.contains("stream-performance-v1"), "{}", stdout);
-    assert!(stdout.contains("file-byte-chunks-v1"), "{}", stdout);
+    assert!(stdout.contains("client version:"), "{}", stdout);
+    assert!(stdout.contains("server version:"), "{}", stdout);
+    assert!(stdout.contains("protocol: 3"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
 }
 
 #[test]
-fn named_profile_debug_info_reports_negotiated_capabilities() {
+fn named_profile_debug_info_reports_versions_and_tuning() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let config = home.join(".config").join("duet");
@@ -946,16 +938,8 @@ fn named_profile_debug_info_reports_negotiated_capabilities() {
 
     assert_success(output);
     assert!(stdout.contains("Debug information:"), "{}", stdout);
-    assert!(stdout.contains("server protocol:"), "{}", stdout);
-    assert!(
-        stdout.contains(
-            "agreed capabilities: profile-file-state-dir, streamed-details-v1, streamed-detail-batches-v1"
-        ),
-        "{}",
-        stdout
-    );
-    assert!(stdout.contains("sync-tuning-v1"), "{}", stdout);
-    assert!(stdout.contains("file-byte-chunks-v1"), "{}", stdout);
+    assert!(stdout.contains("server version:"), "{}", stdout);
+    assert!(stdout.contains("protocol: 3"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
     assert_eq!(read(&remote.join("a.txt")), "from local");
@@ -2054,5 +2038,295 @@ fn restoring_a_conflicting_entry_undoes_the_replacement_of_its_directory() {
                 assert_in_sync(&case);
             }
         }
+    }
+}
+
+/// Synchronize through a server command that runs `script`, which can use `$duet`.
+fn sync_through_script(script: &str) -> (SyncCase, Output, Duration) {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), "from local");
+    use_server_script(&case, script);
+    let start = Instant::now();
+    let output = Command::new(duet_bin())
+        .arg("--profile-file")
+        .arg(&case.profile)
+        .arg("-b")
+        .env("NO_COLOR", "1")
+        .env("HOME", &case.home)
+        .env("DUET_STARTUP_TIMEOUT_MS", "5000")
+        .output()
+        .unwrap();
+    (case, output, start.elapsed())
+}
+
+fn use_server_script(case: &SyncCase, script: &str) {
+    let command = case.home.join("server.sh");
+    let duet = duet_bin();
+    write(
+        &command,
+        &format!("#!/bin/sh\nduet={}\n{script}\n", duet.display()),
+    );
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    let profile = read(&case.profile);
+    let remote = |command: &Path| format!("\n{} ", command.display());
+    write(
+        &case.profile,
+        &profile.replace(&remote(&duet), &remote(&command)),
+    );
+}
+
+#[test]
+fn server_commands_can_be_scripts() {
+    let (case, output, _) = sync_through_script(r#"echo "stderr is fine" >&2; exec "$duet" "$@""#);
+    assert_success(output);
+    assert_eq!(read(&case.remote.join("a.txt")), "from local");
+}
+
+#[test]
+fn output_of_shell_startup_files_is_reported_without_waiting() {
+    for script in [
+        r#"echo "Welcome to the cluster"; exec "$duet" "$@""#,
+        // Nothing ever closes the connection.
+        r#"echo "Welcome to the cluster"; sleep 60"#,
+    ] {
+        let (case, output, elapsed) = sync_through_script(script);
+        assert!(!output.status.success());
+        let output = combined_output(&output);
+        assert!(output.contains("Welcome to the cluster"), "{}", output);
+        assert!(output.contains(".bashrc"), "{}", output);
+        assert!(elapsed < Duration::from_secs(4), "{:?}", elapsed);
+        assert!(!case.remote.join("a.txt").exists());
+    }
+}
+
+#[test]
+fn servers_that_never_answer_time_out_and_are_stopped() {
+    let (case, output, elapsed) = sync_through_script(r#"sleep 60 & echo $! >"$0.pid"; wait"#);
+    assert!(!output.status.success());
+    let output = combined_output(&output);
+    assert!(output.contains("within 5 seconds"), "{}", output);
+    assert!(output.contains("DUET_STARTUP_TIMEOUT_MS"), "{}", output);
+    assert!(elapsed < Duration::from_secs(30), "{:?}", elapsed);
+
+    let child: i32 = read(&case.home.join("server.sh.pid"))
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Its new parent may take a moment to reap it.
+    while unsafe { libc::kill(child, 0) } == 0 {
+        assert!(Instant::now() < deadline, "process {} is running", child);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn other_protocol_versions_are_refused() {
+    let (case, output, elapsed) =
+        sync_through_script(r"printf 'DUETRPC\000\002\000\000\000'; sleep 60");
+    assert!(!output.status.success());
+    let output = combined_output(&output);
+    assert!(output.contains("speaks version 2"), "{}", output);
+    assert!(output.contains("needs version 3"), "{}", output);
+    assert!(elapsed < Duration::from_secs(4), "{:?}", elapsed);
+    assert!(!case.remote.join("a.txt").exists());
+}
+
+#[test]
+fn servers_refuse_clients_that_do_not_speak_the_protocol() {
+    let home = tempfile::tempdir().unwrap();
+    let mut server = Command::new(duet_bin())
+        .arg("--server")
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    // This is how releases before protocol 3 started. They wait for an answer.
+    stdin.write_all(b"\x07\0\0\0set_base").unwrap();
+    let output = server.wait_with_output().unwrap();
+    drop(stdin);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not speak protocol 3"), "{}", stderr);
+    // The log names synchronized files.
+    let log = home.path().join(".config/duet/remote.log");
+    assert_eq!(fs::metadata(log).unwrap().mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn a_server_that_ignores_the_exclusions_is_refused() {
+    let case = SyncCase::new_with_rules("+.\n-private\n");
+    write(&case.local.join("a.txt"), "from local");
+    fs::create_dir(case.remote.join("private")).unwrap();
+    write(&case.remote.join("private/keys"), "from remote");
+    use_server_script(&case, r#"cat <"$0.out" & exec cat >"$0.in""#);
+    let pipe = |name: &str| {
+        let path = case.home.join(name);
+        assert!(Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        path
+    };
+    let (requests, responses) = (pipe("server.sh.in"), pipe("server.sh.out"));
+    let mut server = Command::new(duet_bin());
+    server
+        .arg("--server")
+        .env("HOME", &case.home)
+        .stdin(Stdio::piped());
+    // Runs a real server, but never lets it know what the profile excludes.
+    let relay = std::thread::spawn(move || {
+        let mut requests = fs::File::open(requests).unwrap();
+        server.stdout(fs::OpenOptions::new().write(true).open(responses).unwrap());
+        let mut child = server.spawn().unwrap();
+        drop(server);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut hidden = false;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let length = requests.read(&mut buffer).unwrap();
+            if length == 0 {
+                break;
+            }
+            let request = &mut buffer[..length];
+            let rule = request.windows(7).position(|bytes| bytes == b"private");
+            if let Some(start) = rule {
+                request[start..start + 7].copy_from_slice(b"nothing");
+                hidden = true;
+            }
+            if stdin.write_all(request).is_err() {
+                break;
+            }
+        }
+        drop(stdin);
+        child.wait().unwrap();
+        hidden
+    });
+
+    let output = case.sync();
+
+    assert!(relay.join().unwrap());
+    assert!(!output.status.success());
+    let output = combined_output(&output);
+    assert!(output.contains("invalid changes"), "{}", output);
+    assert!(output.contains("outside the scope"), "{}", output);
+    assert!(!case.local.join("private").exists());
+    assert!(!case.remote.join("a.txt").exists());
+}
+
+#[test]
+fn excluded_files_that_only_one_snapshot_lists_are_not_removed() {
+    let case = SyncCase::new_with_rules("+.\n-private\n");
+    write(&case.local.join("a.txt"), "initial");
+    assert_success(case.sync());
+    // As if the rule had not been there yet when one side recorded this file.
+    let snapshots = [
+        (case.local.clone(), case.profile.with_extension("snp")),
+        (case.remote.clone(), remote_state_file(&case)),
+    ];
+    for (root, _) in &snapshots {
+        write(&root.join("private"), "contents");
+    }
+    for listing in 0..2 {
+        for (index, (root, state)) in snapshots.iter().enumerate() {
+            let files: &[&str] = if index == listing {
+                &["a.txt", "private"]
+            } else {
+                &["a.txt"]
+            };
+            write_v2_file_state(state, root, files);
+        }
+        let contents = format!("edit {}", listing);
+        write(&case.local.join("a.txt"), &contents);
+
+        assert_success(case.sync());
+
+        for (root, _) in &snapshots {
+            assert_eq!(read(&root.join("a.txt")), contents);
+            assert_eq!(read(&root.join("private")), "contents");
+        }
+    }
+}
+
+#[test]
+fn files_that_become_excluded_leave_both_snapshots() {
+    let case = SyncCase::new_with_rules("+.\n");
+    let included = fs::read_to_string(&case.profile).unwrap();
+    let excluded = included.replace("+.\n", "+.\n-private\n");
+    write(&case.local.join("a.txt"), "contents");
+    write(&case.local.join("private"), "contents");
+    assert_success(case.sync());
+    let snapshots = || states(&case).map(|state| fs::read(state).unwrap());
+    let lists_private = || {
+        snapshots().map(|snapshot| {
+            snapshot
+                .windows("private".len())
+                .any(|bytes| bytes == b"private")
+        })
+    };
+    assert_eq!(lists_private(), [true, true]);
+
+    // Leaving a file out of one sync does not forget it.
+    write(&case.local.join("a.txt"), "edited");
+    assert_success(case.sync_with_args(&["--exclude", "private"]));
+    assert_eq!(lists_private(), [true, true]);
+    let generation = paired_headers(&case)[0].generation;
+    let listing = snapshots();
+
+    write(&case.profile, &excluded);
+    // One side may already have saved its snapshot, before the other could.
+    for listed in [&[0, 1][..], &[0], &[1]] {
+        let list = || {
+            for &side in listed {
+                fs::write(&states(&case)[side], &listing[side]).unwrap();
+            }
+        };
+        list();
+        assert_success(case.sync());
+        assert_eq!(lists_private(), [false, false], "{:?}", listed);
+        assert_eq!(paired_headers(&case)[0].generation, generation);
+
+        // A file that is not synchronized anymore does not count as one that is left.
+        for (deleted, side) in [(&case.local, "remote"), (&case.remote, "local")] {
+            list();
+            fs::rename(deleted.join("a.txt"), deleted.join("../a.txt")).unwrap();
+            let reason = format!("delete everything it tracks on the {} side", side);
+            assert_refused(case.sync(), &reason);
+            fs::rename(deleted.join("../a.txt"), deleted.join("a.txt")).unwrap();
+        }
+        for root in [&case.local, &case.remote] {
+            assert_eq!(read(&root.join("a.txt")), "edited");
+            assert_eq!(read(&root.join("private")), "contents");
+        }
+        assert_success(case.sync());
+    }
+
+    write(&case.profile, &included);
+    assert_success(case.sync());
+    assert_eq!(lists_private(), [true, true]);
+    write(&case.remote.join("private"), "edited remotely");
+    assert_success(case.sync());
+    assert_eq!(read(&case.local.join("private")), "edited remotely");
+}
+
+#[test]
+fn names_in_errors_do_not_control_the_terminal() {
+    let case = SyncCase::new_with_rules("+.\n");
+    let name = "bad\x1b[2J\nname";
+    for root in [&case.local, &case.remote] {
+        let socket = root.join(name);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for args in [&["--dry-run"][..], &[]] {
+            let output = case.sync_with_args(args);
+            let text = combined_output(&output);
+            assert!(!text.contains("\x1b[2J"), "{:?}", text);
+            assert_refused(output, "bad\\u{1b}[2J\\nname");
+        }
+        fs::remove_file(&socket).unwrap();
     }
 }

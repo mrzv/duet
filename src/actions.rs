@@ -1,5 +1,6 @@
-use super::scan::change::{same, same_strong, Change, LegacyChange};
+use super::scan::change::{same, Change};
 use super::scan::DirEntryWithMeta as Entry;
+use super::sync_error::{display_path, escape_control_chars};
 use colored::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -17,58 +18,6 @@ pub enum Action {
 
 pub type Actions = Vec<Action>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum LegacyAction {
-    Local(LegacyChange),
-    Remote(LegacyChange),
-    Conflict(LegacyChange, LegacyChange),
-    ResolvedLocal((LegacyChange, LegacyChange), LegacyChange),
-    ResolvedRemote((LegacyChange, LegacyChange), LegacyChange),
-    Identical(LegacyChange, LegacyChange),
-}
-
-pub type LegacyActions = Vec<LegacyAction>;
-
-impl From<LegacyAction> for Action {
-    fn from(action: LegacyAction) -> Self {
-        match action {
-            LegacyAction::Local(c) => Self::Local(c.into()),
-            LegacyAction::Remote(c) => Self::Remote(c.into()),
-            LegacyAction::Conflict(a, b) => Self::Conflict(a.into(), b.into()),
-            LegacyAction::ResolvedLocal((a, b), c) => {
-                Self::ResolvedLocal((a.into(), b.into()), c.into())
-            }
-            LegacyAction::ResolvedRemote((a, b), c) => {
-                Self::ResolvedRemote((a.into(), b.into()), c.into())
-            }
-            LegacyAction::Identical(a, b) => Self::Identical(a.into(), b.into()),
-        }
-    }
-}
-
-impl From<Action> for LegacyAction {
-    fn from(action: Action) -> Self {
-        match action {
-            Action::Local(c) => Self::Local(c.into()),
-            Action::Remote(c) => Self::Remote(c.into()),
-            Action::Conflict(a, b) => Self::Conflict(a.into(), b.into()),
-            Action::ResolvedLocal((a, b), c) => Self::ResolvedLocal((a.into(), b.into()), c.into()),
-            Action::ResolvedRemote((a, b), c) => {
-                Self::ResolvedRemote((a.into(), b.into()), c.into())
-            }
-            Action::Identical(a, b) => Self::Identical(a.into(), b.into()),
-        }
-    }
-}
-
-pub fn from_legacy(actions: LegacyActions) -> Actions {
-    actions.into_iter().map(Into::into).collect()
-}
-
-pub fn to_legacy(actions: Actions) -> LegacyActions {
-    actions.into_iter().map(Into::into).collect()
-}
-
 impl Action {
     pub fn create(loc: Option<&Change>, roc: Option<&Change>) -> Option<Action> {
         match (loc, roc) {
@@ -76,21 +25,6 @@ impl Action {
             (None, Some(rc)) => Some(Action::Local(rc.clone())),
             (Some(lc), Some(rc)) => {
                 if same(lc, rc) {
-                    Some(Action::Identical(lc.clone(), rc.clone()))
-                } else {
-                    Some(Action::Conflict(lc.clone(), rc.clone()))
-                }
-            }
-            (None, None) => None,
-        }
-    }
-
-    pub fn create_strong(loc: Option<&Change>, roc: Option<&Change>) -> Option<Action> {
-        match (loc, roc) {
-            (Some(lc), None) => Some(Action::Remote(lc.clone())),
-            (None, Some(rc)) => Some(Action::Local(rc.clone())),
-            (Some(lc), Some(rc)) => {
-                if same_strong(lc, rc) {
                     Some(Action::Identical(lc.clone(), rc.clone()))
                 } else {
                     Some(Action::Conflict(lc.clone(), rc.clone()))
@@ -196,19 +130,7 @@ fn abbreviate_hex_components(path: &PathBuf) -> PathBuf {
 }
 
 pub(crate) fn show_path(p: &PathBuf) -> String {
-    escape_control_chars(&abbreviate_hex_components(p).display().to_string())
-}
-
-fn escape_control_chars(value: &str) -> String {
-    let mut escaped = String::new();
-    for c in value.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
+    display_path(&abbreviate_hex_components(p))
 }
 
 impl Action {
@@ -260,6 +182,27 @@ mod tests {
         assert!(!shown.contains('\n'));
         assert!(shown.contains("\\u{1b}"));
         assert!(shown.contains("\\n"));
+    }
+
+    #[test]
+    fn symlink_targets_are_shown_without_control_characters() {
+        let link = |target: &str| Entry::test_symlink(PathBuf::from("link"), PathBuf::from(target));
+        let evil = link("bad\x1b[2J\ntarget");
+        let shown = [
+            Action::Local(Change::Added(evil.clone())),
+            Action::Remote(Change::Removed(evil.clone())),
+            Action::Local(Change::Modified(link("old"), evil.clone())),
+            Action::Conflict(
+                Change::Modified(evil.clone(), link("new")),
+                Change::Modified(link("old"), evil),
+            ),
+        ];
+        for action in shown {
+            let shown = details(&action);
+            assert!(!shown.contains("\x1b[2J"), "{:?}", shown);
+            assert!(!shown.contains("\ntarget"), "{:?}", shown);
+            assert!(shown.contains("bad\\u{1b}[2J\\ntarget"), "{:?}", shown);
+        }
     }
 
     #[test]
@@ -355,10 +298,7 @@ fn show_meta(e: &Entry, before: &Entry) -> String {
         format!(
             "{} -> {}",
             highlight(show_mtime(e), e.mtime() != before.mtime()),
-            highlight(
-                e.target().as_ref().unwrap().display().to_string(),
-                !e.same_target(before)
-            )
+            highlight(show_target(e), !e.same_target(before))
         )
     } else if e.is_dir() {
         format!(
@@ -375,6 +315,14 @@ fn show_meta(e: &Entry, before: &Entry) -> String {
             highlight(show_checksum(e), e.checksum() != before.checksum())
         )
     }
+}
+
+fn show_target(e: &Entry) -> String {
+    let target = e
+        .target()
+        .as_ref()
+        .map(|target| target.display().to_string());
+    escape_control_chars(&target.unwrap_or_default())
 }
 
 fn show_mtime(e: &Entry) -> String {

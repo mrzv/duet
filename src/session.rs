@@ -10,6 +10,7 @@ use color_eyre::eyre::{eyre, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
+use crate::root::SyncRoot;
 use crate::scan::{Change, DirEntryWithMeta};
 use crate::state::{self, SnapshotHeader, SnapshotSummary};
 use crate::{sync, utils};
@@ -98,9 +99,10 @@ fn lock_path(state: &Path) -> Result<PathBuf> {
     Ok(state.with_file_name(lock))
 }
 
-/// Resolve symlinks in a sync root, so that the rest of the sync works with a real
-/// directory and the snapshot records which one it describes.
-pub fn resolve_root(base: &Path) -> Result<PathBuf> {
+/// Resolve symlinks in a sync root, so that the snapshot records which directory it
+/// describes, and open it. Everything until the end of the sync uses this handle, even
+/// if something else takes the place of the directory.
+pub fn open_root(base: &Path) -> Result<SyncRoot> {
     let root = base
         .canonicalize()
         .wrap_err_with(|| format!("unable to resolve sync root {}", base.display()))?;
@@ -111,7 +113,7 @@ pub fn resolve_root(base: &Path) -> Result<PathBuf> {
         // Snapshots cannot store it, which would only surface after applying.
         return Err(eyre!("sync root {} is not valid UTF-8", root.display()));
     }
-    Ok(root)
+    SyncRoot::open_resolved(&root, base)
 }
 
 /// What one side found when it opened its state, before scanning anything.
@@ -124,10 +126,10 @@ pub struct StateSession {
 
 impl StateSession {
     /// Check everything that must hold before `root` is scanned.
-    pub fn open(state: &Path, root: &Path, mountpoints: &[PathBuf]) -> Result<Self> {
+    pub fn open(state: &Path, root: &SyncRoot, mountpoints: &[PathBuf]) -> Result<Self> {
         check_mountpoints(root, mountpoints)?;
         Ok(Self {
-            canonical_root: root.to_path_buf(),
+            canonical_root: root.path().to_path_buf(),
             snapshot: state::load_summary(state)?,
         })
     }
@@ -163,19 +165,19 @@ impl StateSession {
     }
 }
 
-fn check_mountpoints(root: &Path, mountpoints: &[PathBuf]) -> Result<()> {
+fn check_mountpoints(root: &SyncRoot, mountpoints: &[PathBuf]) -> Result<()> {
     for mountpoint in mountpoints {
         sync::validate_scan_path(mountpoint)?;
-        let path = root.join(mountpoint);
-        if !path
-            .try_exists()
+        let path = root.path().join(mountpoint);
+        if !root
+            .relative_path_exists(mountpoint)
             .wrap_err_with(|| format!("unable to check mountpoint {}", path.display()))?
         {
             return Err(eyre!(
                 "required mountpoint {} is missing; refusing to scan {}, because a filesystem \
                  may not be mounted",
                 path.display(),
-                root.display()
+                root.path().display()
             ));
         }
     }
@@ -238,11 +240,14 @@ impl PairGeneration {
     }
 
     /// The generation of a snapshot saved after committing changes.
-    pub fn next(&self) -> Self {
-        Self {
+    pub fn next(&self) -> Result<Self> {
+        let generation = self.generation.checked_add(1).ok_or_else(|| {
+            eyre!("the snapshots are at the last possible generation. Remove both to start over")
+        })?;
+        Ok(Self {
             pair_id: self.pair_id.clone(),
-            generation: self.generation + 1,
-        }
+            generation,
+        })
     }
 
     /// The generation of a snapshot saved without any changes. Only a pair that was
@@ -434,7 +439,9 @@ mod tests {
 
         let pair = agree(&saved, &saved).unwrap();
         assert_eq!((pair.pair_id.as_str(), pair.generation), ("a", 3));
-        assert_eq!(pair.next().generation, 4);
+        assert_eq!(pair.next().unwrap().generation, 4);
+        let last = session(Some(("a", u64::MAX)));
+        assert!(agree(&last, &last).unwrap().next().is_err());
         assert_eq!(pair.unchanged(), pair);
         assert!(pair.is_recorded_by(&saved));
 
@@ -447,7 +454,7 @@ mod tests {
 
         let new = agree(&missing(), &missing()).unwrap();
         assert_eq!((new.pair_id.len(), new.generation), (32, 0));
-        assert_eq!(new.next().generation, 1);
+        assert_eq!(new.next().unwrap().generation, 1);
         assert_eq!(new.unchanged().generation, 1);
 
         assert!(agree(&saved, &session(Some(("b", 3)))).is_err());
@@ -528,5 +535,38 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn roots_notice_changes_of_the_configured_and_the_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().canonicalize().unwrap().join(name);
+        let link = |target: &str| {
+            let _ = std::fs::remove_file(path("link"));
+            std::os::unix::fs::symlink(path(target), path("link")).unwrap();
+        };
+        for name in ["first", "second"] {
+            std::fs::create_dir(path(name)).unwrap();
+        }
+        link("first");
+        let root = open_root(&path("link")).unwrap();
+        assert_eq!(root.path(), path("first"));
+        root.verify_in_place().unwrap();
+        let assert_replaced = |name: &str| {
+            let error = root.verify_in_place().unwrap_err().to_string();
+            let expected = format!("{} was replaced during the sync", path(name).display());
+            assert!(error.contains(&expected), "{}", error);
+        };
+
+        link("second");
+        assert_replaced("link");
+        link("first");
+        root.verify_in_place().unwrap();
+
+        // The link follows the directory, but the recorded path no longer names it.
+        std::fs::rename(path("first"), path("moved")).unwrap();
+        std::fs::create_dir(path("first")).unwrap();
+        link("moved");
+        assert_replaced("first");
     }
 }

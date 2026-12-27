@@ -2,12 +2,11 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr};
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +61,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use log;
 
 use crate::profile::Ignore;
+use crate::root::{directory_names, fstatat_nofollow, readlinkat, SyncRoot};
+use crate::sync_error::display_path;
 use regex::Regex;
 pub type Regexes = Vec<Regex>;
 fn is_match(regexes: &Regexes, p: &Path) -> bool {
@@ -75,6 +76,54 @@ fn is_match(regexes: &Regexes, p: &Path) -> bool {
         }
     }
     false
+}
+
+fn compile_ignore(ignore: &Ignore) -> Result<Regexes> {
+    ignore
+        .iter()
+        .map(|pattern| {
+            fnmatch_regex::glob_to_regex(pattern)
+                .wrap_err_with(|| format!("invalid ignore pattern {pattern}"))
+        })
+        .collect()
+}
+
+/// Decides which paths a scan with the same arguments can report.
+pub(crate) struct ScanFilter {
+    scope: ScanScope,
+    locations: Locations,
+    ignore: Regexes,
+}
+
+impl ScanFilter {
+    pub(crate) fn new(scope: &ScanScope, locations: &Locations, ignore: &Ignore) -> Result<Self> {
+        Ok(Self {
+            scope: scope.clone(),
+            locations: location::canonicalize(locations),
+            ignore: compile_ignore(ignore)?,
+        })
+    }
+
+    pub(crate) fn reports(&self, path: &Path) -> bool {
+        // Scans do not descend into anything they ignore, and skip Duet's own files.
+        self.scope.selected(path)
+            && !path.as_os_str().is_empty()
+            && !is_internal_path(path)
+            && !path
+                .ancestors()
+                .any(|ancestor| is_match(&self.ignore, ancestor))
+            && self.is_included(path)
+    }
+
+    /// The rule for the nearest ancestor applies. Like a scan, start with the first one.
+    fn is_included(&self, path: &Path) -> bool {
+        self.locations
+            .iter()
+            .filter(|location| path.starts_with(location.path()))
+            .max_by_key(|location| location.path().components().count())
+            .or_else(|| self.locations.first())
+            .map_or(false, Location::is_include)
+    }
 }
 
 /// Prefixes of the staging and pruning paths Duet creates inside a sync root.
@@ -169,8 +218,9 @@ pub struct DirEntryWithMeta {
     // TODO: uid and gid
 }
 
-/// Exact pre-digest entry layout used by headerless V1 snapshots and legacy RPCs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Exact entry layout of the headerless V1 snapshots, which had no digests.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct LegacyEntry {
     path: PathBuf,
     size: u64,
@@ -234,24 +284,19 @@ impl From<LegacyEntry> for DirEntryWithMeta {
     }
 }
 
-impl From<DirEntryWithMeta> for LegacyEntry {
-    fn from(entry: DirEntryWithMeta) -> Self {
+#[cfg(test)]
+impl From<&DirEntryWithMeta> for LegacyEntry {
+    fn from(entry: &DirEntryWithMeta) -> Self {
         Self {
-            path: entry.path,
+            path: entry.path.clone(),
             size: entry.size,
             mtime: entry.mtime,
             ino: entry.ino,
             mode: entry.mode,
-            target: entry.target,
+            target: entry.target.clone(),
             is_dir: entry.is_dir,
             checksum: entry.checksum,
         }
-    }
-}
-
-impl From<&DirEntryWithMeta> for LegacyEntry {
-    fn from(entry: &DirEntryWithMeta) -> Self {
-        entry.clone().into()
     }
 }
 
@@ -330,6 +375,11 @@ impl DirEntryWithMeta {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_is_dir(&mut self) {
+        self.is_dir = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_symlink(path: PathBuf, target: PathBuf) -> Self {
         Self::test_symlink_with_mode(path, target, 0o120777)
     }
@@ -391,24 +441,15 @@ impl DirEntryWithMeta {
                 return self.size == other.size && left == right;
             }
         }
-        // Released peers use exactly these fields, and both sides must agree on
-        // which files need a signature. See `mark_contents_changed`.
-        self.same_coarse_identity(other)
+        // Baselines from V1 snapshots have no digest, but an edit that left the identity
+        // alone still shows in the checksum.
+        self.same_coarse_identity(other) && self.checksum == other.checksum
     }
 
     /// Compare symlink targets byte for byte. `Path` equality ignores trailing
     /// separators and `.` components, which are significant in a target.
     pub(crate) fn same_target(&self, other: &Self) -> bool {
         self.target.as_deref().map(Path::as_os_str) == other.target.as_deref().map(Path::as_os_str)
-    }
-
-    /// Make `same_contents` report a content change to every peer, even without
-    /// digests and when size, whole-second mtime, and inode all match. `self` is
-    /// the baseline of a change, whose inode is not used for anything else.
-    pub(crate) fn mark_contents_changed(&mut self, new: &Self) {
-        if self.same_coarse_identity(new) {
-            self.ino = new.ino.wrapping_add(1);
-        }
     }
 
     /// Record that this entry's timestamps no longer prove its contents unchanged,
@@ -432,7 +473,7 @@ impl DirEntryWithMeta {
     }
 
     /// Whether the entry recorded sub-second mtime and ctime. Entries decoded from
-    /// V1 and V2 snapshots or legacy RPCs did not.
+    /// V1 and V2 snapshots did not.
     pub(crate) fn has_precise_identity(&self) -> bool {
         self.mtime_nsec != UNKNOWN_NSEC && self.ctime_nsec != UNKNOWN_NSEC
     }
@@ -502,10 +543,6 @@ impl DirEntryWithMeta {
         self.digest = old.digest;
     }
 
-    pub(crate) fn clear_digest(&mut self) {
-        self.digest = None;
-    }
-
     #[cfg(test)]
     pub(crate) fn set_digest(&mut self, digest: Option<ContentDigest>) {
         self.digest = digest;
@@ -556,7 +593,7 @@ impl DirEntryWithMeta {
 
     pub(crate) fn compute_content_hashes<F>(
         &mut self,
-        base: &Path,
+        root: &SyncRoot,
         buffer_size: usize,
         cancelled: F,
     ) -> Result<()>
@@ -568,11 +605,12 @@ impl DirEntryWithMeta {
         }
         assert!(buffer_size > 0, "hash buffer size must be nonzero");
 
-        let filename = base.join(&self.path);
+        let filename = root.path().join(&self.path);
         log::trace!("Computing checksum for {}", filename.display());
 
         use adler32::RollingAdler32;
-        let mut file = open_hash_source(base, &self.path)
+        let mut file = root
+            .open_file(&filename)
             .wrap_err_with(|| format!("unable to open {} for checksum", filename.display()))?;
         let before = file
             .metadata()
@@ -628,44 +666,6 @@ impl DirEntryWithMeta {
         }
         Ok(())
     }
-}
-
-fn open_hash_source(base: &Path, relative: &Path) -> Result<std::fs::File> {
-    let mut directory = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY)
-        .open(base)
-        .wrap_err_with(|| format!("unable to open checksum root {}", base.display()))?;
-    let mut components = relative.components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(eyre!("invalid checksum path: {}", relative.display()));
-        };
-        let name = CString::new(name.as_bytes())?;
-        let last = components.peek().is_none();
-        let flags = libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | if last {
-                libc::O_RDONLY
-            } else {
-                libc::O_RDONLY | libc::O_DIRECTORY
-            };
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error()).wrap_err_with(|| {
-                format!(
-                    "unable to open checksum path component in {}",
-                    relative.display()
-                )
-            });
-        }
-        let opened = unsafe { std::fs::File::from_raw_fd(fd) };
-        if last {
-            return Ok(opened);
-        }
-        directory = opened;
-    }
-    Err(eyre!("invalid empty checksum path"))
 }
 
 #[derive(PartialEq, Eq)]
@@ -724,6 +724,7 @@ struct ParentFromTo {
 
 #[derive(Debug)]
 struct ScanContext {
+    root: SyncRoot,
     locations: Arc<Locations>,
     scope: Arc<ScanScope>,
     base: Arc<PathBuf>,
@@ -782,13 +783,33 @@ fn find_parent<'a>(path: &PathBuf, locations: &'a Locations, pft: &ParentFromTo)
 }
 
 async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<Vec<ScanJob>> {
+    let reader = context.clone();
+    let (entries, child_jobs) = tokio::task::spawn_blocking(move || read_directory(&reader, job))
+        .await
+        .wrap_err("scan worker failed")??;
+    for entry in entries {
+        let path = entry.path.clone();
+        context
+            .tx
+            .send(entry)
+            .await
+            .map_err(|_| eyre!("unable to send scan result for {}", path.display()))?;
+    }
+    Ok(child_jobs)
+}
+
+/// The entries to report from one directory, and the directories in it to scan.
+fn read_directory(
+    context: &ScanContext,
+    job: ScanJob,
+) -> Result<(Vec<DirEntryWithMeta>, Vec<ScanJob>)> {
     let ScanJob { path, pft } = job;
     log::trace!("Scanning: {}", path.display());
 
     let relative_path = relative(&context.base, &path);
     if context.scope.is_excluded(relative_path) {
         log::trace!("Skipping (CLI excluded): {:?}", path);
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     // check the restriction
@@ -798,7 +819,7 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             path,
             context.scope.restrict
         );
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let pft = narrow_parent_from_to(pft, &path, &context.locations);
@@ -806,22 +827,29 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
     // no need to descend if we are in the exclude regime and there are no descendants
     if context.locations[pft.parent].is_exclude() && pft.from > pft.to {
         log::trace!("Skipping excluded: {:?}", path);
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    // read the directory
-    use tokio::fs;
-    let mut child_jobs = Vec::new();
+    let directory = context
+        .root
+        .open_listing(&path)
+        .wrap_err_with(|| format!("unable to read directory {}", display_path(&path)))?;
+    // Another filesystem may have been mounted here since the parent was read. The
+    // root decides which one is expected.
+    let dev = directory
+        .metadata()
+        .wrap_err_with(|| format!("unable to read metadata for {}", display_path(&path)))?
+        .dev();
+    if dev != context.dev && path != *context.base {
+        return Err(filesystem_boundary_error(&path));
+    }
+    let names = directory_names(&directory)
+        .wrap_err_with(|| format!("unable to read directory {}", display_path(&path)))?;
 
-    let mut dir = fs::read_dir(&path)
-        .await
-        .wrap_err_with(|| format!("unable to read directory {}", path.display()))?;
-    while let Some(child) = dir
-        .next_entry()
-        .await
-        .wrap_err_with(|| format!("unable to read next directory entry in {}", path.display()))?
-    {
-        let path = child.path();
+    let mut entries = Vec::new();
+    let mut child_jobs = Vec::new();
+    for name in names {
+        let path = path.join(&name);
 
         let relative_path = relative(&context.base, &path);
         if context.scope.is_excluded(relative_path) {
@@ -829,7 +857,7 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
-        if is_internal_artifact(&child.file_name()) {
+        if is_internal_artifact(&name) {
             log::trace!("Skipping (Duet internal): {:?}", path);
             continue;
         }
@@ -839,11 +867,13 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
-        let meta = fs::symlink_metadata(&path)
-            .await
-            .wrap_err_with(|| format!("unable to read metadata for {}", path.display()))?;
+        let name = CString::new(name.as_bytes())?;
+        let meta = fstatat_nofollow(directory.as_raw_fd(), &name)
+            .wrap_err_with(|| format!("unable to read metadata for {}", display_path(&path)))?;
 
-        let file_type = meta.file_type();
+        let file_type = meta.st_mode & libc::S_IFMT;
+        let is_dir = file_type == libc::S_IFDIR;
+        let is_symlink = file_type == libc::S_IFLNK;
         let location = find_parent(&path, &context.locations, &pft);
         let child_pft = narrow_parent_from_to(pft.clone(), &path, &context.locations);
         let has_descendant_includes = child_pft.from <= child_pft.to
@@ -855,15 +885,11 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
-        if file_type.is_block_device()
-            || file_type.is_char_device()
-            || file_type.is_fifo()
-            || file_type.is_socket()
-        {
+        if !is_dir && !is_symlink && file_type != libc::S_IFREG {
             if context.scope.selected(relative_path) {
                 return Err(eyre!(
                     "unsupported special file in sync tree: {}",
-                    path.display()
+                    display_path(&path)
                 ));
             }
             log::trace!("Skipping special file outside restriction: {:?}", path);
@@ -872,16 +898,16 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
 
         // Skipping these entries instead would make them look deleted.
         let selected = context.scope.selected(relative_path);
-        let descends = meta.is_dir() && context.scope.relevant(relative_path);
+        let descends = is_dir && context.scope.relevant(relative_path);
         let needed = descends || (selected && location.is_include());
-        if needed && context.dev != meta.dev() {
-            return Err(eyre!(
-                "refusing to cross filesystem boundary at {}",
-                path.display()
-            ));
+        if needed && context.dev != meta.st_dev as u64 {
+            return Err(filesystem_boundary_error(&path));
         }
         if needed && relative_path.to_str().is_none() {
-            return Err(eyre!("file name is not valid UTF-8: {}", path.display()));
+            return Err(eyre!(
+                "file name is not valid UTF-8: {}",
+                display_path(&path)
+            ));
         }
 
         if descends {
@@ -898,15 +924,15 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
 
         if selected {
             log::trace!("Reporting: {:?}", path);
-            let target = if file_type.is_symlink() {
-                let target = fs::read_link(&path).await.wrap_err_with(|| {
-                    format!("unable to read symlink target for {}", path.display())
+            let target = if is_symlink {
+                let target = readlinkat(directory.as_raw_fd(), &name).wrap_err_with(|| {
+                    format!("unable to read symlink target for {}", display_path(&path))
                 })?;
                 if target.to_str().is_none() {
                     return Err(eyre!(
                         "symlink target is not valid UTF-8: {} -> {}",
-                        path.display(),
-                        target.display()
+                        display_path(&path),
+                        display_path(&target)
                     ));
                 }
                 Some(target)
@@ -914,27 +940,31 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
                 None
             };
 
-            context
-                .tx
-                .send(DirEntryWithMeta {
-                    path: relative(&context.base, &path).to_path_buf(),
-                    target,
-                    size: meta.size(),
-                    mtime: meta.mtime(),
-                    mtime_nsec: meta.mtime_nsec(),
-                    ctime: meta.ctime(),
-                    ctime_nsec: meta.ctime_nsec(),
-                    ino: meta.ino(),
-                    mode: meta.mode(),
-                    is_dir: meta.is_dir(),
-                    checksum: 0,
-                    digest: None,
-                })
-                .await
-                .map_err(|_| eyre!("unable to send scan result for {}", path.display()))?
+            let identity = DiskIdentity::from(&meta);
+            entries.push(DirEntryWithMeta {
+                path: relative_path.to_path_buf(),
+                target,
+                size: meta.st_size as u64,
+                mtime: identity.mtime,
+                mtime_nsec: identity.mtime_nsec,
+                ctime: identity.ctime,
+                ctime_nsec: identity.ctime_nsec,
+                ino: identity.ino,
+                mode: meta.st_mode as u32,
+                is_dir,
+                checksum: 0,
+                digest: None,
+            });
         }
     }
-    Ok(child_jobs)
+    Ok((entries, child_jobs))
+}
+
+fn filesystem_boundary_error(path: &Path) -> color_eyre::eyre::Report {
+    eyre!(
+        "refusing to cross filesystem boundary at {}",
+        display_path(&path)
+    )
 }
 
 async fn run_scan_scheduler<F, Fut>(initial: ScanJob, limit: usize, mut worker: F) -> Result<()>
@@ -1192,7 +1222,7 @@ mod tests {
         let scope = ScanScope::new(PathBuf::new(), vec![PathBuf::from("excluded")]);
 
         scan_scope(
-            temp.path(),
+            &SyncRoot::open(temp.path()).unwrap(),
             &scope,
             &vec![
                 Location::Include(PathBuf::new()),
@@ -1258,7 +1288,7 @@ mod tests {
         let mut entry = DirEntryWithMeta::test_file_from_path(PathBuf::from("file.bin"), &path);
 
         entry
-            .compute_content_hashes(temp.path(), 64 * 1024, || false)
+            .compute_content_hashes(&SyncRoot::open(temp.path()).unwrap(), 64 * 1024, || false)
             .unwrap();
 
         assert_eq!(entry.checksum(), adler32::adler32(&contents[..]).unwrap());
@@ -1275,7 +1305,7 @@ mod tests {
         std::fs::write(&path, b"longer after").unwrap();
         let mut changed = entry.clone();
         let error = changed
-            .compute_content_hashes(temp.path(), 1024, || false)
+            .compute_content_hashes(&SyncRoot::open(temp.path()).unwrap(), 1024, || false)
             .unwrap_err();
         assert!(error
             .to_string()
@@ -1287,7 +1317,7 @@ mod tests {
         std::fs::write(temp.path().join("target.bin"), b"before").unwrap();
         let mut symlinked = entry;
         assert!(symlinked
-            .compute_content_hashes(temp.path(), 1024, || false)
+            .compute_content_hashes(&SyncRoot::open(temp.path()).unwrap(), 1024, || false)
             .is_err());
         assert_eq!(symlinked.digest(), None);
     }
@@ -1310,7 +1340,7 @@ mod tests {
         std::os::unix::fs::symlink(&external, &directory).unwrap();
 
         assert!(entry
-            .compute_content_hashes(temp.path(), 1024, || false)
+            .compute_content_hashes(&SyncRoot::open(temp.path()).unwrap(), 1024, || false)
             .is_err());
         assert_eq!(entry.digest(), None);
     }
@@ -1386,29 +1416,31 @@ mod tests {
             );
             let (old, new) = (Change::Added(old), Change::Added(new));
             assert!(!change::same(&old, &new));
-            assert!(!change::same_strong(&old, &new));
         }
     }
 
     #[test]
-    fn digestless_content_comparison_matches_released_peers() {
+    fn contents_without_digests_compare_by_identity_and_checksum() {
         let old = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
-        let mut new = DirEntryWithMeta::test_file(PathBuf::from("a"), 2);
-        new.mtime_nsec = 5;
-        new.ctime = 5;
+        let mut new = old.clone();
+        new.set_digest(Some(ContentDigest([1; 32])));
         assert!(old.same_contents(&new));
 
-        // A detected content change has to survive the legacy wire format.
-        let mut marked = old.clone();
-        marked.mark_contents_changed(&new);
-        assert!(!marked.same_contents(&new));
-        let legacy = |entry: &DirEntryWithMeta| DirEntryWithMeta::from(LegacyEntry::from(entry));
-        assert!(!legacy(&marked).same_contents(&legacy(&new)));
+        let mut touched = new.clone();
+        touched.mtime += 1;
+        assert!(!old.same_contents(&touched));
+
+        let mut edited = DirEntryWithMeta::test_file(PathBuf::from("a"), 2);
+        edited.set_digest(new.digest());
+        assert!(!old.same_contents(&edited));
+        // Equal digests prove more than a checksum.
+        assert!(new.same_contents(&edited));
     }
 
     #[test]
     fn scan_identity_compares_subsecond_times_only_when_both_are_known() {
-        let precise = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
+        let mut precise = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
+        precise.set_digest(Some(ContentDigest([1; 32])));
         for edit in [
             |e: &mut DirEntryWithMeta| e.mtime_nsec = 1,
             |e: &mut DirEntryWithMeta| e.ctime = 1,
@@ -1497,6 +1529,7 @@ mod tests {
                 let (tx, rx) = mpsc::channel(8);
                 let to = locations.len() - 1;
                 let context = Arc::new(ScanContext {
+                    root: SyncRoot::open(&base).unwrap(),
                     locations: Arc::new(locations.iter().map(|l| l.prefix(&base)).collect()),
                     scope: Arc::new(ScanScope::default()),
                     base: Arc::new(base.clone()),
@@ -1544,6 +1577,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directories_replaced_with_symlinks_are_not_scanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, outside) = (temp.path().join("base"), temp.path().join("outside"));
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        // As if this had been a directory when its parent was scanned.
+        std::os::unix::fs::symlink(&outside, base.join("dir")).unwrap();
+        for path in ["dir", "dir/sub"] {
+            let (tx, _rx) = mpsc::channel(8);
+            let root = SyncRoot::open(&base).unwrap();
+            let context = Arc::new(ScanContext {
+                dev: root.device().unwrap(),
+                root,
+                locations: Arc::new(vec![Location::Include(PathBuf::new()).prefix(&base)]),
+                scope: Arc::new(ScanScope::default()),
+                base: Arc::new(base.clone()),
+                ignore: Arc::new(Vec::new()),
+                tx,
+            });
+
+            let error = scan_one_directory(context, test_job(base.join(path)))
+                .await
+                .unwrap_err();
+
+            assert!(
+                error.to_string().contains("unable to read directory"),
+                "{}",
+                error
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn scan_follows_symlinked_base_onto_another_filesystem() {
         let temp = tempfile::tempdir().unwrap();
         // Use a second filesystem when the host has one; otherwise this still
@@ -1569,6 +1635,33 @@ mod tests {
         assert!(scope.relevant(Path::new("mount/wanted/child")));
         assert!(!scope.relevant(Path::new("other")));
     }
+
+    #[tokio::test]
+    async fn scan_errors_escape_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = "bad\x1b[2J\nname";
+        let _listener = UnixListener::bind(temp.path().join(name)).unwrap();
+        let error = scan_error(temp.path()).await;
+        assert!(error.contains("unsupported special file"), "{}", error);
+        assert!(error.contains("bad\\u{1b}[2J\\nname"), "{}", error);
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = OsStr::from_bytes(b"bad\xff\x1b[2J\ntarget");
+        // Some filesystems (e.g. APFS) refuse to create such targets at all.
+        if std::os::unix::fs::symlink(target, temp.path().join(name)).is_ok() {
+            let error = scan_error(temp.path()).await;
+            assert!(error.contains("symlink target is not valid"), "{}", error);
+            assert!(!error.contains(char::is_control), "{:?}", error);
+            assert!(error.contains("[2J\\ntarget"), "{}", error);
+        }
+    }
+
+    async fn scan_error(base: &Path) -> String {
+        let (tx, _rx) = mpsc::channel(8);
+        let locations = vec![Location::Include(PathBuf::new())];
+        let error = scan(base, "", &locations, &Vec::new(), tx).await;
+        error.unwrap_err().to_string()
+    }
 }
 
 /// Send all [directory entries](DirEntryWithMeta) into the channel, given via its [Sender](mpsc::Sender) `tx`.
@@ -1579,7 +1672,7 @@ mod tests {
 /// * `path` - restriction under base, which should be scanned
 /// * `locations` - [locations](Locations) to scan
 /// * `tx` - [Sender](mpsc::Sender) of the channel, where to send the [directory entries](DirEntryWithMeta)
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub async fn scan<P: AsRef<Path>, Q: AsRef<Path>>(
     base: P,
     path: Q,
@@ -1588,7 +1681,7 @@ pub async fn scan<P: AsRef<Path>, Q: AsRef<Path>>(
     tx: mpsc::Sender<DirEntryWithMeta>,
 ) -> Result<()> {
     scan_scope(
-        base,
+        &SyncRoot::open(base.as_ref())?,
         &ScanScope::new(path.as_ref().to_path_buf(), Vec::new()),
         locations,
         ignore,
@@ -1597,18 +1690,18 @@ pub async fn scan<P: AsRef<Path>, Q: AsRef<Path>>(
     .await
 }
 
-pub async fn scan_scope<P: AsRef<Path>>(
-    base: P,
+pub async fn scan_scope(
+    root: &SyncRoot,
     scope: &ScanScope,
     locations: &Locations,
     ignore: &Ignore,
     tx: mpsc::Sender<DirEntryWithMeta>,
 ) -> Result<()> {
-    scan_scope_with_limit(base, scope, locations, ignore, tx, 64).await
+    scan_scope_with_limit(root, scope, locations, ignore, tx, 64).await
 }
 
-pub(crate) async fn scan_scope_with_limit<P: AsRef<Path>>(
-    base: P,
+pub(crate) async fn scan_scope_with_limit(
+    root: &SyncRoot,
     scope: &ScanScope,
     locations: &Locations,
     ignore: &Ignore,
@@ -1616,9 +1709,8 @@ pub(crate) async fn scan_scope_with_limit<P: AsRef<Path>>(
     limit: usize,
 ) -> Result<()> {
     assert!(limit > 0, "scan concurrency limit must be nonzero");
-    let base = PathBuf::from(base.as_ref());
     let scope = Arc::new(scope.clone());
-    let base = Arc::new(base);
+    let base = Arc::new(root.path().to_path_buf());
 
     log::info!("Going to scan: {}", scope.restrict.display());
 
@@ -1626,26 +1718,18 @@ pub(crate) async fn scan_scope_with_limit<P: AsRef<Path>>(
         return Ok(());
     }
 
-    // Follow a symlinked base: its entries live on the target's filesystem.
-    let dev = tokio::fs::metadata(&*base)
-        .await
-        .wrap_err_with(|| format!("unable to read metadata for scan base {}", base.display()))?
-        .dev();
+    let dev = root
+        .device()
+        .wrap_err_with(|| format!("unable to read metadata for scan base {}", base.display()))?;
     let locations = location::canonicalize(locations);
     let locations: Arc<Locations> = Arc::new(locations.iter().map(|l| l.prefix(&base)).collect());
 
-    // build ignore regex
-    use fnmatch_regex::glob_to_regex;
-    let mut ignore_regex: Regexes = Vec::new();
-    for p in ignore {
-        ignore_regex
-            .push(glob_to_regex(p).wrap_err_with(|| format!("invalid ignore pattern {p}"))?);
-    }
-    let ignore = Arc::new(ignore_regex);
+    let ignore = Arc::new(compile_ignore(ignore)?);
 
     let path = (*base).clone();
     let to = locations.len() - 1;
     let context = Arc::new(ScanContext {
+        root: root.clone(),
         locations,
         scope,
         base,

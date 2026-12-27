@@ -1,9 +1,10 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::Report;
-use essrpc::RPCError;
 use serde::{Deserialize, Serialize};
+
+use crate::transport::RpcError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredSyncError {
@@ -164,12 +165,12 @@ impl fmt::Display for StructuredSyncError {
     }
 }
 
-pub fn render_rpc_error(error: &RPCError) -> String {
+pub fn render_rpc_error(error: &RpcError) -> String {
     let message = error.to_string();
     if let Some(sync_error) = StructuredSyncError::parse(&message) {
         sync_error.render_for_user()
     } else {
-        format!("{:?}", error)
+        escape_control_chars(&message)
     }
 }
 
@@ -240,11 +241,12 @@ fn single_line(value: &str) -> String {
     escape_control_chars(value)
 }
 
-fn display_path(path: &PathBuf) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     escape_control_chars(&path.display().to_string())
 }
 
-fn escape_control_chars(value: &str) -> String {
+/// Keep names from the file system or from the other side from controlling the terminal.
+pub(crate) fn escape_control_chars(value: &str) -> String {
     let mut escaped = String::new();
     for c in value.chars() {
         if c.is_control() {
@@ -254,6 +256,27 @@ fn escape_control_chars(value: &str) -> String {
         }
     }
     escaped
+}
+
+/// Like `escape_control_chars`, but for text that has several lines on purpose.
+pub(crate) fn escape_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(escape_control_chars).collect();
+    lines.join("\n")
+}
+
+/// Make an error safe to print, whatever names its messages quote.
+pub(crate) fn printable(report: Report) -> Report {
+    let messages: Vec<_> = report.chain().map(ToString::to_string).collect();
+    // Some messages have several lines.
+    if !messages
+        .iter()
+        .any(|message| message.contains(|c: char| c.is_control() && c != '\n'))
+    {
+        return report;
+    }
+    let mut messages = messages.iter().rev().map(|message| escape_lines(message));
+    let cause = Report::msg(messages.next().unwrap_or_default());
+    messages.fold(cause, Report::wrap_err)
 }
 
 fn first_error_line(message: &str) -> Option<&str> {
@@ -272,9 +295,9 @@ mod tests {
     use std::io;
 
     use color_eyre::eyre::{eyre, WrapErr};
-    use essrpc::{RPCError, RPCErrorKind};
 
     use super::*;
+    use crate::transport::RpcErrorKind;
 
     #[test]
     fn structured_sync_error_formats_permission_context() {
@@ -298,8 +321,8 @@ mod tests {
 
     #[test]
     fn structured_sync_error_parses_and_renders_for_users() {
-        let rpc_error = RPCError::new(
-            RPCErrorKind::Other,
+        let rpc_error = RpcError::new(
+            RpcErrorKind::Operation,
             StructuredSyncError::remote(
                 "apply details",
                 Some(PathBuf::from("blocked/file.txt")),
@@ -327,7 +350,7 @@ mod tests {
             message: "previous Duet apply attempt did not finish\nRecovery: filesystem changes were applied, but Duet state may not have been saved on this side."
                 .to_string(),
         };
-        let rpc_error = RPCError::new(RPCErrorKind::Other, error.to_string());
+        let rpc_error = RpcError::new(RpcErrorKind::Operation, error.to_string());
 
         let rendered = render_rpc_error(&rpc_error);
 
@@ -434,8 +457,8 @@ mod tests {
 
     #[test]
     fn parsed_sync_error_escapes_metadata_for_users() {
-        let rpc_error = RPCError::new(
-            RPCErrorKind::Other,
+        let rpc_error = RpcError::new(
+            RpcErrorKind::Operation,
             "duet-sync-error-v1\nside: remote\x1b]2;pwned\x07\noperation: apply\x1b[31m\nkind: permission\x1b[0m\nmessage: failed",
         );
 
@@ -445,5 +468,23 @@ mod tests {
         assert!(!rendered.contains('\x07'));
         assert!(rendered.contains("\\u{1b}"));
         assert!(rendered.contains("\\u{7}"));
+    }
+
+    #[test]
+    fn printed_errors_do_not_control_the_terminal() {
+        let report = Err::<(), _>(eyre!("cause \x1b[2J"))
+            .wrap_err("first line\nsecond \x07line")
+            .unwrap_err();
+
+        let printed = printable(report);
+
+        let messages: Vec<_> = printed.chain().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            ["first line\nsecond \\u{7}line", "cause \\u{1b}[2J"]
+        );
+        let io_error = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let untouched = printable(Report::from(io_error).wrap_err("two\nlines"));
+        assert!(untouched.downcast_ref::<std::io::Error>().is_some());
     }
 }

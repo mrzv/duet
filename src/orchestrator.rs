@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{eyre, Result, WrapErr};
 use colored::*;
-use essrpc::{RPCError, RPCErrorKind};
 use openssh::{ControlPersist, KnownHosts, Session, SessionBuilder};
 
 use crate::actions::{num_identical, num_unresolved_conflicts, reverse, Action, Actions};
 use crate::cli::SyncOptions;
+use crate::inbound;
 use crate::performance::{
     DetailTransferStats, PerformanceProfile, StagingProfile, StreamingProfile,
 };
@@ -20,7 +20,8 @@ use crate::profile::{self, ProfileSource};
 use crate::progress;
 use crate::remote;
 use crate::resolution::{self, AllResolution};
-use crate::rpc::{self, DuetServerAsync};
+use crate::root::SyncRoot;
+use crate::rpc::{self, RpcError};
 use crate::scan::{self, Change};
 use crate::session::{self, PairGeneration, PlannedDeletions, StateLock, StateSession};
 use crate::state;
@@ -32,14 +33,11 @@ const PROFILE_ERROR_CODE: u8 = 2;
 const SSH_ERROR_CODE: u8 = 3;
 const SERVER_ERROR_CODE: u8 = 4;
 const CTRLC_CODE: u8 = 6;
-#[cfg(debug_assertions)]
-const TEST_PAUSE_AFTER_REMOTE_APPLY_PREPARE_MS: &str =
-    "DUET_TEST_PAUSE_AFTER_REMOTE_APPLY_PREPARE_MS";
 const TEST_PAUSE_AFTER_STAGED_PREPARE_MS: &str = "DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS";
 const TEST_PAUSE_AFTER_STAGED_COMMIT_MS: &str = "DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS";
+const TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS: &str = "DUET_TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS";
 const POST_PREFLIGHT_RECOVERY_ADVICE: &str = "Recovery: filesystem changes may have been partially applied, but Duet state was not saved. Inspect and reconcile both synchronized trees and snapshots before explicitly clearing the recovery markers; do not rerun sync against stale snapshots.";
 const STATE_SAVE_RECOVERY_ADVICE: &str = "Recovery: filesystem changes were applied, but Duet state was not saved on both sides. Inspect and reconcile both synchronized trees and snapshots before explicitly clearing the recovery markers; do not rerun sync against stale snapshots.";
-const MAX_NON_STREAMED_DETAIL_BYTES: u64 = 64 * 1024 * 1024;
 const FILE_BYTE_CHUNK_RPC_THRESHOLD: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,53 +215,13 @@ struct LocalIds {
 fn apply_profile_staging_reserve(
     options: &mut SyncOptions,
     profile_reserve: Option<sync_ops::StagingReserve>,
-) -> bool {
+) {
     if options.staging_reserve_explicit {
-        return false;
+        return;
     }
     if let Some(reserve) = profile_reserve {
         options.staging_policy.reserve = reserve;
         options.staging_policy_explicit = true;
-        return true;
-    }
-    false
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StagingPolicySource {
-    Default,
-    CliLimit,
-    CliReserve,
-    CliLimitAndReserve,
-    Profile,
-    CliLimitAndProfile,
-}
-
-impl StagingPolicySource {
-    fn configured_by(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            Self::CliLimit => Some("the --staging-limit option"),
-            Self::CliReserve => Some("the --staging-reserve option"),
-            Self::CliLimitAndReserve => Some("the --staging-limit and --staging-reserve options"),
-            Self::Profile => Some("the profile [staging] reserve setting"),
-            Self::CliLimitAndProfile => {
-                Some("the --staging-limit option and profile [staging] reserve setting")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApplyStrategy {
-    StagedStream,
-    LegacyStream,
-    LegacyNonStream,
-}
-
-impl ApplyStrategy {
-    fn is_staged(self) -> bool {
-        matches!(self, Self::StagedStream)
     }
 }
 
@@ -285,10 +243,10 @@ pub async fn sync(
     let context = prepare_context(source, path, &options.excludes)?;
     let _state_lock = StateLock::acquire(&context.local_state)?;
     sync_ops::check_apply_attempt_clear(&context.local_state)?;
-    let local_base = session::resolve_root(&context.local_base)?;
+    let local_root = session::open_root(&context.local_base)?;
     let local_session = StateSession::open(
         &context.local_state,
-        &local_base,
+        &local_root,
         &context.profile.mountpoints,
     )?;
     local_session.check_root("local", options.allow_root_change)?;
@@ -310,23 +268,7 @@ pub async fn sync(
         remote_state_dir,
         server_log,
     } = context;
-    let cli_staging_limit_explicit = options.staging_policy.limit_bytes.is_some();
-    let cli_staging_reserve_explicit = options.staging_reserve_explicit;
-    let profile_staging_reserve_applied =
-        apply_profile_staging_reserve(&mut options, prf.staging_reserve);
-    let staging_policy_source = match (
-        cli_staging_limit_explicit,
-        cli_staging_reserve_explicit,
-        profile_staging_reserve_applied,
-    ) {
-        (false, false, false) => StagingPolicySource::Default,
-        (true, false, false) => StagingPolicySource::CliLimit,
-        (false, true, false) => StagingPolicySource::CliReserve,
-        (true, true, false) => StagingPolicySource::CliLimitAndReserve,
-        (false, false, true) => StagingPolicySource::Profile,
-        (true, false, true) => StagingPolicySource::CliLimitAndProfile,
-        (_, true, true) => unreachable!("a CLI reserve must override the profile reserve"),
-    };
+    apply_profile_staging_reserve(&mut options, prf.staging_reserve);
     let apply_attempt_id = new_apply_attempt_id(&local_id);
     let locations = outbound_scan_locations(&prf.locations);
     let scan_ignore = prf.scan_ignore();
@@ -342,7 +284,7 @@ pub async fn sync(
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
     }
-    let mut server = remote::launch_server(&remote_session, remote_cmd, &server_log)
+    let server = remote::launch_server(&remote_session, remote_cmd, &server_log)
         .await
         .unwrap_or_else(|e| {
             let diagnostic =
@@ -351,8 +293,17 @@ pub async fn sync(
             quit::with_code(SERVER_ERROR_CODE);
         });
     interrupt.register_local_server(&server);
+    let (remote, server) = match remote::connect(server).await {
+        Ok(connected) => connected,
+        Err(error) => {
+            interrupt.clear_local_server();
+            if interrupt.is_cancel_requested() {
+                return Ok(SyncOutcome::Interrupted);
+            }
+            return Err(error);
+        }
+    };
     let sync_result = async {
-        let remote = remote::get_remote(&mut server)?;
         if interrupt.is_cancel_requested() {
             return Ok(SyncOutcome::Interrupted);
         }
@@ -360,42 +311,32 @@ pub async fn sync(
         .set_base(remote_base)
         .await
         .map_err(|e| remote_rpc_error("Couldn't set server base", e))?;
-    let remote_info = remote.server_info().await.map_err(server_info_error)?;
-    if !scope.excludes.is_empty() {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_SCAN_EXCLUDES)?;
-    }
+    let remote_info = remote
+        .server_info()
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't get remote server info", e))?;
     if !prf.prune.is_empty() {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_PRUNE_PATTERNS)?;
         remote.set_prune_patterns(prf.prune.clone()).await
             .map_err(|e| remote_rpc_error("Couldn't set remote prune patterns", e))?;
     }
     if let Some(remote_state_dir) = remote_state_dir {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_PROFILE_FILE_STATE_DIR)?;
-        remote.set_remote_state_dir(remote_state_dir).await.map_err(remote_state_dir_error)?;
+        remote.set_remote_state_dir(remote_state_dir).await
+            .map_err(|e| remote_rpc_error("Couldn't set remote state dir", e))?;
     }
-    let remote_id = select_remote_state_id(&remote, &remote_info, local_id, legacy_local_id).await?;
-    if !prf.mountpoints.is_empty() {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_STATE_SESSION)?;
-    }
-    let strong = has_remote_capability(&remote_info, rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256)
-        && has_remote_capability(&remote_info, rpc::CAPABILITY_STATE_SESSION);
-    if !strong {
-        eprintln!("Warning: peer lacks {}; Adler-32 compatibility fallback is active and snapshots will be saved as legacy V1.", rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256);
-    }
+    let remote_id = remote
+        .select_remote_state_id(local_id, legacy_local_id)
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't select remote state id", e))?;
     // Neither side may be scanned before the state of both is locked and checked.
-    let session = if strong {
-        let remote_session = remote
-            .begin_state_session(remote_id.clone(), prf.mountpoints.clone())
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't open remote state", e))?;
-        remote_session.check_root("remote", options.allow_root_change)?;
-        Some(SyncSession {
-            pair: PairGeneration::agree(&local_session, &remote_session)?,
-            local: local_session,
-            remote: remote_session,
-        })
-    } else {
-        None
+    let remote_session = remote
+        .begin_state_session(remote_id, prf.mountpoints.clone())
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't open remote state", e))?;
+    remote_session.check_root("remote", options.allow_root_change)?;
+    let session = SyncSession {
+        pair: PairGeneration::agree(&local_session, &remote_session)?,
+        local: local_session,
+        remote: remote_session,
     };
     performance.record_phase("remote_setup", remote_setup_start.elapsed());
     if interrupt.is_cancel_requested() {
@@ -404,7 +345,7 @@ pub async fn sync(
 
     let local_fut = async {
         let start = Instant::now();
-        let result = state::old_and_changes(&local_base, &scope, &locations, &scan_ignore, Some(&local_state), strong).await;
+        let result = state::old_and_changes(&local_root, &scope, &locations, &scan_ignore, Some(&local_state)).await;
         (result, start.elapsed())
     };
     let remote_scope = scope.clone();
@@ -412,23 +353,10 @@ pub async fn sync(
     let remote_ignore = scan_ignore.clone();
     let remote_fut = async {
         let start = Instant::now();
-        let result = if strong {
-            remote.session_changes(remote_scope, remote_locations, remote_ignore).await
-                .map(|scan| (scan.changes, Some(scan.tracked), scan.needs_save))
-                .map_err(|e| remote_rpc_error("Couldn't get remote changes", e))
-        } else if !remote_scope.excludes.is_empty() {
-            remote.changes_scope(remote_scope, remote_locations, remote_ignore, remote_id.clone(), false).await
-                .map(|changes| (changes, None, false))
-                .map_err(|e| remote_rpc_error("Couldn't get remote scoped changes", e))
-        } else {
-            remote.changes(remote_scope.restrict, remote_locations, remote_ignore, remote_id.clone()).await
-                .map(|changes| (state::ChangesV2 {
-                    changes: changes.into_iter().map(Into::into).collect(),
-                    current: Vec::new(),
-                    migration_needed: false,
-                }, None, false))
-                .map_err(|e| remote_rpc_error("Couldn't get remote changes", e))
-        };
+        let result = remote
+            .scan_changes(remote_scope, remote_locations, remote_ignore)
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't get remote changes", e));
         (result, start.elapsed())
     };
 
@@ -438,34 +366,34 @@ pub async fn sync(
     performance.record_phase("local_scan", local_scan_duration);
     performance.record_phase("remote_scan_rpc", remote_scan_duration);
     let local_context = local_result?;
-    let (mut remote_context, remote_tracked, remote_needs_save) = remote_result?;
+    let remote_context = remote_result?;
     let local_tracked = local_context.tracked;
-    // An older peer does not say. Its baseline tracks the same entries as the local one.
-    let remote_tracked = remote_tracked.unwrap_or(local_tracked);
+    let remote_tracked = remote_context.tracked;
     let local_needs_save = local_context.needs_save;
+    let remote_needs_save = remote_context.needs_save;
     let local_scan_started = local_context.scan_started;
-    // A peer that predates the rule can still report Duet's own leftovers.
-    remote_context
-        .changes
-        .retain(|change| !crate::scan::is_internal_path(change.path()));
-    remote_context
-        .current
-        .retain(|entry| !crate::scan::is_internal_path(entry.path()));
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
     }
     let mut local_all_old = local_context.all_old;
     let local_changes = local_context.changes;
     let remote_changes = remote_context.changes;
+    // The server decides what to report, so check that it kept to what was asked for.
+    let filter = scan::ScanFilter::new(&scope, &locations, &scan_ignore)?;
+    inbound::validate_changes(&filter, &remote_changes)
+        .wrap_err("the remote reported invalid changes")?;
 
     performance.counters.local_entries = local_all_old.len();
     performance.counters.local_changes = local_changes.len();
     performance.counters.remote_changes = remote_changes.len();
-    performance.counters.local_changed_bytes = changed_bytes(&local_changes);
-    performance.counters.remote_changed_bytes = changed_bytes(&remote_changes);
+    performance.counters.local_changed_bytes = state::changed_bytes(&local_changes);
+    performance.counters.remote_changed_bytes = state::changed_bytes(&remote_changes);
 
     let tuning_start = Instant::now();
-    let tuning = negotiate_sync_tuning(&remote, &remote_info).await?;
+    let tuning = remote
+        .negotiate_sync_tuning(sync_ops::SyncTuningRequest::preferred())
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't negotiate sync tuning", e))?;
     performance.record_phase("sync_tuning", tuning_start.elapsed());
     performance.sync_tuning = Some(tuning.normalized());
     if interrupt.is_cancel_requested() {
@@ -473,19 +401,20 @@ pub async fn sync(
     }
 
     let resolve_start = Instant::now();
-    let migration = strong && (local_context.migration_needed || remote_context.migration_needed);
+    let migration = local_context.migration_needed || remote_context.migration_needed;
     let mut actions = if migration {
-        state::replace_scope(&mut local_all_old, &scope, &local_context.current);
-        remote.prepare_migration_v2().await
+        let remote_current = remote.prepare_migration().await
             .map_err(|e| remote_rpc_error("Couldn't prepare remote strong-digest migration", e))?;
+        inbound::validate_entries(&filter, &remote_current)
+            .wrap_err("the remote reported invalid entries")?;
         build_migration_actions(
             &local_changes,
             &remote_changes,
             &local_context.current,
-            &remote_context.current,
+            &remote_current,
         )
     } else {
-        build_actions(&local_changes, &remote_changes, strong)
+        build_actions(&local_changes, &remote_changes)
     };
     if options.debug_info {
         show_debug_info(&remote_info, tuning);
@@ -526,40 +455,52 @@ pub async fn sync(
         return Ok(SyncOutcome::UserAbort);
     }
 
-    if strong {
-        sync_ops::validate_strong_actions(&actions)?;
+    sync_ops::validate_strong_actions(&actions)?;
+
+    if migration && !options.dry_run {
+        let pending = state::pending_changes(&actions);
+        remote.set_migration_baseline(pending.clone()).await
+            .map_err(|e| remote_rpc_error("Couldn't prepare remote strong-digest migration", e))?;
+        state::set_migration_baseline(
+            &mut local_all_old,
+            &scope,
+            &local_context.current,
+            &pending,
+        );
     }
 
     if actions.is_empty() && !options.dry_run {
-        if let Some(session) = &session {
-            let save = session.unchanged_saves(migration, local_needs_save, remote_needs_save);
-            if save != (UnchangedSaves { local: false, remote: false }) {
-                if !interrupt.try_begin_commit() {
-                    return Ok(SyncOutcome::Interrupted);
-                }
-                let start = Instant::now();
-                // Neither snapshot may change unless both can.
-                if save.remote {
-                    remote.preflight_state_save().await
-                        .map_err(|e| remote_rpc_error("Couldn't preflight remote state save", e))?;
-                }
-                if save.local {
-                    sync_ops::preflight_state_save(&local_state)?;
-                }
-                let generation = session.pair.unchanged();
-                if save.remote {
-                    remote.set_state_generation(generation.clone()).await
-                        .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
-                    remote.save_unchanged_state().await
-                        .map_err(|e| remote_rpc_error("Couldn't save remote state", e))?;
-                }
-                if save.local {
-                    let header =
-                        generation.header(session.local.header(), &local_base, local_scan_started);
-                    state::save_snapshot(&local_state, &local_all_old, Some(&header))?;
-                }
-                performance.record_phase("unchanged_state_save", start.elapsed());
+        let save = session.unchanged_saves(migration, local_needs_save, remote_needs_save);
+        if save != (UnchangedSaves { local: false, remote: false }) {
+            if !interrupt.try_begin_commit() {
+                return Ok(SyncOutcome::Interrupted);
             }
+            let start = Instant::now();
+            // Neither snapshot may change unless both can.
+            if save.remote {
+                remote.preflight_state_save().await
+                    .map_err(|e| remote_rpc_error("Couldn't preflight remote state save", e))?;
+            }
+            if save.local {
+                sync_ops::preflight_state_save(&local_state)?;
+                local_root.verify_in_place()?;
+            }
+            let generation = session.pair.unchanged();
+            if save.remote {
+                remote.set_state_generation(generation.clone()).await
+                    .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
+                remote.save_unchanged_state().await
+                    .map_err(|e| remote_rpc_error("Couldn't save remote state", e))?;
+            }
+            test_pause_until_interrupt(TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS, &interrupt).await;
+            if save.local {
+                // The remote calls took time, in which the root may have been replaced.
+                local_root.verify_in_place()?;
+                let header =
+                    generation.header(session.local.header(), local_root.path(), local_scan_started);
+                state::save_snapshot(&local_state, &local_all_old, &header)?;
+            }
+            performance.record_phase("unchanged_state_save", start.elapsed());
         }
         report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
@@ -629,12 +570,10 @@ pub async fn sync(
     }
 
     let preflight_start = Instant::now();
-    require_directory_replacement_support(&remote_info, &actions)?;
     let remote_actions: Actions = reverse(&actions);
     apply_options = resolve_removal_blockers(
         &remote,
-        &remote_info,
-        &local_base,
+        &local_root,
         actions.as_ref(),
         &remote_actions,
         &scan_policy,
@@ -643,130 +582,69 @@ pub async fn sync(
     .await?;
     sync_ops::preflight_state_save(&local_state)?;
     sync_ops::preflight_apply_with_policy(
-        &local_base,
+        &local_root,
         actions.as_ref(),
         Some(&scan_policy),
         apply_options,
     )?;
-    let can_stream_details =
-        has_remote_capability(&remote_info, rpc::CAPABILITY_STREAMED_DETAIL_BATCHES);
-    let mut apply_strategy = select_apply_strategy(
-        &remote_info,
-        can_stream_details,
-        staging_policy_source,
+    remote
+        .set_staging_policy(options.staging_policy)
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't set remote staging policy", e))?;
+    let local_filesystem = sync_ops::staging_filesystem_info_with_clone_probe(&local_root)?;
+    let remote_filesystem = remote
+        .staging_filesystem_info()
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't get remote staging capacity", e))?;
+    let local_budget = options.staging_policy.budget(local_filesystem);
+    let remote_budget = options.staging_policy.budget(remote_filesystem);
+    let hard_linked =
+        find_hard_linked_targets(&remote, &local_root, &actions, &remote_actions).await?;
+    let plan = sync_ops::plan_staging_waves(
+        actions.as_ref(),
+        hard_linked,
+        local_budget,
+        remote_budget,
     )?;
-    if !can_stream_details {
-        preflight_non_streamed_detail_size(actions.as_ref(), &remote_actions)?;
-    }
-    let can_prepare_remote_apply =
-        has_remote_capability(&remote_info, rpc::CAPABILITY_APPLY_ATTEMPT_PREPARE);
-    let can_prepare_remote_apply_with_id =
-        has_remote_capability(&remote_info, rpc::CAPABILITY_APPLY_ATTEMPT_ID);
-    if actions_require_creatable_added_parents(&remote_actions) {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_CREATABLE_ADDED_PARENTS)?;
-    }
-    if apply_options.prune_ignored {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_APPLY_OPTIONS)?;
-    }
-    let staging_plan = if apply_strategy == ApplyStrategy::StagedStream {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_STAGING_CAPACITY)?;
-        require_remote_capability(
-            &remote_info,
-            rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT,
+    for (wave_index, wave) in plan.waves.iter().enumerate() {
+        validate_wave_capacity(
+            wave,
+            options.staging_policy,
+            local_filesystem,
+            remote_filesystem,
+            wave_index,
+            plan.waves.len(),
         )?;
-        remote
-            .set_staging_policy(options.staging_policy)
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't set remote staging policy", e))?;
-        let local_filesystem = sync_ops::staging_filesystem_info_with_clone_probe(&local_base)?;
-        let remote_filesystem = remote
-            .staging_filesystem_info()
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't get remote staging capacity", e))?;
-        let local_budget = options.staging_policy.budget(local_filesystem);
-        let remote_budget = options.staging_policy.budget(remote_filesystem);
-        let remote_inode_capacity_known = has_remote_capability(
-            &remote_info,
-            rpc::CAPABILITY_STAGING_INODE_CAPACITY,
-        );
-        let hard_linked =
-            find_hard_linked_targets(&remote, &remote_info, &local_base, &actions, &remote_actions)
-                .await?;
-        match sync_ops::plan_staging_waves(
-            actions.as_ref(),
-            hard_linked,
-            local_budget,
-            remote_budget,
-        ) {
-            Ok(plan) => {
-                for (wave_index, wave) in plan.waves.iter().enumerate() {
-                    validate_wave_capacity(
-                        wave,
-                        options.staging_policy,
-                        local_filesystem,
-                        remote_filesystem,
-                        remote_inode_capacity_known,
-                        wave_index,
-                        plan.waves.len(),
-                    )?;
-                }
-                if !can_use_staging_plan(
-                    &remote_info,
-                    plan.waves.len(),
-                    migration,
-                    staging_policy_source,
-                )? {
-                    log::debug!(
-                        "falling back to legacy streaming because checkpointed staging is unavailable"
-                    );
-                    apply_strategy = ApplyStrategy::LegacyStream;
-                    None
-                } else {
-                    performance.counters.staging = Some(StagingProfile {
-                        wave_count: plan.waves.len(),
-                        local_reconstructed_bytes: plan.local_reconstructed_bytes,
-                        remote_reconstructed_bytes: plan.remote_reconstructed_bytes,
-                        local_staged_regular_outputs: plan.local_staged_regular_outputs,
-                        remote_staged_regular_outputs: plan.remote_staged_regular_outputs,
-                        local_budget_bytes: local_budget.budget_bytes,
-                        remote_budget_bytes: remote_budget.budget_bytes,
-                        local_usable_bytes: local_budget.usable_bytes,
-                        remote_usable_bytes: remote_budget.usable_bytes,
-                        local_reserve_bytes: local_budget.reserve_bytes,
-                        remote_reserve_bytes: remote_budget.reserve_bytes,
-                        local_cow_clone_supported: local_budget.cow_clone_supported,
-                        remote_cow_clone_supported: remote_budget.cow_clone_supported,
-                        local_cow_oversize_waves: plan
-                            .waves
-                            .iter()
-                            .filter(|wave| wave.local_requires_cow_capacity)
-                            .count(),
-                        remote_cow_oversize_waves: plan
-                            .waves
-                            .iter()
-                            .filter(|wave| wave.remote_requires_cow_capacity)
-                            .count(),
-                    });
-                    if options.dry_run {
-                        print_staging_plan_summary(&plan, local_budget, remote_budget);
-                    }
-                    Some(plan)
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
-    };
+    }
+    performance.counters.staging = Some(StagingProfile {
+        wave_count: plan.waves.len(),
+        local_reconstructed_bytes: plan.local_reconstructed_bytes,
+        remote_reconstructed_bytes: plan.remote_reconstructed_bytes,
+        local_staged_regular_outputs: plan.local_staged_regular_outputs,
+        remote_staged_regular_outputs: plan.remote_staged_regular_outputs,
+        local_budget_bytes: local_budget.budget_bytes,
+        remote_budget_bytes: remote_budget.budget_bytes,
+        local_usable_bytes: local_budget.usable_bytes,
+        remote_usable_bytes: remote_budget.usable_bytes,
+        local_reserve_bytes: local_budget.reserve_bytes,
+        remote_reserve_bytes: remote_budget.reserve_bytes,
+        local_cow_clone_supported: local_budget.cow_clone_supported,
+        remote_cow_clone_supported: remote_budget.cow_clone_supported,
+        local_cow_oversize_waves: plan
+            .waves
+            .iter()
+            .filter(|wave| wave.local_requires_cow_capacity)
+            .count(),
+        remote_cow_oversize_waves: plan
+            .waves
+            .iter()
+            .filter(|wave| wave.remote_requires_cow_capacity)
+            .count(),
+    });
     if options.dry_run {
-        require_remote_capability(&remote_info, rpc::CAPABILITY_PREFLIGHT_APPLY)?;
-        if strong {
-            remote.preflight_apply_v2(remote_actions, apply_options).await
-                .map_err(|e| remote_rpc_error("Failed to preflight remote apply", e))?;
-        } else {
-            remote.preflight_apply(crate::actions::to_legacy(remote_actions), apply_options).await
-                .map_err(|e| remote_rpc_error("Failed to preflight remote apply", e))?;
-        }
+        print_staging_plan_summary(&plan, local_budget, remote_budget);
+        remote.preflight_apply(remote_actions, apply_options).await
+            .map_err(|e| remote_rpc_error("Failed to preflight remote apply", e))?;
         if interrupt.is_cancel_requested() {
             return Ok(SyncOutcome::Interrupted);
         }
@@ -785,70 +663,20 @@ pub async fn sync(
             .await
             .map_err(|e| remote_rpc_error("Failed to set remote apply options", e))?;
     }
-    // Every checkpoint saves a new generation on both sides.
-    let mut pair = session.as_ref().map(|session| session.pair.clone());
-    let local_previous_header = session.as_ref().and_then(|session| session.local.header());
-    if !apply_strategy.is_staged() {
-        begin_generation(&remote, &mut pair).await?;
-        set_remote_actions(&remote, remote_actions, strong).await?;
-    }
+    drop(remote_actions);
     performance.record_phase("preflight_and_set_actions", preflight_start.elapsed());
-    log::debug!("set remote actions");
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
     }
 
-    let (local_signatures, remote_signatures) = if apply_strategy.is_staged() {
-        (Vec::new(), Vec::new())
-    } else {
-    let local_signatures_fut = {
-        let local_base = local_base.clone();
-        let actions = actions.clone();
-        let window_config = tuning.signature_window_config();
-        tokio::task::spawn_blocking(move || {
-            let start = Instant::now();
-            let result = sync_ops::get_signatures_with_config(&local_base, &actions, window_config);
-            (result, start.elapsed())
-        })
-    };
-    let remote_signatures_fut = async {
-        let start = Instant::now();
-        let result = remote.get_signatures().await;
-        (result, start.elapsed())
-    };
-    let (local_signatures, remote_signatures) =
-        tokio::join!(local_signatures_fut, remote_signatures_fut);
-    let (local_signatures, local_signature_duration) =
-        local_signatures.wrap_err("local signature task failed")?;
-    let local_signatures = local_signatures?;
-    let (remote_signatures, remote_signature_duration) = remote_signatures;
-    let remote_signatures =
-        remote_signatures.map_err(|e| remote_rpc_error("couldn't get remote signatures", e))?;
-    performance.record_phase("local_signatures", local_signature_duration);
-    performance.record_phase("remote_signatures_rpc", remote_signature_duration);
-    performance.counters.local_signatures = local_signatures.len();
-    performance.counters.remote_signatures = remote_signatures.len();
-    log::debug!(
-        "{} local signatures; {} remote signatures",
-        local_signatures.len(),
-        remote_signatures.len()
-    );
-    if interrupt.is_cancel_requested() {
-        return Ok(SyncOutcome::Interrupted);
-    }
-    (local_signatures, remote_signatures)
-    };
-
-    let local_all_old = if apply_strategy == ApplyStrategy::StagedStream {
-        let plan = staging_plan
-            .as_ref()
-            .expect("staged strategy must have a staging plan");
-        let mut checkpoint_entries = local_all_old;
+    // Every checkpoint saves a new generation on both sides.
+    let mut pair = session.pair.clone();
+    let mut checkpoint_entries = local_all_old;
         for (wave_index, wave) in plan.waves.iter().enumerate() {
             if interrupt.is_cancel_requested() {
                 return Ok(SyncOutcome::Interrupted);
             }
-            let local_filesystem = sync_ops::staging_filesystem_info(&local_base)?;
+            let local_filesystem = sync_ops::staging_filesystem_info(&local_root)?;
             let remote_filesystem = remote
                 .staging_filesystem_info()
                 .await
@@ -858,7 +686,6 @@ pub async fn sync(
                 options.staging_policy,
                 local_filesystem,
                 remote_filesystem,
-                has_remote_capability(&remote_info, rpc::CAPABILITY_STAGING_INODE_CAPACITY),
                 wave_index,
                 plan.waves.len(),
             )?;
@@ -877,10 +704,17 @@ pub async fn sync(
                 plan.waves.len()
             );
             let set_actions_start = Instant::now();
-            let local_header = begin_generation(&remote, &mut pair)
-                .await?
-                .map(|pair| pair.header(local_previous_header, &local_base, local_scan_started));
-            set_remote_actions(&remote, remote_wave_actions, strong).await?;
+            pair = pair.next()?;
+            remote
+                .set_state_generation(pair.clone())
+                .await
+                .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
+            let local_header =
+                pair.header(session.local.header(), local_root.path(), local_scan_started);
+            remote
+                .set_actions(remote_wave_actions)
+                .await
+                .map_err(|e| remote_rpc_error("Failed to set remote actions", e))?;
             record_phase_aggregate(
                 &mut performance,
                 "remote_set_actions_rpc",
@@ -888,13 +722,13 @@ pub async fn sync(
             );
 
             let local_signatures_fut = {
-                let local_base = local_base.clone();
+                let local_root = local_root.clone();
                 let wave_actions = wave_actions.clone();
                 let window_config = tuning.signature_window_config();
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let result = sync_ops::get_signatures_with_config(
-                        &local_base,
+                        &local_root,
                         &wave_actions,
                         window_config,
                     );
@@ -933,71 +767,55 @@ pub async fn sync(
                 wave_index + 1,
                 plan.waves.len()
             );
-            let stream_result = stream_detailed_changes(
-                &remote,
-                &local_base,
-                &local_state,
-                &wave_actions,
-                checkpoint_entries,
-                local_signatures,
-                remote_signatures,
+            let wave = StagedWave {
+                attempt_id: &wave_attempt_id,
+                local_root: &local_root,
+                local_state: &local_state,
+                actions: &wave_actions,
                 tuning,
-                Some(scan_policy.clone()),
+                scan_policy: &scan_policy,
                 apply_options,
-                remote_stream_performance_enabled(profiling_enabled, &remote_info),
-                has_remote_capability(&remote_info, rpc::CAPABILITY_FILE_BYTE_CHUNKS),
-                remote_uses_staged_marker_profile(&remote_info),
-                Some(&wave_attempt_id),
-                Some((options.staging_policy, &plan.hard_linked.local)),
-                Some(&interrupt),
-                StreamProgressMode::Staged {
+                staging_policy: options.staging_policy,
+                planned_hard_links: &plan.hard_linked.local,
+                profile_remote: profiling_enabled,
+                interrupt: &interrupt,
+                progress: WaveProgress {
                     wave_number: wave_index + 1,
                     wave_count: plan.waves.len(),
                 },
-            )
-            .await?;
-            let StreamDetailedChangesRun::Complete(mut stream_result) = stream_result else {
+            };
+            let prepared = wave
+                .prepare(&remote, checkpoint_entries, local_signatures, remote_signatures)
+                .await?;
+            let Some(mut wave_preparation) = prepared else {
                 return Ok(SyncOutcome::Interrupted);
             };
-            record_stream_performance(&mut performance, &mut stream_result);
-            let StreamApplyOutcome::Staged {
+            record_stream_performance(&mut performance, &mut wave_preparation);
+            let PreparedWave {
                 mut prepared,
                 local_report,
                 remote_report,
                 local_marker_profile,
                 remote_marker_profile,
-            } = stream_result.outcome
-            else {
-                unreachable!("staged stream returned legacy outcome");
-            };
+                ..
+            } = wave_preparation;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_local_marker",
                 local_marker_profile,
             );
-            if remote_uses_staged_marker_profile(&remote_info) {
-                record_staged_marker_profile(
-                    &mut performance,
-                    "staged_remote_marker",
-                    remote_marker_profile,
-                );
-            }
+            record_staged_marker_profile(
+                &mut performance,
+                "staged_remote_marker",
+                remote_marker_profile,
+            );
             if let Err(error) = validate_staged_prepare_barrier(
                 &local_report,
                 wave_actions.len(),
                 &remote_report,
                 wave_actions.len(),
             ) {
-                let local_cleanup = prepared.abort().err();
-                let remote_cleanup = remote
-                    .abort_staged_apply(wave_attempt_id.clone())
-                    .await
-                    .err();
-                return Err(add_staged_cleanup_context(
-                    error,
-                    local_cleanup,
-                    remote_cleanup,
-                ));
+                return Err(wave.abort(&remote).await.explain(error));
             }
             record_phase_aggregate(
                 &mut performance,
@@ -1013,63 +831,27 @@ pub async fn sync(
             ))?;
             let validation_start = Instant::now();
             let local_validation = tokio::task::spawn_blocking(move || {
-                let result = prepared.validate_commit_receipted();
+                let result = prepared.validate_commit();
                 (prepared, result)
             });
-            let remote_validation_receipted = remote_uses_receipted_validation(&remote_info);
-            let remote_validation = async {
-                if remote_validation_receipted {
-                    remote
-                        .validate_staged_apply_receipted(wave_attempt_id.clone())
-                        .await
-                } else {
-                    remote.validate_staged_apply(wave_attempt_id.clone()).await
-                }
-            };
+            let remote_validation = remote.validate_staged_apply(wave_attempt_id.clone());
             let (local_validation, remote_validation) =
                 tokio::join!(local_validation, remote_validation);
             let (prepared, local_validation) = match local_validation {
                 Ok(validation) => validation,
                 Err(error) => {
-                    let local_cleanup = sync_ops::abort_staged_apply_attempt(
-                        &local_state,
-                        &wave_attempt_id,
-                    )
-                    .err();
-                    let remote_cleanup = remote
-                        .abort_staged_apply(wave_attempt_id.clone())
-                        .await
-                        .err();
-                    return Err(add_staged_cleanup_context(
-                        eyre!("local staged validation task failed: {}", error),
-                        local_cleanup,
-                        remote_cleanup,
-                    ));
+                    return Err(wave.abort(&remote).await.explain(eyre!(
+                        "local staged validation task failed: {}",
+                        error
+                    )));
                 }
             };
             if let Err(error) = local_validation {
-                let local_cleanup = prepared.abort().err();
-                let remote_cleanup = remote
-                    .abort_staged_apply(wave_attempt_id.clone())
-                    .await
-                    .err();
-                return Err(add_staged_cleanup_context(
-                    error,
-                    local_cleanup,
-                    remote_cleanup,
-                ));
+                return Err(wave.abort(&remote).await.explain(error));
             }
             if let Err(error) = remote_validation {
-                let local_cleanup = prepared.abort().err();
-                let remote_cleanup = remote
-                    .abort_staged_apply(wave_attempt_id.clone())
-                    .await
-                    .err();
-                return Err(add_staged_cleanup_context(
-                    remote_rpc_error("remote staged validation failed", error),
-                    local_cleanup,
-                    remote_cleanup,
-                ));
+                let error = remote_rpc_error("remote staged validation failed", error);
+                return Err(wave.abort(&remote).await.explain(error));
             }
             record_phase_aggregate(
                 &mut performance,
@@ -1078,18 +860,9 @@ pub async fn sync(
             );
 
             if !interrupt.try_begin_commit() {
-                let local_cleanup = prepared.abort().err();
-                let remote_cleanup = remote
-                    .abort_staged_apply(wave_attempt_id.clone())
+                wave.abort(&remote)
                     .await
-                    .err();
-                if local_cleanup.is_some() || remote_cleanup.is_some() {
-                    return Err(add_staged_cleanup_context(
-                        eyre!("sync interrupted before staged commit"),
-                        local_cleanup,
-                        remote_cleanup,
-                    ));
-                }
+                    .result("sync interrupted before staged commit")?;
                 return Ok(SyncOutcome::Interrupted);
             }
 
@@ -1101,25 +874,12 @@ pub async fn sync(
             let commit_start = Instant::now();
             let local_commit = tokio::task::spawn_blocking(move || {
                 let start = Instant::now();
-                let result = prepared.commit_profiled();
+                let result = prepared.commit();
                 (result, start.elapsed())
             });
-            let remote_commit_profiled = has_remote_capability(
-                &remote_info,
-                rpc::CAPABILITY_STAGED_COMMIT_PROFILE,
-            );
             let remote_commit = async {
                 let start = Instant::now();
-                let result = if remote_commit_profiled {
-                    remote
-                        .commit_staged_apply_profiled(wave_attempt_id.clone())
-                        .await
-                } else {
-                    remote
-                        .commit_staged_apply(wave_attempt_id.clone())
-                        .await
-                        .map(|()| sync_ops::StagedCommitProfile::default())
-                };
+                let result = remote.commit_staged_apply(wave_attempt_id.clone()).await;
                 (result, start.elapsed())
             };
             // This join is the bilateral commit barrier. Once entered, both commits must be awaited.
@@ -1160,13 +920,11 @@ pub async fn sync(
                 "staged_local_commit",
                 local_commit_profile,
             );
-            if remote_commit_profiled {
-                record_staged_commit_profile(
-                    &mut performance,
-                    "staged_remote_commit",
-                    remote_commit_profile,
-                );
-            }
+            record_staged_commit_profile(
+                &mut performance,
+                "staged_remote_commit",
+                remote_commit_profile,
+            );
             test_pause_until_interrupt(TEST_PAUSE_AFTER_STAGED_COMMIT_MS, &interrupt).await;
 
             lifecycle_progress.set_message(staged_lifecycle_message(
@@ -1174,7 +932,7 @@ pub async fn sync(
                 wave_index + 1,
                 plan.waves.len(),
             ));
-            let local_marker_profile = sync_ops::mark_staged_apply_attempt_state_save_profiled(
+            let local_marker_profile = sync_ops::mark_staged_apply_attempt_state_save(
                 &local_state,
                 &wave_attempt_id,
             )?;
@@ -1183,6 +941,9 @@ pub async fn sync(
                 "staged_local_marker",
                 local_marker_profile,
             );
+            local_root
+                .verify_in_place()
+                .map_err(|e| e.wrap_err(STATE_SAVE_RECOVERY_ADVICE))?;
             let state_save_start = Instant::now();
             let local_state_display = local_state.display().to_string();
             let local_state_for_save = local_state.clone();
@@ -1190,19 +951,7 @@ pub async fn sync(
             let (remote_result, local_result) = tokio::join!(
                 async {
                     let start = Instant::now();
-                    let result = if remote_uses_staged_marker_profile(&remote_info) {
-                        remote
-                            .save_staged_state_pending_profiled(
-                                wave_attempt_id.clone(),
-                                strong,
-                            )
-                            .await
-                    } else {
-                        remote
-                            .save_staged_state_pending(wave_attempt_id.clone(), strong)
-                            .await
-                            .map(|()| sync_ops::StagedMarkerLifecycleProfile::default())
-                    };
+                    let result = remote.save_staged_state(wave_attempt_id.clone()).await;
                     (result, start.elapsed())
                 },
                 tokio::task::spawn_blocking(move || {
@@ -1210,7 +959,7 @@ pub async fn sync(
                     let result = state::save_snapshot(
                         &local_state_for_save,
                         &entries_for_save,
-                        local_header.as_ref(),
+                        &local_header,
                     );
                     (result, start.elapsed())
                 })
@@ -1226,32 +975,23 @@ pub async fn sync(
             let (remote_result, remote_state_save_duration) = remote_result;
             let remote_marker_profile = remote_result
                 .map_err(|e| post_state_save_rpc_error("failed to save remote state", e))?;
-            if remote_uses_staged_marker_profile(&remote_info) {
-                record_staged_marker_profile(
-                    &mut performance,
-                    "staged_remote_marker",
-                    remote_marker_profile,
-                );
-            }
+            record_staged_marker_profile(
+                &mut performance,
+                "staged_remote_marker",
+                remote_marker_profile,
+            );
             lifecycle_progress.set_message(staged_lifecycle_message(
                 "finalizing checkpoint",
                 wave_index + 1,
                 plan.waves.len(),
             ));
-            let remote_marker_profile = if remote_uses_staged_marker_profile(&remote_info) {
-                remote
-                    .complete_staged_apply_profiled(wave_attempt_id.clone())
-                    .await
-            } else {
-                remote
-                    .complete_staged_apply(wave_attempt_id.clone())
-                    .await
-                    .map(|()| sync_ops::StagedMarkerLifecycleProfile::default())
-            }
-            .map_err(|e| {
+            let remote_marker_profile = remote
+                .complete_staged_apply(wave_attempt_id.clone())
+                .await
+                .map_err(|e| {
                     post_state_save_rpc_error("failed to complete remote staged apply", e)
                 })?;
-            let local_marker_profile = sync_ops::finish_staged_apply_attempt_profiled(
+            let local_marker_profile = sync_ops::finish_staged_apply_attempt(
                 &local_state,
                 &wave_attempt_id,
             )?;
@@ -1260,13 +1000,11 @@ pub async fn sync(
                 "staged_local_marker",
                 local_marker_profile,
             );
-            if remote_uses_staged_marker_profile(&remote_info) {
-                record_staged_marker_profile(
-                    &mut performance,
-                    "staged_remote_marker",
-                    remote_marker_profile,
-                );
-            }
+            record_staged_marker_profile(
+                &mut performance,
+                "staged_remote_marker",
+                remote_marker_profile,
+            );
             drop(lifecycle_progress);
             record_phase_aggregate(
                 &mut performance,
@@ -1288,207 +1026,14 @@ pub async fn sync(
                 return Ok(SyncOutcome::Interrupted);
             }
         }
-        checkpoint_entries
-    } else if apply_strategy == ApplyStrategy::LegacyStream {
-        log::debug!("streaming detailed changes");
-        if !interrupt.try_begin_commit() {
-            return Ok(SyncOutcome::Interrupted);
-        }
-        prepare_remote_apply_attempt(
-            &remote,
-            can_prepare_remote_apply,
-            can_prepare_remote_apply_with_id,
-            &apply_attempt_id,
-        )
-        .await?;
-        sync_ops::start_apply_attempt(
-            "local",
-            &local_state,
-            &local_base,
-            actions.as_ref(),
-            Some(&apply_attempt_id),
-        )?;
-        let stream_result = stream_detailed_changes(
-            &remote,
-            &local_base,
-            &local_state,
-            &actions,
-            local_all_old,
-            local_signatures,
-            remote_signatures,
-            tuning,
-            Some(scan_policy.clone()),
-            apply_options,
-            remote_stream_performance_enabled(profiling_enabled, &remote_info),
-            has_remote_capability(&remote_info, rpc::CAPABILITY_FILE_BYTE_CHUNKS),
-            false,
-            None,
-            None,
-            None,
-            StreamProgressMode::Legacy,
-        )
-        .await?;
-        let StreamDetailedChangesRun::Complete(mut stream_result) = stream_result else {
-            unreachable!("legacy stream cannot be cancelled after commit")
-        };
-        record_stream_performance(&mut performance, &mut stream_result);
-        let StreamApplyOutcome::Legacy(local_all_old) = stream_result.outcome else {
-            unreachable!("legacy stream returned staged outcome");
-        };
-        local_all_old
-    } else {
-        let local_detailed_changes_fut = {
-            let local_base = local_base.clone();
-            let actions = actions.clone();
-            tokio::task::spawn_blocking(move || {
-                let start = Instant::now();
-                let result =
-                    sync_ops::get_detailed_changes(&local_base, &actions, &remote_signatures);
-                (result, start.elapsed())
-            })
-        };
-        let remote_detailed_changes_fut = async {
-            let start = Instant::now();
-            let result = remote.get_detailed_changes(local_signatures).await;
-            (result, start.elapsed())
-        };
-        let (local_detailed_changes, remote_detailed_changes) =
-            tokio::join!(local_detailed_changes_fut, remote_detailed_changes_fut);
-        let (local_detailed_changes, local_detail_duration) =
-            local_detailed_changes.wrap_err("local detailed changes task failed")?;
-        let local_detailed_changes = local_detailed_changes?;
-        let (remote_detailed_changes, remote_detail_duration) = remote_detailed_changes;
-        let remote_detailed_changes = remote_detailed_changes
-            .map_err(|e| remote_rpc_error("couldn't get remote detailed changes", e))?;
-        performance.record_phase("local_details", local_detail_duration);
-        performance.record_phase("remote_details_rpc", remote_detail_duration);
-        log::debug!("got detailed changes");
-
-        if interrupt.is_cancel_requested() {
-            return Ok(SyncOutcome::Interrupted);
-        }
-        if !interrupt.try_begin_commit() {
-            return Ok(SyncOutcome::Interrupted);
-        }
-
-        prepare_remote_apply_attempt(
-            &remote,
-            can_prepare_remote_apply,
-            can_prepare_remote_apply_with_id,
-            &apply_attempt_id,
-        )
-        .await?;
-        sync_ops::start_apply_attempt(
-            "local",
-            &local_state,
-            &local_base,
-            actions.as_ref(),
-            Some(&apply_attempt_id),
-        )?;
-        let local_apply_fut = {
-            let local_base = local_base.clone();
-            let local_state = local_state.clone();
-            let actions = actions.clone();
-            let scan_policy = scan_policy.clone();
-            tokio::task::spawn_blocking(move || {
-                let start = Instant::now();
-                sync_ops::apply_detailed_changes_with_policy(
-                    &local_base,
-                    &actions,
-                    &remote_detailed_changes,
-                    &mut local_all_old,
-                    Some(&local_state),
-                    Some(&scan_policy),
-                    apply_options,
-                )?;
-                Ok::<_, color_eyre::eyre::Report>((local_all_old, start.elapsed()))
-            })
-        };
-        let remote_apply_fut = async {
-            let start = Instant::now();
-            let result = remote.apply_detailed_changes(local_detailed_changes).await;
-            (result, start.elapsed())
-        };
-        let (local_apply, remote_apply) = tokio::join!(local_apply_fut, remote_apply_fut);
-        let (remote_apply, remote_apply_duration) = remote_apply;
-        let _ = remote_apply
-            .map_err(|e| post_preflight_rpc_error("remote apply failed after preflight", e))?;
-        let (local_all_old, local_apply_duration) = local_apply
-            .wrap_err("local apply task failed")?
-            .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
-        performance.record_phase("local_apply", local_apply_duration);
-        performance.record_phase("remote_apply_rpc", remote_apply_duration);
-        local_all_old
-    };
-
-    if !apply_strategy.is_staged() {
-        sync_ops::mark_apply_attempt_state_save(
-            "local",
-            &local_state,
-            &local_base,
-            actions.as_ref(),
-            Some(&apply_attempt_id),
-        )?;
-
-        let state_save_start = Instant::now();
-        let coordinated_cleanup = has_remote_capability(
-            &remote_info,
-            rpc::CAPABILITY_COORDINATED_MARKER_CLEANUP,
-        );
-        let local_state_display = local_state.display().to_string();
-        let local_state_for_save = local_state.clone();
-        let local_header = pair
-            .map(|pair| pair.header(local_previous_header, &local_base, local_scan_started));
-        let (remote_result, local_result) = tokio::join!(
-            async {
-                let start = Instant::now();
-                let result = if coordinated_cleanup {
-                    remote.save_state_pending(strong).await
-                } else if strong {
-                    remote.save_state_v2().await
-                } else {
-                    remote.save_state().await
-                };
-                (result, start.elapsed())
-            },
-            tokio::task::spawn_blocking(move || {
-                let start = Instant::now();
-                let result = state::save_snapshot(
-                    &local_state_for_save,
-                    &local_all_old,
-                    local_header.as_ref(),
-                );
-                (result, start.elapsed())
-            })
-        );
-        let (local_result, local_state_save_duration) =
-            local_result.wrap_err("local state save task failed")?;
-        local_result.wrap_err_with(|| {
-            format!(
-                "failed to save local state {}\n{}",
-                local_state_display, STATE_SAVE_RECOVERY_ADVICE
-            )
-        })?;
-        let (remote_result, remote_state_save_duration) = remote_result;
-        remote_result.map_err(|e| post_state_save_rpc_error("failed to save remote state", e))?;
-        if coordinated_cleanup {
-            remote.clear_apply_attempt(remote_id).await
-                .map_err(|e| remote_rpc_error("failed to clear remote recovery marker", e))?;
-            sync_ops::finish_apply_attempt(&local_state)?;
-        } else {
-            sync_ops::finish_apply_attempt(&local_state)?;
-        }
-        performance.record_phase("local_state_save", local_state_save_duration);
-        performance.record_phase("remote_state_save_rpc", remote_state_save_duration);
-        performance.record_phase("state_save_total", state_save_start.elapsed());
-    }
-
     report_performance(performance, total_start, &options)?;
 
     Ok(SyncOutcome::Success)
     }
     .await;
 
+    // The server exits once the connection closes.
+    drop(remote);
     let server_wait = server.wait().await;
     interrupt.clear_local_server();
     let result = finalize_server(sync_result, server_wait);
@@ -1536,25 +1081,6 @@ impl SyncSession {
     }
 }
 
-/// Tell the remote which generation its next snapshot save starts. Peers that
-/// save legacy snapshots have none.
-async fn begin_generation<'a, R>(
-    remote: &R,
-    pair: &'a mut Option<PairGeneration>,
-) -> Result<Option<&'a PairGeneration>>
-where
-    R: DuetServerAsync,
-{
-    if let Some(pair) = pair.as_mut() {
-        *pair = pair.next();
-        remote
-            .set_state_generation(pair.clone())
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
-    }
-    Ok(pair.as_ref())
-}
-
 fn report_performance(
     mut performance: PerformanceProfile,
     total_start: Instant,
@@ -1595,7 +1121,7 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
     } = context;
 
     let remote_session = open_remote_session(remote_server).await;
-    let mut server = remote::launch_server(&remote_session, remote_cmd, &server_log)
+    let server = remote::launch_server(&remote_session, remote_cmd, &server_log)
         .await
         .unwrap_or_else(|e| {
             let diagnostic =
@@ -1603,19 +1129,18 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
             eprintln!("{}", diagnostic.cyan());
             quit::with_code(SERVER_ERROR_CODE);
         });
+    let (remote, server) = remote::connect(server).await?;
     let result = async {
-        let remote = remote::get_remote(&mut server)?;
-        let remote_info = remote.server_info().await.map_err(server_info_error)?;
-        require_remote_capability(&remote_info, rpc::CAPABILITY_RECOVERY)?;
         if let Some(remote_state_dir) = remote_state_dir {
-            require_remote_capability(&remote_info, rpc::CAPABILITY_PROFILE_FILE_STATE_DIR)?;
             remote
                 .set_remote_state_dir(remote_state_dir)
                 .await
-                .map_err(remote_state_dir_error)?;
+                .map_err(|e| remote_rpc_error("Couldn't set remote state dir", e))?;
         }
-        let remote_id =
-            select_remote_state_id(&remote, &remote_info, local_id, legacy_local_id).await?;
+        let remote_id = remote
+            .select_remote_state_id(local_id, legacy_local_id)
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't select remote state id", e))?;
 
         match remote
             .describe_apply_attempt(remote_id.clone())
@@ -1623,26 +1148,28 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
             .map_err(|e| remote_rpc_error("Failed to inspect remote recovery marker", e))?
         {
             Some(description) => {
-                println!("{}", description);
+                println!("{}", sync_error::escape_lines(&description));
                 if clear && crate::commands::confirm_clear_recovery_marker(yes)? {
                     remote.clear_apply_attempt(remote_id).await.map_err(|e| {
                         remote_rpc_error("Failed to clear remote recovery marker", e)
                     })?;
                     println!(
                         "Removed remote recovery marker for profile {}",
-                        profile_name
+                        sync_error::escape_control_chars(profile_name)
                     );
                 }
             }
             None => println!(
                 "No unfinished remote Duet apply attempt for profile {}",
-                profile_name
+                sync_error::escape_control_chars(profile_name)
             ),
         }
 
         Ok(())
     }
     .await;
+    // The server exits once the connection closes.
+    drop(remote);
     finalize_server(result, server.wait().await)
 }
 
@@ -1663,149 +1190,12 @@ fn remote_recovery_profile_name(target: &Path) -> Result<&str> {
     Ok(name)
 }
 
-async fn prepare_remote_apply_attempt<R>(
-    remote: &R,
-    supported: bool,
-    supports_attempt_id: bool,
-    attempt_id: &str,
-) -> Result<()>
-where
-    R: DuetServerAsync,
-{
-    if supported {
-        if supports_attempt_id {
-            remote
-                .prepare_apply_attempt_with_id(attempt_id.to_string())
-                .await
-                .map_err(|e| remote_rpc_error("Couldn't prepare remote apply recovery", e))?;
-        } else {
-            remote
-                .prepare_apply_attempt()
-                .await
-                .map_err(|e| remote_rpc_error("Couldn't prepare remote apply recovery", e))?;
-        }
-        test_pause_after_remote_apply_prepare().await;
-    }
-    Ok(())
-}
-
-async fn negotiate_sync_tuning<R>(
-    remote: &R,
-    info: &rpc::ServerInfo,
-) -> Result<sync_ops::SyncTuning>
-where
-    R: DuetServerAsync,
-{
-    if !has_remote_capability(info, rpc::CAPABILITY_SYNC_TUNING) {
-        return Ok(sync_ops::SyncTuning::legacy());
-    }
-
-    remote
-        .negotiate_sync_tuning(sync_ops::SyncTuningRequest::preferred())
-        .await
-        .map_err(|e| remote_rpc_error("Couldn't negotiate sync tuning", e))
-}
-
-async fn select_remote_state_id<R>(
-    remote: &R,
-    info: &rpc::ServerInfo,
-    stable_id: String,
-    legacy_id: Option<String>,
-) -> Result<String>
-where
-    R: DuetServerAsync,
-{
-    if has_remote_capability(info, rpc::CAPABILITY_REMOTE_STATE_ID_SELECTION) {
-        return remote
-            .select_remote_state_id(stable_id, legacy_id)
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't select remote state id", e));
-    }
-
-    Ok(legacy_id.unwrap_or(stable_id))
-}
-
 fn new_apply_attempt_id(local_id: &str) -> String {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     format!("{}-{}-{}", local_id, std::process::id(), since_epoch)
-}
-
-fn remote_stream_performance_enabled(profiling_enabled: bool, info: &rpc::ServerInfo) -> bool {
-    profiling_enabled && has_remote_capability(info, rpc::CAPABILITY_STREAM_PERFORMANCE)
-}
-
-fn supports_capacity_aware_staging(info: &rpc::ServerInfo) -> bool {
-    has_remote_capability(info, rpc::CAPABILITY_STAGED_APPLY)
-        && has_remote_capability(info, rpc::CAPABILITY_STAGING_CAPACITY)
-        && has_remote_capability(info, rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT)
-}
-
-fn select_apply_strategy(
-    info: &rpc::ServerInfo,
-    can_stream_details: bool,
-    staging_policy_source: StagingPolicySource,
-) -> Result<ApplyStrategy> {
-    if !can_stream_details {
-        if let Some(configured_by) = staging_policy_source.configured_by() {
-            return Err(eyre!(
-                "{configured_by} requires a streamable staged apply plan"
-            ));
-        }
-        return Ok(ApplyStrategy::LegacyNonStream);
-    }
-    if supports_capacity_aware_staging(info) {
-        return Ok(ApplyStrategy::StagedStream);
-    }
-    if let Some(configured_by) = staging_policy_source.configured_by() {
-        return Err(eyre!(
-            "remote duet {} cannot enforce {configured_by}; upgrade it to a version supporting {}",
-            info.duet_version,
-            rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT
-        ));
-    }
-    Ok(ApplyStrategy::LegacyStream)
-}
-
-fn can_use_staging_plan(
-    info: &rpc::ServerInfo,
-    wave_count: usize,
-    migration: bool,
-    staging_policy_source: StagingPolicySource,
-) -> Result<bool> {
-    if wave_count <= 1 {
-        return Ok(true);
-    }
-    let unavailable = if migration {
-        Some("strong-digest migration cannot checkpoint partial wave results")
-    } else if !has_remote_capability(info, rpc::CAPABILITY_CHECKPOINTED_STAGING) {
-        Some("the remote peer does not support checkpointed staging")
-    } else {
-        None
-    };
-    let Some(reason) = unavailable else {
-        return Ok(true);
-    };
-    if let Some(configured_by) = staging_policy_source.configured_by() {
-        return Err(eyre!(
-            "{configured_by} requires {wave_count} staging waves, but {reason}; increase usable staging capacity or upgrade the remote peer"
-        ));
-    }
-    Ok(false)
-}
-
-async fn set_remote_actions<R>(remote: &R, actions: Actions, strong: bool) -> Result<()>
-where
-    R: DuetServerAsync,
-{
-    if strong {
-        remote.set_actions_v2(actions).await
-    } else {
-        remote.set_actions(crate::actions::to_legacy(actions)).await
-    }
-    .map_err(|e| remote_rpc_error("Failed to set remote actions", e))
 }
 
 fn print_staging_plan_summary(
@@ -1828,7 +1218,6 @@ fn validate_wave_capacity(
     policy: sync_ops::StagingPolicy,
     local_filesystem: sync_ops::StagingFilesystemInfo,
     remote_filesystem: sync_ops::StagingFilesystemInfo,
-    remote_inode_capacity_known: bool,
     wave_index: usize,
     wave_count: usize,
 ) -> Result<()> {
@@ -1840,7 +1229,6 @@ fn validate_wave_capacity(
         wave.local_requires_cow_capacity,
         policy.budget(local_filesystem),
         local_filesystem.available_inodes,
-        true,
         wave_index,
         wave_count,
     )?;
@@ -1852,7 +1240,6 @@ fn validate_wave_capacity(
         wave.remote_requires_cow_capacity,
         policy.budget(remote_filesystem),
         remote_filesystem.available_inodes,
-        remote_inode_capacity_known,
         wave_index,
         wave_count,
     )
@@ -1867,7 +1254,6 @@ fn validate_wave_side_capacity(
     requires_cow_capacity: bool,
     budget: sync_ops::StagingBudget,
     available_inodes: u64,
-    inode_capacity_known: bool,
     wave_index: usize,
     wave_count: usize,
 ) -> Result<()> {
@@ -1890,9 +1276,7 @@ fn validate_wave_side_capacity(
             budget.budget_bytes
         ));
     }
-    if (inode_capacity_known || available_inodes != 0)
-        && required_outputs as u128 > available_inodes as u128
-    {
+    if required_outputs as u128 > available_inodes as u128 {
         return Err(eyre!(
             "staging capacity shrank before wave {wave_number}/{wave_count}: {side} requires {required_outputs} staged files but only {available_inodes} inodes are available"
         ));
@@ -1942,7 +1326,7 @@ fn validate_staged_prepare_barrier(
 
 fn finish_staged_commit(
     local: Result<state::Entries>,
-    remote: std::result::Result<(), RPCError>,
+    remote: std::result::Result<(), RpcError>,
 ) -> Result<state::Entries> {
     match (local, remote) {
         (Ok(entries), Ok(())) => Ok(entries),
@@ -1960,20 +1344,16 @@ fn finish_staged_commit(
     }
 }
 
-async fn resolve_removal_blockers<R>(
-    remote: &R,
-    remote_info: &rpc::ServerInfo,
-    local_base: &PathBuf,
+async fn resolve_removal_blockers(
+    remote: &rpc::Client,
+    local_root: &SyncRoot,
     local_actions: &Actions,
     remote_actions: &Actions,
     scan_policy: &sync_ops::ScanPolicy,
     apply_options: sync_ops::ApplyOptions,
-) -> Result<sync_ops::ApplyOptions>
-where
-    R: DuetServerAsync,
-{
+) -> Result<sync_ops::ApplyOptions> {
     let local_report = sync_ops::preflight_apply_report(
-        local_base,
+        local_root,
         local_actions,
         Some(scan_policy),
         apply_options,
@@ -1983,12 +1363,19 @@ where
         print_preflight_report("local", &local_report);
     }
 
-    let remote_report =
-        match remote_preflight_report(remote, remote_info, remote_actions, apply_options).await {
-            Ok(report) => report,
-            Err(_) if local_blocked => return Err(preflight_blocker_error("local")),
-            Err(error) => return Err(error),
-        };
+    let remote_report = match remote
+        .removal_blocker_report(remote_actions.clone(), apply_options)
+        .await
+    {
+        Ok(report) => report,
+        Err(_) if local_blocked => return Err(preflight_blocker_error("local")),
+        Err(error) => {
+            return Err(remote_rpc_error(
+                "Failed to get remote removal blocker report",
+                error,
+            ))
+        }
+    };
     let remote_blocked = remote_report.has_unprunable_blockers();
     if remote_blocked {
         print_preflight_report("remote", &remote_report);
@@ -2001,60 +1388,6 @@ where
         return Err(preflight_blocker_error("remote"));
     }
     Ok(apply_options)
-}
-
-async fn remote_preflight_report<R>(
-    remote: &R,
-    remote_info: &rpc::ServerInfo,
-    remote_actions: &Actions,
-    apply_options: sync_ops::ApplyOptions,
-) -> Result<sync_ops::ApplyPreflightReport>
-where
-    R: DuetServerAsync,
-{
-    if has_remote_capability(remote_info, rpc::CAPABILITY_REMOVAL_BLOCKER_REPORT) {
-        return if has_remote_capability(remote_info, rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256) {
-            remote
-                .removal_blocker_report_v2(remote_actions.clone(), apply_options)
-                .await
-        } else {
-            remote
-                .removal_blocker_report(
-                    crate::actions::to_legacy(remote_actions.clone()),
-                    apply_options,
-                )
-                .await
-        }
-        .map_err(|e| remote_rpc_error("Failed to get remote removal blocker report", e));
-    }
-    if !has_remote_capability(remote_info, rpc::CAPABILITY_PREFLIGHT_REPORT) {
-        return Ok(sync_ops::ApplyPreflightReport::default());
-    }
-    if has_remote_capability(remote_info, rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256) {
-        remote
-            .preflight_apply_report_v2(remote_actions.clone(), apply_options)
-            .await
-    } else {
-        remote
-            .preflight_apply_report(
-                crate::actions::to_legacy(remote_actions.clone()),
-                apply_options,
-            )
-            .await
-    }
-    .map_err(|e| remote_rpc_error("Failed to get remote preflight report", e))
-}
-
-#[cfg(test)]
-fn ensure_preflight_report_clear(
-    side: &str,
-    report: &sync_ops::ApplyPreflightReport,
-) -> Result<()> {
-    if report.blockers.is_empty() || !report.has_unprunable_blockers() {
-        return Ok(());
-    }
-    print_preflight_report(side, report);
-    Err(preflight_blocker_error(side))
 }
 
 fn preflight_blocker_error(side: &str) -> color_eyre::eyre::Report {
@@ -2085,29 +1418,20 @@ fn print_preflight_report(side: &str, report: &sync_ops::ApplyPreflightReport) {
             println!(
                 "  {} {} matched {:?}: {}",
                 kind,
-                blocker.child.display(),
+                crate::actions::show_path(&blocker.child),
                 pattern,
                 action
             );
         } else {
-            println!("  {} {}: {}", kind, blocker.child.display(), action);
+            println!(
+                "  {} {}: {}",
+                kind,
+                crate::actions::show_path(&blocker.child),
+                action
+            );
         }
     }
 }
-
-#[cfg(debug_assertions)]
-async fn test_pause_after_remote_apply_prepare() {
-    let Ok(raw_ms) = std::env::var(TEST_PAUSE_AFTER_REMOTE_APPLY_PREPARE_MS) else {
-        return;
-    };
-    let Ok(ms) = raw_ms.parse::<u64>() else {
-        return;
-    };
-    tokio::time::sleep(Duration::from_millis(ms)).await;
-}
-
-#[cfg(not(debug_assertions))]
-async fn test_pause_after_remote_apply_prepare() {}
 
 #[cfg(debug_assertions)]
 async fn test_pause_until_interrupt(variable: &str, interrupt: &InterruptState) {
@@ -2207,8 +1531,8 @@ fn prepare_context(
     let scope = normalize_scope(&local_base, path, excludes)?;
     println!(
         "Using profile: {} {}",
-        config.display_name.cyan(),
-        scope.restrict.display().to_string().yellow()
+        sync_error::escape_control_chars(&config.display_name).cyan(),
+        sync_error::display_path(&scope.restrict).yellow()
     );
 
     let remote_state_dir = remote_state_dir_for_source(&source, remote_server.as_deref(), &config)?;
@@ -2229,21 +1553,11 @@ fn prepare_context(
     })
 }
 
-fn remote_state_dir_error(error: RPCError) -> color_eyre::eyre::Report {
-    match error.kind {
-        RPCErrorKind::TransportEOF | RPCErrorKind::SerializationError => eyre!(
-            "remote server does not support --profile-file state isolation; upgrade remote duet ({:?})",
-            error
-        ),
-        _ => remote_rpc_error("Couldn't set remote state dir", error),
-    }
-}
-
-fn remote_rpc_error(context: &str, error: RPCError) -> color_eyre::eyre::Report {
+fn remote_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
     eyre!("{}: {}", context, sync_error::render_rpc_error(&error))
 }
 
-fn post_preflight_rpc_error(context: &str, error: RPCError) -> color_eyre::eyre::Report {
+fn post_preflight_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
     eyre!(
         "{}: {}\n{}",
         context,
@@ -2252,7 +1566,7 @@ fn post_preflight_rpc_error(context: &str, error: RPCError) -> color_eyre::eyre:
     )
 }
 
-fn post_state_save_rpc_error(context: &str, error: RPCError) -> color_eyre::eyre::Report {
+fn post_state_save_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
     eyre!(
         "{}: {}\n{}",
         context,
@@ -2261,41 +1575,65 @@ fn post_state_save_rpc_error(context: &str, error: RPCError) -> color_eyre::eyre
     )
 }
 
-enum StreamApplyOutcome {
-    Legacy(state::Entries),
-    Staged {
-        prepared: sync_ops::PreparedApply,
-        local_report: sync_ops::PreparedApplyReport,
-        remote_report: sync_ops::PreparedApplyReport,
-        local_marker_profile: sync_ops::StagedMarkerLifecycleProfile,
-        remote_marker_profile: sync_ops::StagedMarkerLifecycleProfile,
-    },
+/// What a wave needs to be prepared on both sides.
+struct StagedWave<'a> {
+    attempt_id: &'a str,
+    local_root: &'a SyncRoot,
+    local_state: &'a PathBuf,
+    actions: &'a Actions,
+    tuning: sync_ops::SyncTuning,
+    scan_policy: &'a sync_ops::ScanPolicy,
+    apply_options: sync_ops::ApplyOptions,
+    staging_policy: sync_ops::StagingPolicy,
+    planned_hard_links: &'a HashSet<PathBuf>,
+    profile_remote: bool,
+    interrupt: &'a InterruptState,
+    progress: WaveProgress,
 }
 
-struct StreamDetailedChangesResult {
-    outcome: StreamApplyOutcome,
+struct PreparedWave {
+    prepared: sync_ops::PreparedApply,
+    local_report: sync_ops::PreparedApplyReport,
+    remote_report: sync_ops::PreparedApplyReport,
+    local_marker_profile: sync_ops::StagedMarkerLifecycleProfile,
+    remote_marker_profile: sync_ops::StagedMarkerLifecycleProfile,
+    transfer: WaveTransfer,
+}
+
+/// How the contents of a wave were exchanged.
+#[derive(Default)]
+struct WaveTransfer {
     profile: StreamingProfile,
-    remote_detail_and_local_apply_duration: Duration,
-    local_detail_and_remote_apply_duration: Duration,
     remote_detail_duration: Duration,
     local_apply_duration: Duration,
     local_detail_duration: Duration,
     remote_apply_duration: Duration,
 }
 
-enum StreamDetailedChangesRun {
-    Complete(StreamDetailedChangesResult),
-    /// The caller still has to abort a staged attempt on both sides.
-    Interrupted,
+/// What could not be cleaned up after giving up on a wave.
+struct WaveCleanup {
+    local: Option<color_eyre::eyre::Report>,
+    remote: Option<RpcError>,
+}
+
+impl WaveCleanup {
+    fn explain(self, primary: color_eyre::eyre::Report) -> color_eyre::eyre::Report {
+        add_staged_cleanup_context(primary, self.local, self.remote)
+    }
+
+    /// Fail, with the given reason for giving up, unless everything was cleaned up.
+    fn result(self, reason: &'static str) -> Result<()> {
+        if self.local.is_none() && self.remote.is_none() {
+            return Ok(());
+        }
+        Err(self.explain(eyre!(reason)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamProgressMode {
-    Legacy,
-    Staged {
-        wave_number: usize,
-        wave_count: usize,
-    },
+struct WaveProgress {
+    wave_number: usize,
+    wave_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2310,44 +1648,42 @@ enum StreamActivity {
     ReadingLocal,
 }
 
-fn record_stream_performance(
-    performance: &mut PerformanceProfile,
-    result: &mut StreamDetailedChangesResult,
-) {
+fn record_stream_performance(performance: &mut PerformanceProfile, result: &mut PreparedWave) {
+    let transfer = &mut result.transfer;
     record_phase_aggregate(
         performance,
         "stream_remote_detail_and_local_apply",
-        result.remote_detail_and_local_apply_duration,
+        transfer.remote_detail_duration + transfer.local_apply_duration,
     );
     record_phase_aggregate(
         performance,
         "stream_remote_detail_rpc",
-        result.remote_detail_duration,
+        transfer.remote_detail_duration,
     );
     record_phase_aggregate(
         performance,
         "stream_local_apply",
-        result.local_apply_duration,
+        transfer.local_apply_duration,
     );
     record_phase_aggregate(
         performance,
         "stream_local_detail_and_remote_apply",
-        result.local_detail_and_remote_apply_duration,
+        transfer.local_detail_duration + transfer.remote_apply_duration,
     );
     record_phase_aggregate(
         performance,
         "stream_local_detail",
-        result.local_detail_duration,
+        transfer.local_detail_duration,
     );
     record_phase_aggregate(
         performance,
         "stream_remote_apply_rpc",
-        result.remote_apply_duration,
+        transfer.remote_apply_duration,
     );
     performance.counters.streamed_details = true;
     merge_streaming_profile(
         &mut performance.counters.streaming,
-        std::mem::take(&mut result.profile),
+        std::mem::take(&mut transfer.profile),
     );
 }
 
@@ -2463,385 +1799,286 @@ fn merge_transfer_stats(target: &mut DetailTransferStats, source: DetailTransfer
         .max(source.max_batch_payload_bytes);
 }
 
-async fn stream_detailed_changes<R>(
-    remote: &R,
-    local_base: &PathBuf,
-    local_state: &Path,
-    actions: &Actions,
-    local_all_old: state::Entries,
-    local_signatures: Vec<sync_ops::SignatureWithPath>,
-    remote_signatures: Vec<sync_ops::SignatureWithPath>,
-    tuning: sync_ops::SyncTuning,
-    scan_policy: Option<sync_ops::ScanPolicy>,
-    apply_options: sync_ops::ApplyOptions,
-    remote_stream_performance: bool,
-    file_byte_chunks: bool,
-    staged_marker_profile: bool,
-    staged_attempt_id: Option<&str>,
-    staging: Option<(sync_ops::StagingPolicy, &HashSet<PathBuf>)>,
-    interrupt: Option<&InterruptState>,
-    progress_mode: StreamProgressMode,
-) -> Result<StreamDetailedChangesRun>
-where
-    R: DuetServerAsync,
-{
-    if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-        return Ok(StreamDetailedChangesRun::Interrupted);
-    }
-    let staged_remote_apply_stream = if let Some(attempt_id) = staged_attempt_id {
-        let stream_id = remote
-            .begin_staged_apply(attempt_id.to_string())
+impl StagedWave<'_> {
+    /// Stage the wave on both sides. Returns nothing if the user interrupts that.
+    /// Unless it succeeds, both sides are cleaned up.
+    async fn prepare(
+        &self,
+        remote: &rpc::Client,
+        local_all_old: state::Entries,
+        local_signatures: Vec<sync_ops::SignatureWithPath>,
+        remote_signatures: Vec<sync_ops::SignatureWithPath>,
+    ) -> Result<Option<PreparedWave>> {
+        if self.interrupt.is_cancel_requested() {
+            return Ok(None);
+        }
+        let apply_stream = remote
+            .begin_staged_apply(self.attempt_id.to_string())
             .await
             .map_err(|e| remote_rpc_error("Couldn't begin remote staged apply", e))?;
-        if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-            let cleanup = remote.abort_staged_apply(attempt_id.to_string()).await;
-            return match cleanup {
-                Ok(()) => Ok(StreamDetailedChangesRun::Interrupted),
-                Err(error) => Err(add_staged_cleanup_context(
-                    eyre!("sync interrupted while beginning staged preparation"),
-                    None,
-                    Some(error),
-                )),
-            };
+        if self.interrupt.is_cancel_requested() {
+            self.abort_remote(remote)
+                .await
+                .result("sync interrupted while beginning staged preparation")?;
+            return Ok(None);
         }
         if let Err(error) = sync_ops::start_staged_apply_attempt(
             "local",
-            local_state,
-            local_base,
-            actions,
-            attempt_id,
+            self.local_state,
+            self.local_root.path(),
+            self.actions,
+            self.attempt_id,
         ) {
-            let cleanup = remote.abort_staged_apply(attempt_id.to_string()).await;
-            return Err(add_staged_cleanup_context(error, None, cleanup.err()));
+            return Err(self.abort_remote(remote).await.explain(error));
         }
-        Some(stream_id)
-    } else {
-        None
-    };
 
-    let result = stream_detailed_changes_started(
-        remote,
-        local_base,
-        local_state,
-        actions,
-        local_all_old,
-        local_signatures,
-        remote_signatures,
-        tuning,
-        scan_policy,
-        apply_options,
-        remote_stream_performance,
-        file_byte_chunks,
-        staged_marker_profile,
-        staged_attempt_id,
-        staging,
-        staged_remote_apply_stream,
-        interrupt,
-        progress_mode,
-    )
-    .await;
-
-    match result {
-        Ok(StreamDetailedChangesRun::Complete(result)) => {
-            Ok(StreamDetailedChangesRun::Complete(result))
-        }
-        Ok(StreamDetailedChangesRun::Interrupted) => {
-            let attempt_id = staged_attempt_id
-                .expect("only staged detail streaming can be interrupted before commit");
-            let local_cleanup = sync_ops::abort_staged_apply_attempt(local_state, attempt_id).err();
-            let remote_cleanup = remote
-                .abort_staged_apply(attempt_id.to_string())
-                .await
-                .err();
-            if local_cleanup.is_some() || remote_cleanup.is_some() {
-                Err(add_staged_cleanup_context(
-                    eyre!("sync interrupted during staged preparation"),
-                    local_cleanup,
-                    remote_cleanup,
-                ))
-            } else {
-                Ok(StreamDetailedChangesRun::Interrupted)
-            }
-        }
-        Err(primary) => {
-            if let Some(attempt_id) = staged_attempt_id {
-                let local_cleanup =
-                    sync_ops::abort_staged_apply_attempt(local_state, attempt_id).err();
-                let remote_cleanup = remote
-                    .abort_staged_apply(attempt_id.to_string())
+        let result = self
+            .exchange(
+                remote,
+                apply_stream,
+                local_all_old,
+                local_signatures,
+                remote_signatures,
+            )
+            .await;
+        match result {
+            Ok(Some(prepared)) => Ok(Some(prepared)),
+            Ok(None) => {
+                self.abort(remote)
                     .await
-                    .err();
-                return Err(add_staged_cleanup_context(
-                    primary,
-                    local_cleanup,
-                    remote_cleanup,
-                ));
+                    .result("sync interrupted during staged preparation")?;
+                Ok(None)
             }
-            Err(primary)
+            Err(error) => Err(self.abort(remote).await.explain(error)),
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_detailed_changes_started<R>(
-    remote: &R,
-    local_base: &PathBuf,
-    local_state: &Path,
-    actions: &Actions,
-    local_all_old: state::Entries,
-    local_signatures: Vec<sync_ops::SignatureWithPath>,
-    remote_signatures: Vec<sync_ops::SignatureWithPath>,
-    tuning: sync_ops::SyncTuning,
-    scan_policy: Option<sync_ops::ScanPolicy>,
-    apply_options: sync_ops::ApplyOptions,
-    remote_stream_performance: bool,
-    file_byte_chunks: bool,
-    staged_marker_profile: bool,
-    staged_attempt_id: Option<&str>,
-    staging: Option<(sync_ops::StagingPolicy, &HashSet<PathBuf>)>,
-    staged_remote_apply_stream: Option<sync_ops::ApplyStreamId>,
-    interrupt: Option<&InterruptState>,
-    progress_mode: StreamProgressMode,
-) -> Result<StreamDetailedChangesRun>
-where
-    R: DuetServerAsync,
-{
-    if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-        return Ok(StreamDetailedChangesRun::Interrupted);
-    }
-    let total_transfer_bytes = sync_ops::detail_transfer_bytes(actions);
-    let progress = stream_progress_bar(total_transfer_bytes, progress_mode)?;
-    let mut progress_position = 0;
-
-    let mut local_producer = sync_ops::DetailProducer::new(
-        local_base.clone(),
-        actions.clone(),
-        remote_signatures,
-        tuning.detail_chunk_bytes(),
-    );
-    let mut local_applier = if let Some(attempt_id) = staged_attempt_id {
-        let (staging_policy, planned_hard_links) =
-            staging.expect("staged apply must provide its staging plan");
-        sync_ops::DetailApplier::new_capacity_aware_staged_with_attempt_and_policy(
-            local_base.clone(),
-            actions.clone(),
-            local_all_old,
-            local_state.to_path_buf(),
-            attempt_id.to_string(),
-            scan_policy,
-            apply_options,
-            staging_policy,
-            Some(planned_hard_links.clone()),
-        )
-    } else {
-        sync_ops::DetailApplier::new_with_attempt_and_policy(
-            local_base.clone(),
-            actions.clone(),
-            local_all_old,
-            Some(local_state.to_path_buf()),
-            scan_policy,
-            apply_options,
-        )
-    };
-
-    let remote_detail_stream = remote
-        .begin_detail_stream(local_signatures, tuning.detail_chunk_bytes() as u32)
-        .await
-        .map_err(|e| remote_rpc_error("Couldn't begin remote detail stream", e))?;
-    if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-        return Ok(StreamDetailedChangesRun::Interrupted);
-    }
-    let remote_apply_stream = if let Some(stream_id) = staged_remote_apply_stream {
-        stream_id
-    } else {
-        remote
-            .begin_apply_stream()
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't begin remote apply stream", e))?
-    };
-    let mut local_done = false;
-    let mut remote_done = false;
-    let mut profile = StreamingProfile::default();
-    let mut remote_detail_duration = Duration::default();
-    let mut local_apply_duration = Duration::default();
-    let mut local_detail_duration = Duration::default();
-    let mut remote_apply_duration = Duration::default();
-    while !local_done || !remote_done {
-        if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-            return Ok(StreamDetailedChangesRun::Interrupted);
+    /// Discard whatever either side has staged.
+    async fn abort(&self, remote: &rpc::Client) -> WaveCleanup {
+        let local = sync_ops::abort_staged_apply_attempt(self.local_state, self.attempt_id).err();
+        WaveCleanup {
+            local,
+            ..self.abort_remote(remote).await
         }
-        if !remote_done {
-            progress.set_message(stream_activity_message(
-                progress_mode,
-                StreamActivity::ReceivingRemote,
-            ));
-            let start = Instant::now();
-            let frames = remote
-                .next_detail_chunks(
-                    remote_detail_stream,
-                    tuning.detail_batch_frames() as u32,
-                    tuning.detail_batch_payload_bytes() as u32,
-                )
+    }
+
+    async fn abort_remote(&self, remote: &rpc::Client) -> WaveCleanup {
+        WaveCleanup {
+            local: None,
+            remote: remote
+                .abort_staged_apply(self.attempt_id.to_string())
                 .await
-                .map_err(|e| post_preflight_rpc_error("Couldn't read remote detail stream", e))?;
-            remote_detail_duration += start.elapsed();
-            if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-                return Ok(StreamDetailedChangesRun::Interrupted);
-            }
-            profile.remote_to_local.record_batch(&frames);
-            if frames.is_empty() {
-                remote_done = true;
-            } else {
-                update_stream_progress_message(
-                    &progress,
-                    progress_mode,
-                    StreamDirection::RemoteToLocal,
-                    actions,
-                    &frames,
-                );
-                let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
-                let start = Instant::now();
-                for frame in frames {
-                    local_applier
-                        .apply_frame(frame)
-                        .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
-                }
-                advance_stream_progress(
-                    &progress,
-                    &mut progress_position,
-                    total_transfer_bytes,
-                    transfer_bytes,
-                );
-                local_apply_duration += start.elapsed();
-            }
-        }
-
-        if !local_done {
-            if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-                return Ok(StreamDetailedChangesRun::Interrupted);
-            }
-            progress.set_message(stream_activity_message(
-                progress_mode,
-                StreamActivity::ReadingLocal,
-            ));
-            let start = Instant::now();
-            let frames = local_producer
-                .next_frames(
-                    tuning.detail_batch_frames(),
-                    tuning.detail_batch_payload_bytes(),
-                )
-                .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
-            local_detail_duration += start.elapsed();
-            profile.local_to_remote.record_batch(&frames);
-            if frames.is_empty() {
-                local_done = true;
-            } else {
-                update_stream_progress_message(
-                    &progress,
-                    progress_mode,
-                    StreamDirection::LocalToRemote,
-                    actions,
-                    &frames,
-                );
-                let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
-                let start = Instant::now();
-                if !apply_detail_frames(
-                    remote,
-                    remote_apply_stream,
-                    frames,
-                    file_byte_chunks,
-                    interrupt,
-                )
-                .await?
-                {
-                    return Ok(StreamDetailedChangesRun::Interrupted);
-                }
-                advance_stream_progress(
-                    &progress,
-                    &mut progress_position,
-                    total_transfer_bytes,
-                    transfer_bytes,
-                );
-                remote_apply_duration += start.elapsed();
-            }
+                .err(),
         }
     }
 
-    progress.set_message(stream_finishing_message(progress_mode));
-    let start = Instant::now();
-    if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-        return Ok(StreamDetailedChangesRun::Interrupted);
-    }
-    let outcome = if let Some(attempt_id) = staged_attempt_id {
+    async fn exchange(
+        &self,
+        remote: &rpc::Client,
+        apply_stream: sync_ops::ApplyStreamId,
+        local_all_old: state::Entries,
+        local_signatures: Vec<sync_ops::SignatureWithPath>,
+        remote_signatures: Vec<sync_ops::SignatureWithPath>,
+    ) -> Result<Option<PreparedWave>> {
+        let total_transfer_bytes = sync_ops::detail_transfer_bytes(self.actions);
+        let progress = stream_progress_bar(total_transfer_bytes, self.progress)?;
+        let mut local_applier = sync_ops::DetailApplier::new(
+            self.local_root.clone(),
+            self.actions.clone(),
+            local_all_old,
+            self.local_state.clone(),
+            self.attempt_id.to_string(),
+            Some(self.scan_policy.clone()),
+            self.apply_options,
+            self.staging_policy,
+            self.planned_hard_links.clone(),
+        );
+        let mut transfer = WaveTransfer::default();
+
+        let detail_stream = remote
+            .begin_detail_stream(local_signatures, self.tuning.detail_chunk_bytes() as u32)
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't begin remote detail stream", e))?;
+        let transferred = self
+            .transfer_details(
+                remote,
+                detail_stream,
+                apply_stream,
+                &mut local_applier,
+                remote_signatures,
+                &progress,
+                total_transfer_bytes,
+                &mut transfer,
+            )
+            .await;
+        // Close the stream even if it did not get to its end.
+        let ended = remote.end_detail_stream(detail_stream).await;
+        if !transferred? {
+            return Ok(None);
+        }
+        ended.map_err(|e| remote_rpc_error("Couldn't end remote detail stream", e))?;
+
+        progress.set_message(stream_finishing_message(self.progress));
+        let start = Instant::now();
         let (prepared, local_marker_profile) = local_applier
-            .finish_preparation_profiled()
+            .finish_preparation()
             .wrap_err("Couldn't finish local staged preparation")?;
-        if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-            return Ok(StreamDetailedChangesRun::Interrupted);
+        if self.interrupt.is_cancel_requested() {
+            return Ok(None);
         }
         let local_report = prepared.report();
-        local_apply_duration += start.elapsed();
+        transfer.local_apply_duration += start.elapsed();
         let start = Instant::now();
-        let (remote_report, remote_marker_profile) = if staged_marker_profile {
-            remote
-                .finish_staged_prepare_profiled(remote_apply_stream, attempt_id.to_string())
+        let (remote_report, remote_marker_profile) = remote
+            .finish_staged_prepare(apply_stream, self.attempt_id.to_string())
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't finish remote staged preparation", e))?;
+        transfer.remote_apply_duration += start.elapsed();
+        if self.profile_remote {
+            let remote_server_profile = remote
+                .stream_performance()
                 .await
-        } else {
-            remote
-                .finish_staged_prepare(remote_apply_stream, attempt_id.to_string())
-                .await
-                .map(|report| (report, sync_ops::StagedMarkerLifecycleProfile::default()))
+                .map_err(|e| remote_rpc_error("Couldn't read remote stream performance", e))?;
+            if !remote_server_profile.is_empty() {
+                transfer.profile.remote_server = Some(remote_server_profile);
+            }
         }
-        .map_err(|e| remote_rpc_error("Couldn't finish remote staged preparation", e))?;
-        remote_apply_duration += start.elapsed();
-        StreamApplyOutcome::Staged {
+        progress.finish_and_clear();
+        Ok(Some(PreparedWave {
             prepared,
             local_report,
             remote_report,
             local_marker_profile,
             remote_marker_profile,
-        }
-    } else {
-        let local_all_old = local_applier
-            .finish()
-            .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
-        local_apply_duration += start.elapsed();
-        let start = Instant::now();
-        remote
-            .finish_apply_stream(remote_apply_stream)
-            .await
-            .map_err(|e| post_preflight_rpc_error("Couldn't finish remote apply stream", e))?;
-        remote_apply_duration += start.elapsed();
-        StreamApplyOutcome::Legacy(local_all_old)
-    };
-    if remote_stream_performance {
-        let remote_server_profile = remote
-            .stream_performance()
-            .await
-            .map_err(|e| remote_rpc_error("Couldn't read remote stream performance", e))?;
-        if !remote_server_profile.is_empty() {
-            profile.remote_server = Some(remote_server_profile);
-        }
+            transfer,
+        }))
     }
-    progress.finish_and_clear();
-    Ok(StreamDetailedChangesRun::Complete(
-        StreamDetailedChangesResult {
-            outcome,
-            profile,
-            remote_detail_and_local_apply_duration: remote_detail_duration + local_apply_duration,
-            local_detail_and_remote_apply_duration: local_detail_duration + remote_apply_duration,
-            remote_detail_duration,
-            local_apply_duration,
-            local_detail_duration,
-            remote_apply_duration,
-        },
-    ))
+
+    /// Exchange the contents that both sides need. Returns whether that finished before
+    /// the user interrupted it.
+    #[allow(clippy::too_many_arguments)]
+    async fn transfer_details(
+        &self,
+        remote: &rpc::Client,
+        detail_stream: sync_ops::DetailStreamId,
+        apply_stream: sync_ops::ApplyStreamId,
+        local_applier: &mut sync_ops::DetailApplier,
+        remote_signatures: Vec<sync_ops::SignatureWithPath>,
+        progress: &indicatif::ProgressBar,
+        total_transfer_bytes: u64,
+        transfer: &mut WaveTransfer,
+    ) -> Result<bool> {
+        let mut progress_position = 0;
+        let mut local_producer = sync_ops::DetailProducer::new(
+            self.local_root.clone(),
+            self.actions.clone(),
+            remote_signatures,
+            self.tuning.detail_chunk_bytes(),
+        );
+        let mut local_done = false;
+        let mut remote_done = false;
+        while !local_done || !remote_done {
+            if self.interrupt.is_cancel_requested() {
+                return Ok(false);
+            }
+            if !remote_done {
+                progress.set_message(stream_activity_message(
+                    self.progress,
+                    StreamActivity::ReceivingRemote,
+                ));
+                let start = Instant::now();
+                let frames = remote
+                    .next_detail_chunks(
+                        detail_stream,
+                        self.tuning.detail_batch_frames() as u32,
+                        self.tuning.detail_batch_payload_bytes() as u32,
+                    )
+                    .await
+                    .map_err(|e| {
+                        post_preflight_rpc_error("Couldn't read remote detail stream", e)
+                    })?;
+                transfer.remote_detail_duration += start.elapsed();
+                if self.interrupt.is_cancel_requested() {
+                    return Ok(false);
+                }
+                transfer.profile.remote_to_local.record_batch(&frames);
+                if frames.is_empty() {
+                    remote_done = true;
+                } else {
+                    update_stream_progress_message(
+                        progress,
+                        self.progress,
+                        StreamDirection::RemoteToLocal,
+                        self.actions,
+                        &frames,
+                    );
+                    let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
+                    let start = Instant::now();
+                    for frame in frames {
+                        local_applier
+                            .apply_frame(frame)
+                            .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
+                    }
+                    advance_stream_progress(
+                        progress,
+                        &mut progress_position,
+                        total_transfer_bytes,
+                        transfer_bytes,
+                    );
+                    transfer.local_apply_duration += start.elapsed();
+                }
+            }
+
+            if !local_done {
+                if self.interrupt.is_cancel_requested() {
+                    return Ok(false);
+                }
+                progress.set_message(stream_activity_message(
+                    self.progress,
+                    StreamActivity::ReadingLocal,
+                ));
+                let start = Instant::now();
+                let frames = local_producer
+                    .next_frames(
+                        self.tuning.detail_batch_frames(),
+                        self.tuning.detail_batch_payload_bytes(),
+                    )
+                    .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
+                transfer.local_detail_duration += start.elapsed();
+                transfer.profile.local_to_remote.record_batch(&frames);
+                if frames.is_empty() {
+                    local_done = true;
+                } else {
+                    update_stream_progress_message(
+                        progress,
+                        self.progress,
+                        StreamDirection::LocalToRemote,
+                        self.actions,
+                        &frames,
+                    );
+                    let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
+                    let start = Instant::now();
+                    if !apply_detail_frames(remote, apply_stream, frames, self.interrupt).await? {
+                        return Ok(false);
+                    }
+                    advance_stream_progress(
+                        progress,
+                        &mut progress_position,
+                        total_transfer_bytes,
+                        transfer_bytes,
+                    );
+                    transfer.remote_apply_duration += start.elapsed();
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn add_staged_cleanup_context(
     primary: color_eyre::eyre::Report,
     local_cleanup: Option<color_eyre::eyre::Report>,
-    remote_cleanup: Option<RPCError>,
+    remote_cleanup: Option<RpcError>,
 ) -> color_eyre::eyre::Report {
     let mut cleanup_errors = Vec::new();
     if let Some(error) = local_cleanup {
@@ -2863,24 +2100,12 @@ fn add_staged_cleanup_context(
     }
 }
 
-async fn apply_detail_frames<R>(
-    remote: &R,
+async fn apply_detail_frames(
+    remote: &rpc::Client,
     remote_apply_stream: sync_ops::ApplyStreamId,
     frames: Vec<sync_ops::DetailFrame>,
-    file_byte_chunks: bool,
-    interrupt: Option<&InterruptState>,
-) -> Result<bool>
-where
-    R: DuetServerAsync,
-{
-    if !file_byte_chunks {
-        remote
-            .apply_detail_chunks(remote_apply_stream, frames)
-            .await
-            .map_err(|e| post_preflight_rpc_error("Couldn't apply remote detail stream", e))?;
-        return Ok(!interrupt.is_some_and(InterruptState::is_cancel_requested));
-    }
-
+    interrupt: &InterruptState,
+) -> Result<bool> {
     for batch in route_file_byte_frames(frames) {
         match batch {
             ApplyDetailBatch::Frames(frames) => {
@@ -2900,7 +2125,7 @@ where
                     })?;
             }
         }
-        if interrupt.is_some_and(InterruptState::is_cancel_requested) {
+        if interrupt.is_cancel_requested() {
             return Ok(false);
         }
     }
@@ -2948,29 +2173,16 @@ fn should_apply_file_bytes_as_chunk(len: usize) -> bool {
 
 fn stream_progress_bar(
     total_transfer_bytes: u64,
-    mode: StreamProgressMode,
+    mode: WaveProgress,
 ) -> Result<indicatif::ProgressBar> {
     progress::bytes_bar(total_transfer_bytes, stream_initial_message(mode))
 }
 
-fn stream_initial_message(mode: StreamProgressMode) -> String {
-    match mode {
-        StreamProgressMode::Legacy => "syncing changes".to_string(),
-        StreamProgressMode::Staged {
-            wave_number,
-            wave_count,
-        } if wave_count > 1 => {
-            format!("preparing changes (wave {wave_number}/{wave_count})")
-        }
-        StreamProgressMode::Staged { .. } => "preparing changes".to_string(),
-    }
+fn stream_initial_message(mode: WaveProgress) -> String {
+    staged_lifecycle_message("preparing changes", mode.wave_number, mode.wave_count)
 }
 
-fn stream_action_message(
-    mode: StreamProgressMode,
-    direction: StreamDirection,
-    path: &PathBuf,
-) -> String {
+fn stream_action_message(mode: WaveProgress, direction: StreamDirection, path: &PathBuf) -> String {
     let operation = stream_operation_message(mode);
     let direction = match direction {
         StreamDirection::LocalToRemote => "local -> remote",
@@ -2982,7 +2194,7 @@ fn stream_action_message(
     )
 }
 
-fn stream_activity_message(mode: StreamProgressMode, activity: StreamActivity) -> String {
+fn stream_activity_message(mode: WaveProgress, activity: StreamActivity) -> String {
     let operation = stream_operation_message(mode);
     let activity = match activity {
         StreamActivity::ReceivingRemote => "receiving remote changes",
@@ -2991,20 +2203,17 @@ fn stream_activity_message(mode: StreamProgressMode, activity: StreamActivity) -
     format!("{operation}, {activity}")
 }
 
-fn stream_operation_message(mode: StreamProgressMode) -> String {
-    match mode {
-        StreamProgressMode::Legacy => "syncing".to_string(),
-        StreamProgressMode::Staged {
-            wave_number,
-            wave_count,
-        } if wave_count > 1 => format!("preparing wave {wave_number}/{wave_count}"),
-        StreamProgressMode::Staged { .. } => "preparing".to_string(),
+fn stream_operation_message(mode: WaveProgress) -> String {
+    if mode.wave_count > 1 {
+        format!("preparing wave {}/{}", mode.wave_number, mode.wave_count)
+    } else {
+        "preparing".to_string()
     }
 }
 
 fn update_stream_progress_message(
     progress: &indicatif::ProgressBar,
-    mode: StreamProgressMode,
+    mode: WaveProgress,
     direction: StreamDirection,
     actions: &[Action],
     frames: &[sync_ops::DetailFrame],
@@ -3050,15 +2259,8 @@ fn representative_stream_action_index(frames: &[sync_ops::DetailFrame]) -> Optio
     best.map(|(action_index, _)| action_index as usize)
 }
 
-fn stream_finishing_message(mode: StreamProgressMode) -> String {
-    match mode {
-        StreamProgressMode::Legacy => "finishing synchronization".to_string(),
-        StreamProgressMode::Staged {
-            wave_number,
-            wave_count,
-        } if wave_count > 1 => format!("sealing staged files (wave {wave_number}/{wave_count})"),
-        StreamProgressMode::Staged { .. } => "sealing staged files".to_string(),
-    }
+fn stream_finishing_message(mode: WaveProgress) -> String {
+    staged_lifecycle_message("sealing staged files", mode.wave_number, mode.wave_count)
 }
 
 fn staged_lifecycle_message(phase: &str, wave_number: usize, wave_count: usize) -> String {
@@ -3067,21 +2269,6 @@ fn staged_lifecycle_message(phase: &str, wave_number: usize, wave_count: usize) 
     } else {
         phase.to_string()
     }
-}
-
-fn preflight_non_streamed_detail_size(
-    actions: &[Action],
-    _remote_actions: &[Action],
-) -> Result<()> {
-    let detail_bytes = sync_ops::detail_transfer_bytes(actions);
-    if detail_bytes > MAX_NON_STREAMED_DETAIL_BYTES {
-        return Err(eyre!(
-            "sync requires {} of file detail data, but this peer cannot stream it; refusing to materialize more than {} in memory",
-            indicatif::HumanBytes(detail_bytes),
-            indicatif::HumanBytes(MAX_NON_STREAMED_DETAIL_BYTES)
-        ));
-    }
-    Ok(())
 }
 
 fn advance_stream_progress(
@@ -3102,55 +2289,15 @@ fn advance_stream_progress(
     progress.set_position(*position);
 }
 
-fn has_remote_capability(info: &rpc::ServerInfo, capability: &str) -> bool {
-    info.capabilities.iter().any(|c| c == capability)
-}
-
-fn remote_uses_receipted_validation(info: &rpc::ServerInfo) -> bool {
-    has_remote_capability(info, rpc::CAPABILITY_STAGED_VALIDATION_RECEIPT)
-}
-
-fn remote_uses_staged_marker_profile(info: &rpc::ServerInfo) -> bool {
-    has_remote_capability(info, rpc::CAPABILITY_STAGED_MARKER_PROFILE)
-}
-
-fn agreed_capabilities(info: &rpc::ServerInfo) -> Vec<&'static str> {
-    rpc::client_capabilities()
-        .iter()
-        .copied()
-        .filter(|capability| has_remote_capability(info, capability))
-        .collect()
-}
-
-fn format_capabilities(capabilities: &[impl AsRef<str>]) -> String {
-    if capabilities.is_empty() {
-        "none".to_string()
-    } else {
-        capabilities
-            .iter()
-            .map(|capability| capability.as_ref())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
 fn show_debug_info(info: &rpc::ServerInfo, tuning: sync_ops::SyncTuning) {
     println!("Debug information:");
-    println!("  client protocol: {}", rpc::PROTOCOL_VERSION);
+    println!("  client version: {}", rpc::duet_version());
     println!(
-        "  client capabilities: {}",
-        format_capabilities(rpc::client_capabilities())
+        "  server version: {}",
+        sync_error::escape_control_chars(&info.duet_version)
     );
-    println!("  server version: {}", info.duet_version);
-    println!("  server protocol: {}", info.protocol_version);
-    println!(
-        "  server capabilities: {}",
-        format_capabilities(&info.capabilities)
-    );
-    println!(
-        "  agreed capabilities: {}",
-        format_capabilities(&agreed_capabilities(info))
-    );
+    // The connection fails unless both sides speak the same version.
+    println!("  protocol: {}", rpc::PROTOCOL_VERSION);
     println!("  sync tuning: {}", format_sync_tuning(tuning));
 }
 
@@ -3166,47 +2313,15 @@ fn format_sync_tuning(tuning: sync_ops::SyncTuning) -> String {
     )
 }
 
-fn server_info_error(error: RPCError) -> color_eyre::eyre::Report {
-    match error.kind {
-        RPCErrorKind::TransportEOF
-        | RPCErrorKind::SerializationError
-        | RPCErrorKind::UnknownMethod => eyre!(
-            "remote server does not support capability negotiation; upgrade remote duet ({:?})",
-            error
-        ),
-        _ => remote_rpc_error("Couldn't get remote server info", error),
-    }
-}
-
-fn require_remote_capability(info: &rpc::ServerInfo, capability: &str) -> Result<()> {
-    if has_remote_capability(info, capability) {
-        return Ok(());
-    }
-
-    Err(eyre!(
-        "remote duet {} protocol {} does not support {}; upgrade remote duet",
-        info.duet_version,
-        info.protocol_version,
-        capability
-    ))
-}
-
-/// Peers without hard-link isolation change such files in place, which needs no space.
-async fn find_hard_linked_targets<R>(
-    remote: &R,
-    remote_info: &rpc::ServerInfo,
-    local_base: &Path,
+async fn find_hard_linked_targets(
+    remote: &rpc::Client,
+    local_root: &SyncRoot,
     actions: &Actions,
     remote_actions: &Actions,
-) -> Result<sync_ops::HardLinkedTargets>
-where
-    R: DuetServerAsync,
-{
-    let local = sync_ops::hard_linked_files(local_base, sync_ops::file_metadata_targets(actions))?;
+) -> Result<sync_ops::HardLinkedTargets> {
+    let local = sync_ops::hard_linked_files(local_root, sync_ops::file_metadata_targets(actions))?;
     let paths = sync_ops::file_metadata_targets(remote_actions);
-    let remote = if !paths.is_empty()
-        && has_remote_capability(remote_info, rpc::CAPABILITY_HARD_LINK_ISOLATION)
-    {
+    let remote = if !paths.is_empty() {
         remote
             .hard_linked_files(paths)
             .await
@@ -3215,25 +2330,6 @@ where
         Default::default()
     };
     Ok(sync_ops::HardLinkedTargets { local, remote })
-}
-
-/// Older peers fail after they have started to apply such a replacement, or while they
-/// complete it, whichever side the directory is on.
-fn require_directory_replacement_support(info: &rpc::ServerInfo, actions: &Actions) -> Result<()> {
-    if sync_ops::replaces_directory_with_file(actions) {
-        require_remote_capability(info, rpc::CAPABILITY_STAGED_DIRECTORY_TO_FILE)
-            .wrap_err("Cannot replace a directory with a file")?;
-    }
-    Ok(())
-}
-
-fn actions_require_creatable_added_parents(actions: &Actions) -> bool {
-    actions.iter().any(|action| {
-        matches!(
-            action,
-            Action::Local(Change::Added(_)) | Action::ResolvedLocal((_, _), Change::Added(_))
-        )
-    })
 }
 
 fn profile_source_path(source: &ProfileSource) -> Option<PathBuf> {
@@ -3300,19 +2396,9 @@ fn ssh_permission_hint(display: &str, debug: &str) -> Option<String> {
     None
 }
 
-fn build_actions(
-    local_changes: &state::Changes,
-    remote_changes: &state::Changes,
-    strong: bool,
-) -> Actions {
+fn build_actions(local_changes: &state::Changes, remote_changes: &state::Changes) -> Actions {
     utils::match_sorted(local_changes.iter(), remote_changes.iter())
-        .filter_map(|(lc, rc)| {
-            if strong {
-                Action::create_strong(lc, rc)
-            } else {
-                Action::create(lc, rc)
-            }
-        })
+        .filter_map(|(lc, rc)| Action::create(lc, rc))
         .collect()
 }
 
@@ -3409,10 +2495,9 @@ fn build_migration_actions(
                 .map(|i| &remote_changes[i]);
             let equivalent = match (local, remote) {
                 (None, None) => true,
-                (Some(a), Some(b)) => crate::scan::change::same_strong(
-                    &Change::Added(a.clone()),
-                    &Change::Added(b.clone()),
-                ),
+                (Some(a), Some(b)) => {
+                    crate::scan::change::same(&Change::Added(a.clone()), &Change::Added(b.clone()))
+                }
                 _ => false,
             };
 
@@ -3492,25 +2577,6 @@ fn migration_change(
         (Some(old), None) => Some(Change::Removed(old.clone())),
         (Some(old), Some(new)) => Some(Change::Modified(old.clone(), new.clone())),
     }
-}
-
-fn changed_bytes(changes: &state::Changes) -> u64 {
-    changes
-        .iter()
-        .map(|change| match change {
-            Change::Added(entry) => entry.is_file().then_some(entry.size()).unwrap_or(0),
-            Change::Removed(entry) => entry.is_file().then_some(entry.size()).unwrap_or(0),
-            Change::Modified(old, new) => {
-                if new.is_file() && (!old.is_file() || !old.same_contents(new)) {
-                    new.size()
-                } else if old.is_file() && !new.is_file() {
-                    old.size()
-                } else {
-                    0
-                }
-            }
-        })
-        .sum()
 }
 
 fn show_dry_run_actions(actions: &Actions, verbose: bool) {
@@ -3806,6 +2872,11 @@ mod tests {
     use super::*;
     use crate::scan;
 
+    const SINGLE_WAVE: WaveProgress = WaveProgress {
+        wave_number: 1,
+        wave_count: 1,
+    };
+
     fn staging_test_options() -> SyncOptions {
         SyncOptions {
             interactive: false,
@@ -3833,10 +2904,7 @@ mod tests {
     #[test]
     fn profile_staging_reserve_applies_unless_cli_overrides_it() {
         let mut options = staging_test_options();
-        assert!(apply_profile_staging_reserve(
-            &mut options,
-            Some(sync_ops::StagingReserve::Bytes(10_000))
-        ));
+        apply_profile_staging_reserve(&mut options, Some(sync_ops::StagingReserve::Bytes(10_000)));
         assert_eq!(
             options.staging_policy,
             sync_ops::StagingPolicy {
@@ -3848,10 +2916,7 @@ mod tests {
 
         options.staging_reserve_explicit = true;
         options.staging_policy.reserve = sync_ops::StagingReserve::Bytes(20_000);
-        assert!(!apply_profile_staging_reserve(
-            &mut options,
-            Some(sync_ops::StagingReserve::Bytes(30_000))
-        ));
+        apply_profile_staging_reserve(&mut options, Some(sync_ops::StagingReserve::Bytes(30_000)));
         assert_eq!(
             options.staging_policy.reserve,
             sync_ops::StagingReserve::Bytes(20_000)
@@ -4058,7 +3123,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_locations_are_safe_for_legacy_scanners() {
+    fn outbound_locations_are_normalized_and_only_name_changes() {
         use crate::scan::location::Location;
 
         let locations = outbound_scan_locations(&vec![
@@ -4077,7 +3142,7 @@ mod tests {
 
     #[test]
     fn stream_progress_messages_show_phase_direction_wave_and_safe_path() {
-        let mode = StreamProgressMode::Staged {
+        let mode = WaveProgress {
             wave_number: 2,
             wave_count: 4,
         };
@@ -4117,15 +3182,15 @@ mod tests {
 
         assert_eq!(
             stream_action_message(
-                StreamProgressMode::Legacy,
+                SINGLE_WAVE,
                 StreamDirection::LocalToRemote,
                 &PathBuf::from("file.txt"),
             ),
-            "syncing, local -> remote: file.txt"
+            "preparing, local -> remote: file.txt"
         );
         assert_eq!(
-            stream_finishing_message(StreamProgressMode::Legacy),
-            "finishing synchronization"
+            stream_finishing_message(SINGLE_WAVE),
+            "sealing staged files"
         );
     }
 
@@ -4161,15 +3226,18 @@ mod tests {
         assert_eq!(representative_stream_action_index(&frames), Some(1));
         assert_eq!(reverse(&actions)[1].path(), actions[1].path());
 
-        let progress = stream_progress_bar(65, StreamProgressMode::Legacy).unwrap();
+        let progress = stream_progress_bar(65, SINGLE_WAVE).unwrap();
         update_stream_progress_message(
             &progress,
-            StreamProgressMode::Legacy,
+            SINGLE_WAVE,
             StreamDirection::LocalToRemote,
             &actions,
             &frames,
         );
-        assert_eq!(progress.message(), "syncing, local -> remote: dominant.bin");
+        assert_eq!(
+            progress.message(),
+            "preparing, local -> remote: dominant.bin"
+        );
     }
 
     #[test]
@@ -4416,46 +3484,6 @@ mod tests {
     }
 
     #[test]
-    fn non_streamed_detail_size_limit_rejects_large_payloads() {
-        let actions = vec![Action::Local(Change::Added(
-            scan::DirEntryWithMeta::test_file_with_size(
-                PathBuf::from("large.bin"),
-                MAX_NON_STREAMED_DETAIL_BYTES + 1,
-                0,
-            ),
-        ))];
-
-        let error = preflight_non_streamed_detail_size(&actions, &Vec::new())
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("cannot stream"));
-    }
-
-    #[test]
-    fn non_streamed_detail_size_limit_accepts_small_payloads() {
-        let actions = vec![Action::Local(Change::Added(
-            scan::DirEntryWithMeta::test_file_with_size(PathBuf::from("small.bin"), 1024, 0),
-        ))];
-
-        preflight_non_streamed_detail_size(&actions, &Vec::new()).unwrap();
-    }
-
-    #[test]
-    fn non_streamed_detail_size_limit_counts_actions_once() {
-        let actions = vec![Action::Local(Change::Added(
-            scan::DirEntryWithMeta::test_file_with_size(
-                PathBuf::from("fits.bin"),
-                MAX_NON_STREAMED_DETAIL_BYTES,
-                0,
-            ),
-        ))];
-        let remote_actions = reverse(&actions);
-
-        preflight_non_streamed_detail_size(&actions, &remote_actions).unwrap();
-    }
-
-    #[test]
     fn small_file_byte_frames_stay_in_detail_batches() {
         assert!(!should_apply_file_bytes_as_chunk(
             FILE_BYTE_CHUNK_RPC_THRESHOLD - 1
@@ -4542,152 +3570,6 @@ mod tests {
     }
 
     #[test]
-    fn require_remote_capability_accepts_advertised_capability() {
-        let info = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.3.2".to_string(),
-            capabilities: vec![rpc::CAPABILITY_PROFILE_FILE_STATE_DIR.to_string()],
-        };
-
-        require_remote_capability(&info, rpc::CAPABILITY_PROFILE_FILE_STATE_DIR).unwrap();
-    }
-
-    #[test]
-    fn require_remote_capability_rejects_missing_capability() {
-        let info = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.3.2".to_string(),
-            capabilities: Vec::new(),
-        };
-
-        let error = require_remote_capability(&info, rpc::CAPABILITY_PROFILE_FILE_STATE_DIR)
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("0.3.2"));
-        assert!(error.contains(rpc::CAPABILITY_PROFILE_FILE_STATE_DIR));
-    }
-
-    #[test]
-    fn directories_are_replaced_with_files_only_with_a_supporting_peer() {
-        let mut info = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.9.2".to_string(),
-            capabilities: vec![
-                rpc::CAPABILITY_STREAMED_DETAIL_BATCHES.to_string(),
-                rpc::CAPABILITY_STAGED_APPLY.to_string(),
-                rpc::CAPABILITY_STAGING_CAPACITY.to_string(),
-                rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT.to_string(),
-            ],
-        };
-        let directory = scan::DirEntryWithMeta::test_dir(PathBuf::from("path"));
-        let file = scan::DirEntryWithMeta::test_file(PathBuf::from("path"), 1);
-        let replacement = Change::Modified(directory.clone(), file.clone());
-
-        for action in [
-            Action::Local(replacement.clone()),
-            Action::Remote(replacement),
-        ] {
-            let error = require_directory_replacement_support(&info, &vec![action])
-                .expect_err("an older peer cannot apply the replacement");
-            let error = format!("{:#}", error);
-            assert!(error.contains("Cannot replace a directory"), "{}", error);
-            assert!(error.contains("upgrade remote duet"), "{}", error);
-        }
-        let creation = Action::Remote(Change::Modified(file, directory));
-        require_directory_replacement_support(&info, &vec![creation]).unwrap();
-
-        info.capabilities
-            .push(rpc::CAPABILITY_STAGED_DIRECTORY_TO_FILE.to_string());
-        let directory = scan::DirEntryWithMeta::test_dir(PathBuf::from("path"));
-        let file = scan::DirEntryWithMeta::test_file(PathBuf::from("path"), 1);
-        let replacement = Action::Remote(Change::Modified(directory, file));
-        require_directory_replacement_support(&info, &vec![replacement]).unwrap();
-    }
-
-    #[test]
-    fn remote_stream_performance_requires_profiling_and_capability() {
-        let info = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.3.2".to_string(),
-            capabilities: vec![rpc::CAPABILITY_STREAM_PERFORMANCE.to_string()],
-        };
-        let without_capability = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.3.2".to_string(),
-            capabilities: Vec::new(),
-        };
-
-        assert!(remote_stream_performance_enabled(true, &info));
-        assert!(!remote_stream_performance_enabled(false, &info));
-        assert!(!remote_stream_performance_enabled(
-            true,
-            &without_capability
-        ));
-    }
-
-    #[test]
-    fn staged_apply_requires_capability_and_stream_eligible_plan() {
-        let staged = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "test".to_string(),
-            capabilities: vec![
-                rpc::CAPABILITY_STAGED_APPLY.to_string(),
-                rpc::CAPABILITY_STAGING_CAPACITY.to_string(),
-                rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT.to_string(),
-            ],
-        };
-        let staged_without_capacity = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "old".to_string(),
-            capabilities: vec![
-                rpc::CAPABILITY_STAGED_APPLY.to_string(),
-                rpc::CAPABILITY_STAGING_CAPACITY.to_string(),
-            ],
-        };
-        let legacy = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "test".to_string(),
-            capabilities: Vec::new(),
-        };
-
-        assert_eq!(
-            select_apply_strategy(&staged, true, StagingPolicySource::Default).unwrap(),
-            ApplyStrategy::StagedStream
-        );
-        assert_eq!(
-            select_apply_strategy(&staged, false, StagingPolicySource::Default).unwrap(),
-            ApplyStrategy::LegacyNonStream
-        );
-        assert!(select_apply_strategy(&staged, false, StagingPolicySource::CliLimit).is_err());
-        assert_eq!(
-            select_apply_strategy(&legacy, true, StagingPolicySource::Default).unwrap(),
-            ApplyStrategy::LegacyStream
-        );
-        assert_eq!(
-            select_apply_strategy(&staged_without_capacity, true, StagingPolicySource::Default,)
-                .unwrap(),
-            ApplyStrategy::LegacyStream
-        );
-        let error = select_apply_strategy(
-            &staged_without_capacity,
-            true,
-            StagingPolicySource::CliReserve,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains(rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT));
-        assert!(error.contains("--staging-reserve"));
-        assert!(!error.contains("--staging-limit/"));
-        let profile_error =
-            select_apply_strategy(&staged_without_capacity, true, StagingPolicySource::Profile)
-                .unwrap_err()
-                .to_string();
-        assert!(profile_error.contains("profile [staging] reserve"));
-        assert!(!profile_error.contains("--staging-limit/--staging-reserve"));
-    }
-
-    #[test]
     fn wave_revalidation_allows_only_cow_logical_overage_and_still_requires_inode() {
         let budget = sync_ops::StagingBudget {
             reserve_bytes: 10,
@@ -4696,64 +3578,24 @@ mod tests {
             cow_clone_supported: true,
         };
 
-        validate_wave_side_capacity("local", 100, 1, true, true, budget, 1, true, 0, 1).unwrap();
+        validate_wave_side_capacity("local", 100, 1, true, true, budget, 1, 0, 1).unwrap();
         assert!(
-            validate_wave_side_capacity("local", 100, 1, true, false, budget, 1, true, 0, 1)
+            validate_wave_side_capacity("local", 100, 1, true, false, budget, 1, 0, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("logical output bytes")
         );
         assert!(
-            validate_wave_side_capacity("local", 100, 2, true, true, budget, 1, true, 0, 1)
+            validate_wave_side_capacity("local", 100, 2, true, true, budget, 1, 0, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("inodes")
         );
         assert!(
-            validate_wave_side_capacity("local", 100, 1, true, true, budget, 0, true, 0, 1)
+            validate_wave_side_capacity("local", 100, 1, true, true, budget, 0, 0, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("inodes")
-        );
-        validate_wave_side_capacity("remote", 100, 1, true, true, budget, 0, false, 0, 1).unwrap();
-        assert!(
-            validate_wave_side_capacity("remote", 100, 2, true, true, budget, 1, false, 0, 1)
-                .unwrap_err()
-                .to_string()
-                .contains("inodes")
-        );
-    }
-
-    #[test]
-    fn checkpointed_staging_falls_back_only_for_default_policy() {
-        let legacy_staged = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "test".to_string(),
-            capabilities: vec![rpc::CAPABILITY_STAGING_CAPACITY.to_string()],
-        };
-        let checkpointed = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "test".to_string(),
-            capabilities: vec![rpc::CAPABILITY_CHECKPOINTED_STAGING.to_string()],
-        };
-
-        assert!(
-            can_use_staging_plan(&legacy_staged, 1, false, StagingPolicySource::CliLimit).unwrap()
-        );
-        assert!(
-            !can_use_staging_plan(&legacy_staged, 2, false, StagingPolicySource::Default,).unwrap()
-        );
-        assert!(
-            can_use_staging_plan(&legacy_staged, 2, false, StagingPolicySource::CliLimit).is_err()
-        );
-        assert!(
-            !can_use_staging_plan(&checkpointed, 2, true, StagingPolicySource::Default,).unwrap()
-        );
-        assert!(
-            can_use_staging_plan(&checkpointed, 2, true, StagingPolicySource::CliLimit).is_err()
-        );
-        assert!(
-            can_use_staging_plan(&checkpointed, 2, false, StagingPolicySource::CliLimit).unwrap()
         );
     }
 
@@ -4776,105 +3618,22 @@ mod tests {
     }
 
     #[test]
-    fn ignored_removal_blockers_remain_blocking_without_explicit_prune() {
-        let report = sync_ops::ApplyPreflightReport {
-            blockers: vec![sync_ops::RemovalBlocker {
-                parent: PathBuf::from("removed"),
-                child: PathBuf::from("removed/__pycache__"),
-                kind: sync_ops::RemovalBlockerType::Ignored,
-                pattern: Some("__pycache__".to_string()),
-                prunable: false,
-            }],
-        };
-
-        let error = ensure_preflight_report_clear("local", &report)
-            .unwrap_err()
-            .to_string();
-
+    fn only_unprunable_removal_blockers_block_a_sync() {
+        for prunable in [false, true] {
+            let report = sync_ops::ApplyPreflightReport {
+                blockers: vec![sync_ops::RemovalBlocker {
+                    parent: PathBuf::from("removed"),
+                    child: PathBuf::from("removed/__pycache__"),
+                    kind: sync_ops::RemovalBlockerType::Ignored,
+                    pattern: Some("__pycache__".to_string()),
+                    prunable,
+                }],
+            };
+            assert_eq!(report.has_unprunable_blockers(), !prunable);
+        }
+        let error = preflight_blocker_error("local").to_string();
         assert!(error.contains("directory removal blockers"), "{}", error);
         assert!(error.contains("--prune-ignored"), "{}", error);
-    }
-
-    #[test]
-    fn prunable_removal_blockers_do_not_block_preflight_report() {
-        let report = sync_ops::ApplyPreflightReport {
-            blockers: vec![sync_ops::RemovalBlocker {
-                parent: PathBuf::from("removed"),
-                child: PathBuf::from("removed/__pycache__"),
-                kind: sync_ops::RemovalBlockerType::Prune,
-                pattern: Some("__pycache__".to_string()),
-                prunable: true,
-            }],
-        };
-
-        ensure_preflight_report_clear("local", &report).unwrap();
-    }
-
-    #[test]
-    fn added_local_apply_actions_require_creatable_parent_capability() {
-        let actions = vec![Action::Local(Change::Added(
-            scan::DirEntryWithMeta::test_file(PathBuf::from(".git/objects/0c/object"), 0),
-        ))];
-
-        assert!(actions_require_creatable_added_parents(&actions));
-    }
-
-    #[test]
-    fn removals_do_not_require_creatable_parent_capability() {
-        let actions = vec![Action::Local(Change::Removed(
-            scan::DirEntryWithMeta::test_file(PathBuf::from("removed.txt"), 0),
-        ))];
-
-        assert!(!actions_require_creatable_added_parents(&actions));
-    }
-
-    #[test]
-    fn agreed_capabilities_intersects_client_and_server_capabilities() {
-        let info = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "0.3.2".to_string(),
-            capabilities: vec![
-                rpc::CAPABILITY_STREAMED_DETAILS.to_string(),
-                "server-only".to_string(),
-            ],
-        };
-
-        assert_eq!(
-            agreed_capabilities(&info),
-            vec![rpc::CAPABILITY_STREAMED_DETAILS]
-        );
-    }
-
-    #[test]
-    fn receipted_validation_selection_falls_back_for_legacy_servers() {
-        let legacy = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "legacy".to_string(),
-            capabilities: Vec::new(),
-        };
-        let receipted = rpc::ServerInfo {
-            capabilities: vec![rpc::CAPABILITY_STAGED_VALIDATION_RECEIPT.to_string()],
-            ..legacy.clone()
-        };
-
-        assert!(!remote_uses_receipted_validation(&legacy));
-        assert!(remote_uses_receipted_validation(&receipted));
-    }
-
-    #[test]
-    fn staged_marker_profile_selection_falls_back_for_legacy_servers() {
-        let legacy = rpc::ServerInfo {
-            protocol_version: rpc::PROTOCOL_VERSION,
-            duet_version: "legacy".to_string(),
-            capabilities: Vec::new(),
-        };
-        let profiled = rpc::ServerInfo {
-            capabilities: vec![rpc::CAPABILITY_STAGED_MARKER_PROFILE.to_string()],
-            ..legacy.clone()
-        };
-
-        assert!(!remote_uses_staged_marker_profile(&legacy));
-        assert!(remote_uses_staged_marker_profile(&profiled));
     }
 
     #[test]
@@ -4894,13 +3653,6 @@ mod tests {
             .find(|phase| phase.name == "staged_local_marker_preparing_to_prepared")
             .unwrap();
         assert_eq!(phase.ms, 1);
-    }
-
-    #[test]
-    fn format_capabilities_reports_none_for_empty_list() {
-        let capabilities: [&str; 0] = [];
-
-        assert_eq!(format_capabilities(&capabilities), "none");
     }
 
     #[test]

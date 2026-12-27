@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use color_eyre::eyre::{Result, WrapErr};
 use colored::*;
 
+use crate::actions::listing_size;
+use crate::root::SyncRoot;
 use crate::session::{self, StateLock};
+use crate::sync_error::{display_path, escape_control_chars, escape_lines};
 use crate::{full, profile, scan, state, sync};
 
 mod built_info {
@@ -28,7 +31,7 @@ FLAGS:
     -f, --force         in batch mode, apply what's possible, even if there are conflicts
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
-        --debug-info    print protocol and capability negotiation details
+        --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
         --prune-ignored delete ignored files/directories that block removing a synced parent
@@ -78,8 +81,9 @@ DRY RUN:
     or saving state.
 
 COMPATIBILITY:
-    Current peers use BLAKE2b-256 content digests. If either peer is older, Duet
-    warns and intentionally uses Adler-32 compatibility mode with V1 snapshots.
+    Both sides must run a duet with the same protocol version. Snapshots of older
+    releases are still read, and are saved in the current format after the next
+    sync.
 ",
         built_info::PKG_VERSION
     );
@@ -116,11 +120,10 @@ pub(crate) fn inspect(statefile: PathBuf) -> Result<()> {
 }
 
 pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result<()> {
-    let prf = profile::parse(&name)
-        .wrap_err_with(|| format!("Failed to read profile {}", name.yellow()))?;
-    println!("Using profile: {}", name.cyan());
+    let prf = profile::parse(&name).wrap_err_with(|| format!("Failed to read profile {}", name))?;
+    println!("Using profile: {}", escape_control_chars(&name).cyan());
 
-    let local_base = session::resolve_root(&full(&prf.local)?)?;
+    let local_root = session::open_root(&full(&prf.local)?)?;
     let scan_ignore = prf.scan_ignore();
 
     let statefile = match statefile {
@@ -132,31 +135,31 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
 
     let scan_started = state::unix_seconds();
     let mut current_entries = state::scan_entries(
-        &local_base,
+        &local_root,
         &PathBuf::from(""),
         &prf.locations,
         &scan_ignore,
     )
     .await?;
-    state::hash_manifest(&local_base, &mut current_entries).await?;
+    state::hash_manifest(&local_root, &mut current_entries).await?;
     state::forget_unsettled_identities(&mut current_entries, scan_started);
 
+    local_root.verify_in_place()?;
     // This replaces only one side's baseline, so it does not start a new generation.
     let header = state::SnapshotHeader {
-        canonical_root: Some(local_base),
+        canonical_root: Some(local_root.path().to_path_buf()),
         saved_at: scan_started,
         ..previous.unwrap_or_default()
     };
-    state::save_snapshot(&statefile, &current_entries, Some(&header))?;
+    state::save_snapshot(&statefile, &current_entries, &header)?;
     Ok(())
 }
 
 pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<()> {
-    let prf = profile::parse(&name)
-        .wrap_err_with(|| format!("Failed to read profile {}", name.yellow()))?;
-    println!("Using profile: {}", name.cyan());
+    let prf = profile::parse(&name).wrap_err_with(|| format!("Failed to read profile {}", name))?;
+    println!("Using profile: {}", escape_control_chars(&name).cyan());
 
-    let local_base = full(&prf.local)?;
+    let local_root = SyncRoot::open(&full(&prf.local)?)?;
     let scan_ignore = prf.scan_ignore();
 
     let statefile = match statefile {
@@ -165,22 +168,16 @@ pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<
     };
 
     let changes = state::old_and_changes(
-        &local_base,
+        &local_root,
         &scan::ScanScope::default(),
         &prf.locations,
         &scan_ignore,
         Some(&statefile),
-        true,
     )
     .await?;
 
     for c in changes.changes {
-        println!(
-            "{} {} {}",
-            c,
-            crate::actions::listing_size(&c),
-            c.path().display()
-        );
+        println!("{} {} {}", c, listing_size(&c), display_path(c.path()));
     }
 
     Ok(())
@@ -189,17 +186,18 @@ pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<
 pub(crate) fn info(name: String) -> Result<()> {
     println!(
         "Profile {} located at {}",
-        name.cyan(),
-        profile::location(&name)?.display().to_string().yellow()
+        escape_control_chars(&name).cyan(),
+        display_path(&profile::location(&name)?).yellow()
     );
     Ok(())
 }
 
 pub(crate) async fn walk(path: PathBuf) -> Result<()> {
+    let root = SyncRoot::open(&path)?;
     let locations = vec![scan::location::Location::Include(PathBuf::from("."))];
-    let entries = state::scan_entries(&path, &PathBuf::new(), &locations, &Vec::new()).await?;
+    let entries = state::scan_entries(&root, &PathBuf::new(), &locations, &Vec::new()).await?;
     for e in entries {
-        println!("{}", e.path().display());
+        println!("{}", display_path(e.path()));
     }
     Ok(())
 }
@@ -209,7 +207,7 @@ pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
     let report_no_marker = || {
         println!(
             "No unfinished Duet apply attempt for {}",
-            statefile.display()
+            display_path(&statefile)
         )
     };
     // Without a state directory there is nothing to recover. Locking would create it.
@@ -222,10 +220,10 @@ pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
     let _lock = StateLock::acquire(&statefile)?;
     match sync::describe_apply_attempt(&statefile)? {
         Some(description) => {
-            println!("{}", description);
+            println!("{}", escape_lines(&description));
             if clear && confirm_clear_recovery_marker(yes)? {
                 sync::clear_apply_attempt(&statefile)?;
-                println!("Removed recovery marker for {}", statefile.display());
+                println!("Removed recovery marker for {}", display_path(&statefile));
             }
         }
         None => report_no_marker(),

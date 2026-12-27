@@ -3,13 +3,14 @@ use color_eyre::eyre::Result;
 mod actions;
 mod cli;
 mod commands;
-mod io_wrappers;
+mod inbound;
 mod orchestrator;
 mod performance;
 mod profile;
 mod progress;
 mod remote;
 mod resolution;
+mod root;
 mod rpc;
 mod rustsync;
 mod scan;
@@ -17,9 +18,8 @@ mod session;
 mod state;
 mod sync;
 mod sync_error;
+mod transport;
 mod utils;
-#[macro_use]
-extern crate serde_derive;
 
 use cli::Command;
 use std::path::PathBuf;
@@ -28,7 +28,10 @@ use std::path::PathBuf;
 #[quit::main]
 pub async fn main() -> Result<()> {
     color_eyre::install()?;
+    run().await.map_err(sync_error::printable)
+}
 
+async fn run() -> Result<()> {
     match cli::parse_from_env()? {
         Command::Help => commands::show_help(),
         Command::Version { verbose } => commands::version(verbose),

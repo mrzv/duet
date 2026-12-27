@@ -7,40 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::{match_sorted, MatchSorted};
 
-use super::{DirEntryWithMeta, LegacyEntry};
+use super::DirEntryWithMeta;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Change {
     Added(DirEntryWithMeta),
     Removed(DirEntryWithMeta),
     Modified(DirEntryWithMeta, DirEntryWithMeta),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum LegacyChange {
-    Added(LegacyEntry),
-    Removed(LegacyEntry),
-    Modified(LegacyEntry, LegacyEntry),
-}
-
-impl From<LegacyChange> for Change {
-    fn from(change: LegacyChange) -> Self {
-        match change {
-            LegacyChange::Added(e) => Self::Added(e.into()),
-            LegacyChange::Removed(e) => Self::Removed(e.into()),
-            LegacyChange::Modified(a, b) => Self::Modified(a.into(), b.into()),
-        }
-    }
-}
-
-impl From<Change> for LegacyChange {
-    fn from(change: Change) -> Self {
-        match change {
-            Change::Added(e) => Self::Added(e.into()),
-            Change::Removed(e) => Self::Removed(e.into()),
-            Change::Modified(a, b) => Self::Modified(a.into(), b.into()),
-        }
-    }
 }
 
 impl Change {
@@ -64,26 +37,8 @@ impl Change {
     }
 }
 
+/// Whether both changes lead to the same entry, with digests to prove equal contents.
 pub fn same(x: &Change, y: &Change) -> bool {
-    same_with_file_contents(x, y, |d1, d2| match (d1.digest, d2.digest) {
-        (Some(a), Some(b)) => a == b,
-        _ => d1.checksum == d2.checksum,
-    })
-}
-
-pub fn same_strong(x: &Change, y: &Change) -> bool {
-    same_with_file_contents(
-        x,
-        y,
-        |d1, d2| matches!((d1.digest, d2.digest), (Some(a), Some(b)) if a == b),
-    )
-}
-
-fn same_with_file_contents(
-    x: &Change,
-    y: &Change,
-    same_file: impl FnOnce(&DirEntryWithMeta, &DirEntryWithMeta) -> bool,
-) -> bool {
     match (x, y) {
         (Change::Removed(_), Change::Removed(_)) => true,
         (Change::Added(d1), Change::Added(d2))
@@ -93,7 +48,7 @@ fn same_with_file_contents(
                 && d1.same_target(d2)
                 && d1.is_dir == d2.is_dir
                 && (d1.is_dir || d1.mtime == d2.mtime)
-                && (!d1.is_file() || same_file(d1, d2))
+                && (!d1.is_file() || matches!((d1.digest, d2.digest), (Some(a), Some(b)) if a == b))
         }
         _ => false,
     }

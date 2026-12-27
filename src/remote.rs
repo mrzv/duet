@@ -4,14 +4,11 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 
 use color_eyre::eyre::{eyre, Result, WrapErr};
-use essrpc::transports::BincodeAsyncClientTransport;
-use essrpc::AsyncRPCClient;
 use openssh::{RemoteChild, Session};
-use readwrite::ReadWriteTokio;
-use tokio::io::{BufReader as AsyncBufReader, BufWriter as AsyncBufWriter};
 use tokio::process::{Child, Command as TokioCommand};
 
-use crate::io_wrappers::{StdinWrapper, StdoutWrapper};
+use crate::rpc::Client;
+use crate::transport::{startup_timeout, Transport};
 
 pub(crate) fn parse_remote(remote: &String) -> Result<(String, Option<String>, String)> {
     let elements: Vec<&str> = remote.split_whitespace().collect();
@@ -53,6 +50,27 @@ impl Server<'_> {
         match self {
             Server::Local(server) => server.id().and_then(|id| i32::try_from(id).ok()),
             Server::Remote(_) => None,
+        }
+    }
+
+    async fn stop(self) {
+        match self {
+            Server::Local(mut child) => {
+                // The command may be a script that has started other processes.
+                #[cfg(unix)]
+                if let Some(group) = child.id().and_then(|id| i32::try_from(id).ok()) {
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+                if let Err(error) = child.kill().await {
+                    log::warn!("failed to stop the local duet server: {error}");
+                }
+            }
+            Server::Remote(child) => {
+                // Closing the session hangs up the remote command.
+                if let Err(error) = child.disconnect().await {
+                    log::warn!("failed to disconnect from the remote duet server: {error}");
+                }
+            }
         }
     }
 
@@ -118,57 +136,41 @@ pub(crate) async fn launch_server<'a>(
     }
 }
 
-pub(crate) fn get_remote<'a>(
-    server: &'a mut Server,
-) -> Result<
-    crate::rpc::DuetServerAsyncRPCClient<
-        BincodeAsyncClientTransport<
-            ReadWriteTokio<AsyncBufReader<StdoutWrapper>, AsyncBufWriter<StdinWrapper>>,
-        >,
-    >,
-> {
-    let (server_in, server_out) = match server {
-        Server::Local(server) => {
-            let server_in = server
+/// Connect to the server, which has just been launched. Unless that succeeds, the
+/// server is stopped: a command that is not Duet may never exit on its own.
+pub(crate) async fn connect(mut server: Server<'_>) -> Result<(Client, Server<'_>)> {
+    let transport = match &mut server {
+        Server::Local(child) => {
+            let stdin = child
                 .stdin
                 .take()
                 .ok_or_else(|| eyre!("failed to open local server stdin"))?;
-            let server_out = server
+            let stdout = child
                 .stdout
                 .take()
                 .ok_or_else(|| eyre!("failed to open local server stdout"))?;
-            (
-                StdinWrapper::TokioStdin(server_in),
-                StdoutWrapper::TokioStdout(server_out),
-            )
+            Transport::connect(stdout, stdin, startup_timeout()).await
         }
-        Server::Remote(server) => {
-            let server_in = server
+        Server::Remote(child) => {
+            let stdin = child
                 .stdin()
                 .take()
                 .ok_or_else(|| eyre!("failed to open remote server stdin"))?;
-            let server_out = server
+            let stdout = child
                 .stdout()
                 .take()
                 .ok_or_else(|| eyre!("failed to open remote server stdout"))?;
-            (
-                StdinWrapper::OpensshStdin(server_in),
-                StdoutWrapper::OpensshStdout(server_out),
-            )
+            Transport::connect(stdout, stdin, startup_timeout()).await
         }
     };
-
-    let server_io = ReadWriteTokio::new(
-        AsyncBufReader::new(server_out),
-        AsyncBufWriter::new(server_in),
-    );
-
-    Ok(DuetServerAsyncRPCClient::new(
-        BincodeAsyncClientTransport::new(server_io),
-    ))
+    match transport {
+        Ok(transport) => Ok((Client::new(transport), server)),
+        Err(error) => {
+            server.stop().await;
+            Err(error.into())
+        }
+    }
 }
-
-use crate::rpc::DuetServerAsyncRPCClient;
 
 #[cfg(test)]
 mod tests {

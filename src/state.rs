@@ -13,9 +13,10 @@ use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::actions::{Action, Actions};
 use crate::profile;
 use crate::progress;
-use crate::scan::change::LegacyChange;
+use crate::root::SyncRoot;
 use crate::scan::location::Locations;
 use crate::scan::{self, Change, DirEntryWithMeta, EntryV2, LegacyEntry};
 use crate::session::EntryCounts;
@@ -23,7 +24,6 @@ use crate::sync;
 
 pub type Entries = Vec<DirEntryWithMeta>;
 pub type Changes = Vec<Change>;
-pub type LegacyChanges = Vec<LegacyChange>;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DUETSNP\0";
 const SNAPSHOT_VERSION_V2: u8 = 2;
@@ -96,16 +96,12 @@ pub struct SnapshotSummary {
     pub header: Option<SnapshotHeader>,
 }
 
+/// What the server tells the client about its scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangesV2 {
+pub struct RemoteScan {
     pub changes: Changes,
-    pub current: Entries,
+    /// Whether the scanned entries must replace the baseline before syncing.
     pub migration_needed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionChanges {
-    pub changes: ChangesV2,
     /// What the snapshot tracked in the scope of the scan.
     pub tracked: EntryCounts,
     pub needs_save: bool,
@@ -232,29 +228,19 @@ pub fn load_entries_with_format(statefile: &Path) -> Result<LoadedEntries> {
 fn write_entries(
     writer: &mut impl Write,
     entries: &Entries,
-    header: Option<&SnapshotHeader>,
+    header: &SnapshotHeader,
 ) -> Result<()> {
     let config = bincode::config::legacy();
-    if let Some(header) = header {
-        header.validate()?;
-        writer.write_all(SNAPSHOT_MAGIC)?;
-        writer.write_all(&[SNAPSHOT_VERSION_V3])?;
-        encode_into_std_write(header, writer, config)?;
-        encode_into_std_write(entries, writer, config)?;
-    } else {
-        let legacy: Vec<LegacyEntry> = entries.iter().map(Into::into).collect();
-        encode_into_std_write(&legacy, writer, config)?;
-    }
+    header.validate()?;
+    writer.write_all(SNAPSHOT_MAGIC)?;
+    writer.write_all(&[SNAPSHOT_VERSION_V3])?;
+    encode_into_std_write(header, writer, config)?;
+    encode_into_std_write(entries, writer, config)?;
     Ok(())
 }
 
-/// Atomically replace a snapshot. Without a header it is saved as legacy V1, which
-/// is only for peers that cannot use anything newer.
-pub fn save_snapshot(
-    statefile: &Path,
-    entries: &Entries,
-    header: Option<&SnapshotHeader>,
-) -> Result<()> {
+/// Atomically replace a snapshot.
+pub fn save_snapshot(statefile: &Path, entries: &Entries, header: &SnapshotHeader) -> Result<()> {
     sync::validate_entries("state file", entries)?;
     if let Some(parent) = statefile.parent() {
         sync::create_dir_all_durable(parent)
@@ -297,7 +283,14 @@ pub(crate) fn test_header() -> SnapshotHeader {
 
 #[cfg(test)]
 pub(crate) fn save_entries(statefile: &Path, entries: &Entries) -> Result<()> {
-    save_snapshot(statefile, entries, Some(&test_header()))
+    save_snapshot(statefile, entries, &test_header())
+}
+
+/// Encode a snapshot as releases before 0.9 did, without a header or digests.
+#[cfg(test)]
+pub(crate) fn encode_v1(entries: &[DirEntryWithMeta]) -> Vec<u8> {
+    let entries: Vec<LegacyEntry> = entries.iter().map(Into::into).collect();
+    bincode::serde::encode_to_vec(&entries, bincode::config::legacy()).unwrap()
 }
 
 async fn collect_scan<F>(scanner: F, mut rx: mpsc::Receiver<DirEntryWithMeta>) -> Result<Entries>
@@ -345,13 +338,13 @@ where
 }
 
 pub async fn scan_entries(
-    base: &PathBuf,
+    root: &SyncRoot,
     path: &PathBuf,
     locations: &Locations,
     ignore: &profile::Ignore,
 ) -> Result<Entries> {
     scan_scope_entries(
-        base,
+        root,
         &scan::ScanScope::new(path.clone(), Vec::new()),
         locations,
         ignore,
@@ -360,21 +353,17 @@ pub async fn scan_entries(
 }
 
 pub async fn scan_scope_entries(
-    base: &PathBuf,
+    root: &SyncRoot,
     scope: &scan::ScanScope,
     locations: &Locations,
     ignore: &profile::Ignore,
 ) -> Result<Entries> {
-    let base = base.clone();
-    let scope = scope.clone();
-    let locations = locations.clone();
-    let ignore = ignore.clone();
     let (tx, rx) = mpsc::channel(32);
-    collect_scan(scan::scan_scope(&base, &scope, &locations, &ignore, tx), rx).await
+    collect_scan(scan::scan_scope(root, scope, locations, ignore, tx), rx).await
 }
 
-pub async fn hash_manifest(base: &PathBuf, entries: &mut Entries) -> Result<()> {
-    hash_manifest_with_limit(base, entries, hash_worker_limit()).await
+pub async fn hash_manifest(root: &SyncRoot, entries: &mut Entries) -> Result<()> {
+    hash_manifest_with_limit(root, entries, hash_worker_limit()).await
 }
 
 struct BlockingCancellationState {
@@ -546,19 +535,18 @@ fn positive_env_usize(name: &str, default: usize) -> usize {
 }
 
 async fn hash_work_with_limit(
-    base: &PathBuf,
+    root: &SyncRoot,
     mut work: Vec<(usize, DirEntryWithMeta)>,
     limit: usize,
 ) -> Result<Vec<(usize, DirEntryWithMeta)>> {
     assert!(limit > 0, "checksum concurrency limit must be nonzero");
     work.sort_by(|(_, a), (_, b)| a.path().cmp(b.path()));
     let pb = progress::count_bar(work.len() as u64, "hashing content")?;
-    let base = Arc::new(base.clone());
+    let root = root.clone();
     let buffer_size = hash_buffer_size();
     let worker_pb = pb.clone();
     let result = run_blocking_with_limit(work, limit, move |(index, mut entry), cancelled| {
-        let base = base.clone();
-        entry.compute_content_hashes(&base, buffer_size, || cancelled.is_cancelled())?;
+        entry.compute_content_hashes(&root, buffer_size, || cancelled.is_cancelled())?;
         worker_pb.inc(1);
         Ok((index, entry))
     })
@@ -568,7 +556,7 @@ async fn hash_work_with_limit(
 }
 
 pub(crate) async fn hash_manifest_with_limit(
-    base: &PathBuf,
+    root: &SyncRoot,
     entries: &mut Entries,
     limit: usize,
 ) -> Result<()> {
@@ -578,7 +566,7 @@ pub(crate) async fn hash_manifest_with_limit(
         .filter(|(_, entry)| entry.is_file())
         .map(|(index, entry)| (index, entry.clone()))
         .collect();
-    for (index, entry) in hash_work_with_limit(base, work, limit).await? {
+    for (index, entry) in hash_work_with_limit(root, work, limit).await? {
         entries[index] = entry;
     }
     Ok(())
@@ -588,6 +576,64 @@ pub fn replace_scope(entries: &mut Entries, scope: &scan::ScanScope, current: &E
     entries.retain(|entry| !scope.selected(entry.path()));
     entries.extend(current.iter().cloned());
     entries.sort();
+}
+
+/// The changes that one side has yet to apply. Both sides already have the others.
+pub fn pending_changes(actions: &Actions) -> Changes {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Local(change)
+            | Action::Remote(change)
+            | Action::ResolvedLocal(_, change)
+            | Action::ResolvedRemote(_, change) => Some(change.clone()),
+            Action::Conflict(_, _) | Action::Identical(_, _) => None,
+        })
+        .collect()
+}
+
+/// Replace a baseline that cannot prove contents equal with what the scan found. For
+/// changes that are still pending, both sides record what these replace instead. If the
+/// sync stops after saving only some of them, the next one then finds the rest.
+pub fn set_migration_baseline(
+    entries: &mut Entries,
+    scope: &scan::ScanScope,
+    current: &Entries,
+    pending: &Changes,
+) {
+    replace_scope(entries, scope, current);
+    let is_pending = |entry: &DirEntryWithMeta| {
+        pending
+            .binary_search_by(|change| change.path().cmp(entry.path()))
+            .is_ok()
+    };
+    entries.retain(|entry| !is_pending(entry));
+    entries.extend(pending.iter().filter_map(|change| match change {
+        Change::Added(_) => None,
+        Change::Removed(old) | Change::Modified(old, _) => {
+            // The identity may come from the other side.
+            let mut old = old.clone();
+            old.forget_precise_identity();
+            Some(old)
+        }
+    }));
+    entries.sort();
+}
+
+pub fn changed_bytes(changes: &Changes) -> u64 {
+    changes
+        .iter()
+        .map(|change| match change {
+            Change::Added(entry) | Change::Removed(entry) if entry.is_file() => entry.size(),
+            Change::Modified(old, new)
+                if new.is_file() && (!old.is_file() || !old.same_contents(new)) =>
+            {
+                new.size()
+            }
+            Change::Modified(old, new) if old.is_file() && !new.is_file() => old.size(),
+            _ => 0,
+        })
+        .fold(0, u64::saturating_add)
 }
 
 fn find_entry(entries: &Entries, path: &Path) -> Option<usize> {
@@ -627,36 +673,25 @@ pub(crate) fn forget_unsettled_identities(entries: &mut Entries, scan_started: i
 }
 
 pub async fn old_and_changes(
-    base: &PathBuf,
+    root: &SyncRoot,
     scope: &scan::ScanScope,
     locations: &Locations,
     ignore: &profile::Ignore,
     statefile: Option<&PathBuf>,
-    strong: bool,
 ) -> Result<ScanContext> {
     let scan_started = unix_seconds();
-    old_and_changes_since(
-        scan_started,
-        base,
-        scope,
-        locations,
-        ignore,
-        statefile,
-        strong,
-    )
-    .await
+    old_and_changes_since(scan_started, root, scope, locations, ignore, statefile).await
 }
 
 async fn old_and_changes_since(
     scan_started: i64,
-    base: &PathBuf,
+    root: &SyncRoot,
     scope: &scan::ScanScope,
     locations: &Locations,
     ignore: &profile::Ignore,
     statefile: Option<&PathBuf>,
-    strong: bool,
 ) -> Result<ScanContext> {
-    let restricted_current_scan = scan_scope_entries(base, scope, locations, ignore);
+    let restricted_current_scan = scan_scope_entries(root, scope, locations, ignore);
     let loaded = async {
         match statefile {
             Some(path) => load_entries_with_format(path),
@@ -680,21 +715,37 @@ async fn old_and_changes_since(
     all_old.retain(|entry| !scan::is_internal_path(entry.path()));
     let mut current = current?;
     current.retain(|entry| scope.selected(entry.path()));
-    let restricted_old: Vec<_> = all_old
+    let mut restricted_old: Vec<_> = all_old
         .iter()
         .filter(|e| scope.selected(e.path()))
         .collect();
+    let mut changes: Changes =
+        scan::changes(restricted_old.iter().copied(), current.iter()).collect();
+    // The rules of the profile may have started to exclude what the snapshot lists. Such
+    // entries only look removed, and must not be, neither here nor on the other side.
+    // They are no longer synchronized, so forget them. If they stayed, they would also
+    // count as tracked, and as already synchronized once they are included again. What
+    // is only excluded from this sync is not in the scope, and stays.
+    let filter = scan::ScanFilter::new(scope, locations, ignore)?;
+    let is_excluded =
+        |change: &Change| matches!(change, Change::Removed(_)) && !filter.reports(change.path());
+    let excluded: Vec<_> = changes
+        .iter()
+        .filter(|change| is_excluded(change))
+        .map(|change| change.path().clone())
+        .collect();
+    if !excluded.is_empty() {
+        changes.retain(|change| !is_excluded(change));
+        restricted_old.retain(|old| excluded.binary_search(old.path()).is_err());
+    }
     let tracked = EntryCounts::of(restricted_old.iter().copied());
     if format == SnapshotFormat::LegacyV1 {
         log::debug!("loaded headerless V1 snapshot");
     }
-    let migration_needed = strong
-        && (format == SnapshotFormat::LegacyV1
-            || restricted_old
-                .iter()
-                .any(|old| old.is_file() && old.digest().is_none()));
-    let mut changes: Changes =
-        scan::changes(restricted_old.iter().copied(), current.iter()).collect();
+    let migration_needed = format == SnapshotFormat::LegacyV1
+        || restricted_old
+            .iter()
+            .any(|old| old.is_file() && old.digest().is_none());
     // Indices into `current` whose contents have to be read, and the baselines of
     // those that only a content comparison can prove unchanged.
     let mut unhashed = Vec::new();
@@ -719,14 +770,14 @@ async fn old_and_changes_since(
     }
 
     if migration_needed {
-        hash_manifest(base, &mut current).await?;
+        hash_manifest(root, &mut current).await?;
     } else {
         let work = unhashed
             .into_iter()
             .filter(|index| current[*index].is_file())
             .map(|index| (index, current[index].clone()))
             .collect();
-        for (index, entry) in hash_work_with_limit(base, work, hash_worker_limit()).await? {
+        for (index, entry) in hash_work_with_limit(root, work, hash_worker_limit()).await? {
             current[index] = entry;
         }
     }
@@ -748,7 +799,11 @@ async fn old_and_changes_since(
     }
     changes.sort();
 
-    let mut needs_save = strong && saved_at.is_some() && format != SnapshotFormat::V3;
+    let mut needs_save =
+        !excluded.is_empty() || (saved_at.is_some() && format != SnapshotFormat::V3);
+    if !excluded.is_empty() {
+        all_old.retain(|old| excluded.binary_search(old.path()).is_err());
+    }
     for old in all_old.iter_mut().filter(|old| old.is_file()) {
         let changed = changes
             .binary_search_by(|change| change.path().cmp(old.path()))
@@ -759,35 +814,13 @@ async fn old_and_changes_since(
         if let Some(entry) = verified {
             // Remember the identity just verified, so the next saved snapshot
             // matches the live file even if nothing was synchronized.
-            needs_save |= strong
-                && entry.has_precise_identity()
+            needs_save |= entry.has_precise_identity()
                 && (is_racily_clean(old, entry, saved_at) || !old.same_disk_identity(entry));
             *old = entry.clone();
         } else if saved_at.map_or(true, |saved_at| old.touched_at_or_after(saved_at)) {
             // Out of scope, or part of an unapplied change. A newer snapshot would
             // move the cutoff past this entry and hide an edit it cannot rule out.
             old.forget_precise_identity();
-        }
-    }
-
-    if !strong {
-        // The legacy protocol drops digests. Drop them here too, so that both sides
-        // decide from the same fields whether a file needs its contents sent.
-        all_old
-            .iter_mut()
-            .chain(&mut current)
-            .for_each(DirEntryWithMeta::clear_digest);
-        for change in &mut changes {
-            match change {
-                Change::Added(entry) | Change::Removed(entry) => entry.clear_digest(),
-                Change::Modified(old, new) => {
-                    if old.is_file() && new.is_file() && !old.same_content_hashes(new) {
-                        old.mark_contents_changed(new);
-                    }
-                    old.clear_digest();
-                    new.clear_digest();
-                }
-            }
         }
     }
 
@@ -981,13 +1014,19 @@ mod tests {
     async fn blocking_worker_cancels_active_paths_after_first_error() {
         let later_stopped = Arc::new(AtomicBool::new(false));
         let later_stopped_by_worker = later_stopped.clone();
+        // The failure must not come before the later path is being worked on.
+        let both_started = std::sync::Barrier::new(2);
         let error = run_blocking_with_limit(vec![0, 1, 2], 3, move |item, cancelled| match item {
             0 => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 Ok(())
             }
-            1 => Err(eyre!("first")),
+            1 => {
+                both_started.wait();
+                Err(eyre!("first"))
+            }
             2 => {
+                both_started.wait();
                 while !cancelled.is_cancelled() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1006,13 +1045,19 @@ mod tests {
     async fn blocking_worker_panic_cancels_later_paths() {
         let later_stopped = Arc::new(AtomicBool::new(false));
         let later_stopped_by_worker = later_stopped.clone();
+        // The failure must not come before the later path is being worked on.
+        let both_started = std::sync::Barrier::new(2);
         let error = run_blocking_with_limit(vec![0, 1, 2], 3, move |item, cancelled| match item {
             0 => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 Ok(())
             }
-            1 => panic!("injected worker panic"),
+            1 => {
+                both_started.wait();
+                panic!("injected worker panic")
+            }
             2 => {
+                both_started.wait();
                 while !cancelled.is_cancelled() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1041,10 +1086,10 @@ mod tests {
         ];
         let mut serial = original.clone();
         let mut parallel = original;
-        hash_manifest_with_limit(&dir.path().to_path_buf(), &mut serial, 1)
+        hash_manifest_with_limit(&SyncRoot::open(dir.path()).unwrap(), &mut serial, 1)
             .await
             .unwrap();
-        hash_manifest_with_limit(&dir.path().to_path_buf(), &mut parallel, 8)
+        hash_manifest_with_limit(&SyncRoot::open(dir.path()).unwrap(), &mut parallel, 8)
             .await
             .unwrap();
         let hashes = |entries: &Entries| {
@@ -1059,11 +1104,13 @@ mod tests {
             DirEntryWithMeta::test_file_from_path(PathBuf::from("a"), &dir.path().join("a")),
             DirEntryWithMeta::test_file(PathBuf::from("missing"), 0),
         ];
-        assert!(
-            hash_manifest_with_limit(&dir.path().to_path_buf(), &mut with_missing, 2)
-                .await
-                .is_err()
-        );
+        assert!(hash_manifest_with_limit(
+            &SyncRoot::open(dir.path()).unwrap(),
+            &mut with_missing,
+            2
+        )
+        .await
+        .is_err());
         assert_eq!(with_missing[0].checksum(), 0);
         assert_eq!(with_missing[0].digest(), None);
     }
@@ -1081,7 +1128,7 @@ mod tests {
         }
         let locations = vec![crate::scan::location::Location::Include(PathBuf::new())];
         let first = scan_entries(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &PathBuf::new(),
             &locations,
             &Vec::new(),
@@ -1089,7 +1136,7 @@ mod tests {
         .await
         .unwrap();
         let second = scan_entries(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &PathBuf::new(),
             &locations,
             &Vec::new(),
@@ -1111,8 +1158,7 @@ mod tests {
     #[test]
     fn legacy_snapshot_is_headerless_and_round_trips_exactly() {
         let entries = vec![DirEntryWithMeta::test_file(PathBuf::from("a"), 0x12345678)];
-        let mut bytes = Vec::new();
-        write_entries(&mut bytes, &entries, None).unwrap();
+        let bytes = encode_v1(&entries);
         assert!(!bytes.starts_with(SNAPSHOT_MAGIC));
         let loaded = decode_entries(&bytes).unwrap();
         assert_eq!(loaded.format, SnapshotFormat::LegacyV1);
@@ -1134,8 +1180,7 @@ mod tests {
             0x78, 0x56, 0x34, 0x12, // Adler-32
         ];
         let entries = vec![DirEntryWithMeta::test_file(PathBuf::from("a"), 0x12345678)];
-        let mut encoded = Vec::new();
-        write_entries(&mut encoded, &entries, None).unwrap();
+        let encoded = encode_v1(&entries);
 
         assert_eq!(encoded, V1_BYTES);
         let decoded = decode_entries(V1_BYTES).unwrap();
@@ -1147,16 +1192,15 @@ mod tests {
     async fn empty_legacy_snapshot_still_requires_v2_migration() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state");
-        save_snapshot(&state_path, &Vec::new(), None).unwrap();
+        std::fs::write(&state_path, encode_v1(&[])).unwrap();
         let locations = vec![crate::scan::location::Location::Include(PathBuf::new())];
 
         let context = old_and_changes(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &scan::ScanScope::default(),
             &locations,
             &Vec::new(),
             Some(&state_path),
-            true,
         )
         .await
         .unwrap();
@@ -1169,7 +1213,7 @@ mod tests {
         let mut entry = DirEntryWithMeta::test_file(PathBuf::from("a"), 7);
         entry.set_digest(Some(ContentDigest([9; 32])));
         let mut bytes = Vec::new();
-        write_entries(&mut bytes, &vec![entry], Some(&test_header())).unwrap();
+        write_entries(&mut bytes, &vec![entry], &test_header()).unwrap();
         assert!(bytes.starts_with(SNAPSHOT_MAGIC));
         let loaded = decode_entries(&bytes).unwrap();
         assert_eq!(loaded.format, SnapshotFormat::V3);
@@ -1192,7 +1236,7 @@ mod tests {
         };
 
         let mut bytes = Vec::new();
-        write_entries(&mut bytes, &entries, Some(&header)).unwrap();
+        write_entries(&mut bytes, &entries, &header).unwrap();
         assert_eq!(
             decode_entries(&bytes).unwrap().header.as_ref(),
             Some(&header)
@@ -1201,9 +1245,7 @@ mod tests {
         let summary = |header| Some(SnapshotSummary { header });
         assert_eq!(load_summary(&state).unwrap(), summary(Some(header.clone())));
 
-        let mut legacy = Vec::new();
-        write_entries(&mut legacy, &entries, None).unwrap();
-        std::fs::write(&state, &legacy).unwrap();
+        std::fs::write(&state, encode_v1(&entries)).unwrap();
         assert_eq!(load_summary(&state).unwrap(), summary(None));
 
         for (pair_id, generation) in [("", 1), ("short", 1), (header.pair_id.as_str(), 0)] {
@@ -1212,7 +1254,7 @@ mod tests {
                 generation,
                 ..header.clone()
             };
-            assert!(write_entries(&mut Vec::new(), &entries, Some(&invalid)).is_err());
+            assert!(write_entries(&mut Vec::new(), &entries, &invalid).is_err());
         }
     }
 
@@ -1225,7 +1267,7 @@ mod tests {
             ..test_header()
         };
         for (file_time, cutoff) in [(5000, 1000), (900, 900)] {
-            save_snapshot(&state, &Vec::new(), Some(&header)).unwrap();
+            save_snapshot(&state, &Vec::new(), &header).unwrap();
             filetime::set_file_mtime(&state, filetime::FileTime::from_unix_time(file_time, 0))
                 .unwrap();
             let loaded = load_entries_with_format(&state).unwrap();
@@ -1237,21 +1279,18 @@ mod tests {
     async fn saving_is_worthwhile_only_after_verifying_something() {
         let baseline = Baseline::new(b"contents").await;
         baseline.date_snapshot(1);
-        assert!(!baseline.context(true).await.needs_save);
+        assert!(!baseline.context().await.needs_save);
 
         // A racy entry was read again, but only a settled one can be trusted.
         baseline.date_snapshot(0);
-        assert!(baseline.context(true).await.needs_save);
-        assert!(!baseline.context(false).await.needs_save);
-        let unsettled = baseline
-            .context_since(0, scan::ScanScope::default(), true)
-            .await;
+        assert!(baseline.context().await.needs_save);
+        let unsettled = baseline.context_since(0, scan::ScanScope::default()).await;
         assert!(!unsettled.needs_save);
 
         // So was one whose host-local identity changed.
         std::fs::hard_link(baseline.file(), baseline.dir.path().join("link")).unwrap();
         baseline.date_snapshot(1);
-        assert!(baseline.context(true).await.needs_save);
+        assert!(baseline.context().await.needs_save);
     }
 
     #[test]
@@ -1298,8 +1337,10 @@ mod tests {
             std::fs::create_dir(&base).unwrap();
             std::fs::write(base.join("file"), contents).unwrap();
             let baseline = Self { dir, base, state };
-            let mut entries = baseline.context(true).await.current;
-            hash_manifest(&baseline.base, &mut entries).await.unwrap();
+            let mut entries = baseline.context().await.current;
+            hash_manifest(&SyncRoot::open(&baseline.base).unwrap(), &mut entries)
+                .await
+                .unwrap();
             save_entries(&baseline.state, &entries).unwrap();
             baseline
         }
@@ -1308,30 +1349,23 @@ mod tests {
             self.base.join("file")
         }
 
-        async fn context(&self, strong: bool) -> ScanContext {
-            self.scoped_context(scan::ScanScope::default(), strong)
-                .await
+        async fn context(&self) -> ScanContext {
+            self.scoped_context(scan::ScanScope::default()).await
         }
 
         /// Scan as if the file had settled well before the scan started.
-        async fn scoped_context(&self, scope: scan::ScanScope, strong: bool) -> ScanContext {
-            self.context_since(i64::MAX, scope, strong).await
+        async fn scoped_context(&self, scope: scan::ScanScope) -> ScanContext {
+            self.context_since(i64::MAX, scope).await
         }
 
-        async fn context_since(
-            &self,
-            scan_started: i64,
-            scope: scan::ScanScope,
-            strong: bool,
-        ) -> ScanContext {
+        async fn context_since(&self, scan_started: i64, scope: scan::ScanScope) -> ScanContext {
             old_and_changes_since(
                 scan_started,
-                &self.base,
+                &SyncRoot::open(&self.base).unwrap(),
                 &scope,
                 &vec![crate::scan::location::Location::Include(PathBuf::new())],
                 &Vec::new(),
                 Some(&self.state),
-                strong,
             )
             .await
             .unwrap()
@@ -1372,7 +1406,7 @@ mod tests {
         )
         .unwrap();
 
-        let context = baseline.context(true).await;
+        let context = baseline.context().await;
         let [Change::Modified(old, new)] = &context.changes[..] else {
             panic!("expected one modification, got {:?}", context.changes);
         };
@@ -1383,28 +1417,29 @@ mod tests {
     #[tokio::test]
     async fn racily_clean_file_is_rehashed_and_promoted_when_contents_differ() {
         let baseline = Baseline::new(b"updated").await;
-        for (strong, digest) in [(true, true), (false, true), (false, false)] {
+        for digest in [true, false] {
             baseline.record_as(b"initial", digest);
             for seconds_after_file in [-1, 0] {
                 baseline.date_snapshot(seconds_after_file);
-                let context = baseline.context(strong).await;
+                let context = baseline.context().await;
                 let [Change::Modified(old, new)] = &context.changes[..] else {
                     panic!("expected one modification, got {:?}", context.changes);
                 };
                 assert_ne!(old.checksum(), new.checksum());
                 assert!(!old.same_contents(new));
                 assert_eq!(new.checksum(), adler32::adler32(&b"updated"[..]).unwrap());
-                assert_eq!(new.digest().is_some(), strong);
+                assert!(new.digest().is_some());
                 assert_eq!(context.all_old[0].checksum(), old.checksum());
             }
-            // An older identity is trusted without reading the file.
+            // An older identity is trusted without reading the file, unless the baseline
+            // still lacks a digest.
             baseline.date_snapshot(1);
-            assert!(baseline.context(strong).await.changes.is_empty());
+            assert_eq!(baseline.context().await.changes.is_empty(), digest);
         }
 
         baseline.record_as(b"updated", true);
         baseline.date_snapshot(0);
-        assert!(baseline.context(true).await.changes.is_empty());
+        assert!(baseline.context().await.changes.is_empty());
     }
 
     #[tokio::test]
@@ -1425,23 +1460,21 @@ mod tests {
             scan::ScanScope::new(PathBuf::new(), vec![PathBuf::from("file")]),
             scan::ScanScope::default(),
         ] {
-            for (strong, header) in [(true, Some(test_header())), (false, None)] {
-                baseline.record_as(b"initial", true);
-                baseline.date_snapshot(0);
-                // Repeated saves must not lose the mark either.
-                for _ in 0..2 {
-                    let context = baseline.scoped_context(scope.clone(), strong).await;
-                    save_snapshot(&baseline.state, &context.all_old, header.as_ref()).unwrap();
-                    baseline.date_snapshot(10);
-                }
-                assert_edit_visible(&baseline.context(strong).await);
+            baseline.record_as(b"initial", true);
+            baseline.date_snapshot(0);
+            // Repeated saves must not lose the mark either.
+            for _ in 0..2 {
+                let context = baseline.scoped_context(scope.clone()).await;
+                save_entries(&baseline.state, &context.all_old).unwrap();
+                baseline.date_snapshot(10);
             }
+            assert_edit_visible(&baseline.context().await);
         }
 
         // Verifying the file restores its precise identity.
         baseline.record_as(b"updated", true);
         baseline.date_snapshot(0);
-        let context = baseline.context(true).await;
+        let context = baseline.context().await;
         assert!(context.changes.is_empty());
         assert!(context.all_old[0].has_precise_identity());
     }
@@ -1460,7 +1493,7 @@ mod tests {
         entries.sort();
         save_entries(&baseline.state, &entries).unwrap();
 
-        let context = baseline.context(true).await;
+        let context = baseline.context().await;
 
         assert!(context.changes.is_empty(), "{:?}", context.changes);
         assert_eq!(context.all_old.len(), 1);
@@ -1475,7 +1508,7 @@ mod tests {
         std::fs::set_permissions(baseline.file(), mode).unwrap();
         std::fs::hard_link(baseline.file(), baseline.dir.path().join("link")).unwrap();
 
-        let context = baseline.context(true).await;
+        let context = baseline.context().await;
 
         assert!(context.changes.is_empty(), "{:?}", context.changes);
         // The refreshed baseline describes the live file.
@@ -1489,10 +1522,11 @@ mod tests {
 
     #[test]
     fn entries_without_precise_identity_are_always_racy() {
-        let mut bytes = Vec::new();
         let precise = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
-        write_entries(&mut bytes, &vec![precise.clone()], None).unwrap();
-        let coarse = decode_entries(&bytes).unwrap().entries.remove(0);
+        let coarse = decode_entries(&encode_v1(&[precise.clone()]))
+            .unwrap()
+            .entries
+            .remove(0);
 
         assert!(!is_racily_clean(&precise, &precise, Some(1)));
         assert!(is_racily_clean(&precise, &precise, Some(0)));
@@ -1511,7 +1545,7 @@ mod tests {
             baseline.record_as(b"updated", true);
             baseline.date_snapshot(0);
             let mut context = baseline
-                .context_since(scan_started, scan::ScanScope::default(), true)
+                .context_since(scan_started, scan::ScanScope::default())
                 .await;
             assert!(context.changes.is_empty());
             for entries in [&context.current, &context.all_old] {
@@ -1529,7 +1563,7 @@ mod tests {
             save_entries(&baseline.state, &context.all_old).unwrap();
             baseline.date_snapshot(3600);
 
-            let found = !baseline.context(true).await.changes.is_empty();
+            let found = !baseline.context().await.changes.is_empty();
             // Once the second has passed, such an edit would have moved ctime.
             assert_eq!(found, !settled);
         }
@@ -1540,9 +1574,7 @@ mod tests {
         let baseline = Baseline::new(b"initial").await;
         std::fs::write(baseline.file(), b"longer update").unwrap();
 
-        let context = baseline
-            .context_since(0, scan::ScanScope::default(), true)
-            .await;
+        let context = baseline.context_since(0, scan::ScanScope::default()).await;
 
         // The changed entry becomes this side's new baseline once it is synced.
         assert!(
@@ -1575,16 +1607,15 @@ mod tests {
             DirEntryWithMeta::test_file(PathBuf::from("outside"), 1),
             DirEntryWithMeta::test_file(PathBuf::from("scope/in"), 2),
         ];
-        save_snapshot(&state_path, &old, None).unwrap();
+        std::fs::write(&state_path, encode_v1(&old)).unwrap();
         let locations = vec![crate::scan::location::Location::Include(PathBuf::new())];
 
         let context = old_and_changes(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &scan::ScanScope::new(PathBuf::from("scope"), Vec::new()),
             &locations,
             &Vec::new(),
             Some(&state_path),
-            true,
         )
         .await
         .unwrap();
@@ -1628,18 +1659,17 @@ mod tests {
             DirEntryWithMeta::test_file(PathBuf::from("tree/keep"), 1),
             DirEntryWithMeta::test_file(PathBuf::from("tree/skip"), 2),
         ];
-        save_snapshot(&state_path, &old, None).unwrap();
+        std::fs::write(&state_path, encode_v1(&old)).unwrap();
         let locations = vec![crate::scan::location::Location::Include(PathBuf::new())];
         let excluded_scope =
             scan::ScanScope::new(PathBuf::from("tree"), vec![PathBuf::from("tree/skip")]);
 
         let excluded = old_and_changes(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &excluded_scope,
             &locations,
             &Vec::new(),
             Some(&state_path),
-            true,
         )
         .await
         .unwrap();
@@ -1655,12 +1685,11 @@ mod tests {
         save_entries(&state_path, &migrated).unwrap();
 
         let rerun = old_and_changes(
-            &dir.path().to_path_buf(),
+            &SyncRoot::open(dir.path()).unwrap(),
             &scan::ScanScope::new(PathBuf::from("tree"), Vec::new()),
             &locations,
             &Vec::new(),
             Some(&state_path),
-            true,
         )
         .await
         .unwrap();
@@ -1668,5 +1697,175 @@ mod tests {
             .changes
             .iter()
             .any(|change| change.path() == Path::new("tree/skip")));
+    }
+
+    fn digested_file(path: &str, contents: &[u8]) -> DirEntryWithMeta {
+        let size = contents.len() as u64;
+        let mut entry = DirEntryWithMeta::test_file_with_size(PathBuf::from(path), size, 0);
+        entry.set_digest(Some(sync::content_digest(contents)));
+        entry
+    }
+
+    #[test]
+    fn pending_changes_are_the_ones_that_a_sync_applies() {
+        let added = |path: &str| Change::Added(digested_file(path, b"new"));
+        let actions = vec![
+            Action::Local(added("a")),
+            Action::Remote(added("b")),
+            Action::Conflict(added("c"), added("c")),
+            Action::Identical(added("d"), added("d")),
+            Action::ResolvedLocal((added("e"), added("e")), added("e")),
+            Action::ResolvedRemote((added("f"), added("f")), added("f")),
+        ];
+
+        let pending = pending_changes(&actions);
+
+        let paths = pending.iter().map(|change| change.path().to_str().unwrap());
+        assert_eq!(paths.collect::<Vec<_>>(), ["a", "b", "e", "f"]);
+    }
+
+    #[test]
+    fn migration_baselines_keep_pending_changes_discoverable() {
+        let file = digested_file;
+        let current = vec![
+            file("s/added-here", b"new"),
+            file("s/edited-here", b"edited"),
+            file("s/edited-there", b"old"),
+            file("s/removed-there", b"old"),
+            file("s/same", b"same"),
+        ];
+        let pending = vec![
+            Change::Added(file("s/added-here", b"new")),
+            Change::Added(file("s/added-there", b"new")),
+            Change::Modified(
+                file("s/edited-here", b"old"),
+                file("s/edited-here", b"edited"),
+            ),
+            Change::Modified(
+                file("s/edited-there", b"old"),
+                file("s/edited-there", b"new"),
+            ),
+            Change::Removed(file("s/removed-here", b"old")),
+            Change::Removed(file("s/removed-there", b"old")),
+        ];
+        // What a restricted sync does not look at stays as it was.
+        let mut entries = vec![
+            file("other", b"unrelated"),
+            file("s/gone-on-both-sides", b"old"),
+            file("s/same", b"stale"),
+        ];
+        let scope = scan::ScanScope::new(PathBuf::from("s"), Vec::new());
+
+        set_migration_baseline(&mut entries, &scope, &current, &pending);
+
+        let found = entries
+            .iter()
+            .map(|entry| (entry.path().to_str().unwrap(), entry.digest().unwrap()))
+            .collect::<Vec<_>>();
+        let expected: [(&str, &[u8]); 6] = [
+            ("other", b"unrelated"),
+            ("s/edited-here", b"old"),
+            ("s/edited-there", b"old"),
+            ("s/removed-here", b"old"),
+            ("s/removed-there", b"old"),
+            ("s/same", b"same"),
+        ];
+        assert_eq!(
+            found,
+            expected.map(|(path, contents)| (path, sync::content_digest(contents)))
+        );
+        // The identity of an entry from the other side proves nothing about this one.
+        for entry in &entries {
+            let is_pending = pending.iter().any(|change| change.path() == entry.path());
+            assert_eq!(entry.has_precise_identity(), !is_pending);
+        }
+    }
+
+    #[test]
+    fn changed_bytes_of_untrusted_sizes_do_not_overflow() {
+        let huge = |path: &str| {
+            let path = PathBuf::from(path);
+            Change::Added(DirEntryWithMeta::test_file_with_size(path, u64::MAX, 0))
+        };
+        assert_eq!(changed_bytes(&vec![huge("a"), huge("b")]), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn contents_are_read_from_the_scanned_root_after_it_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("file"), b"original").unwrap();
+        let root = SyncRoot::open(&base).unwrap();
+        let locations = vec![crate::scan::location::Location::Include(PathBuf::new())];
+        let mut entries = scan_entries(&root, &PathBuf::new(), &locations, &Vec::new())
+            .await
+            .unwrap();
+
+        std::fs::rename(&base, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("file"), b"replaced").unwrap();
+        hash_manifest(&root, &mut entries).await.unwrap();
+
+        assert_eq!(entries[0].digest(), Some(sync::content_digest(b"original")));
+    }
+
+    #[tokio::test]
+    async fn newly_excluded_entries_leave_the_baseline() {
+        let baseline = Baseline::new(b"contents").await;
+        for name in ["ignored.tmp", "private", "temporary"] {
+            std::fs::write(baseline.base.join(name), name).unwrap();
+        }
+        let root = SyncRoot::open(&baseline.base).unwrap();
+        let mut entries = baseline.context().await.current;
+        hash_manifest(&root, &mut entries).await.unwrap();
+        save_entries(&baseline.state, &entries).unwrap();
+        baseline.date_snapshot(3600);
+        assert!(!baseline.context().await.needs_save);
+        // This one is not even there anymore.
+        std::fs::remove_file(baseline.base.join("private")).unwrap();
+
+        let include = crate::scan::location::Location::Include(PathBuf::new());
+        let exclude = crate::scan::location::Location::Exclude(PathBuf::from("private"));
+        let scan = |scope: scan::ScanScope, ignore: Vec<String>| {
+            let locations = vec![include.clone(), exclude.clone()];
+            let (root, state) = (root.clone(), baseline.state.clone());
+            async move {
+                let context = old_and_changes_since(
+                    i64::MAX,
+                    &root,
+                    &scope,
+                    &locations,
+                    &ignore,
+                    Some(&state),
+                )
+                .await
+                .unwrap();
+                let listed: Vec<_> = context
+                    .all_old
+                    .iter()
+                    .map(|entry| entry.path().display().to_string())
+                    .collect();
+                assert!(context.changes.is_empty(), "{:?}", context.changes);
+                (listed, context.tracked.files, context.needs_save)
+            }
+        };
+        let ignore = vec!["*.tmp".to_string()];
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let everything = scan(scan::ScanScope::default(), ignore.clone()).await;
+        assert_eq!(everything, (names(&["file", "temporary"]), 2, true));
+        // What only this sync leaves out stays, whatever the rules say about it.
+        let excludes = vec![PathBuf::from("temporary"), PathBuf::from("private")];
+        let excluded = scan(
+            scan::ScanScope::new(PathBuf::new(), excludes),
+            ignore.clone(),
+        )
+        .await;
+        let expected = names(&["file", "private", "temporary"]);
+        assert_eq!(excluded, (expected, 1, true));
+        let restricted = scan::ScanScope::new(PathBuf::from("file"), Vec::new());
+        let (listed, tracked, needs_save) = scan(restricted, ignore).await;
+        assert_eq!((listed.len(), tracked, needs_save), (4, 1, false));
     }
 }

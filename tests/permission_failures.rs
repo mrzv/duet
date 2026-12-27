@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -522,6 +522,8 @@ fn staged_validation_catches_remote_permission_race_before_commit() {
     let local_link = case.local.join("link");
     let remote_link = case.remote.join("link");
     write(&local_link, "initial");
+    // Setting another mode below only races with the sync if this was not it already.
+    chmod(&local_link, 0o644);
     assert_success(case.sync());
 
     fs::remove_file(&local_link).unwrap();
@@ -681,6 +683,118 @@ fn sigint_after_staged_commit_finishes_state_and_exits_successfully() {
     assert_no_staging_directory(&case.remote);
 }
 
+/// Replace one root after both sides have committed, but before they save snapshots.
+fn replace_root_after_commit(symlinked: bool) {
+    for replace_remote in [false, true] {
+        let case = SyncCase::new(&["+file.txt"]);
+        let root = if replace_remote {
+            &case.remote
+        } else {
+            &case.local
+        };
+        let target = root.with_extension("target");
+        if symlinked {
+            fs::rename(root, &target).unwrap();
+            std::os::unix::fs::symlink(&target, root).unwrap();
+        }
+        write(&case.local.join("file.txt"), "initial");
+        assert_success(case.sync());
+        let states = [case.local_state(), remote_state_file(&case)];
+        let markers = [apply_marker_for(&states[0]), apply_marker_for(&states[1])];
+        let replaced_state = &states[usize::from(replace_remote)];
+        let snapshot = fs::read(replaced_state).unwrap();
+        write(&case.local.join("file.txt"), "updated");
+
+        let mut child = case.sync_child_with_pause("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS");
+        for marker in &markers {
+            wait_for_marker_phase_while_child_runs(marker, "committed", &mut child);
+        }
+        fs::rename(root, root.with_extension("moved")).unwrap();
+        fs::create_dir(root).unwrap();
+        // This ends the pause.
+        send_sigint(&child);
+        let output = child.wait_with_output().unwrap();
+
+        assert_failure(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in ["was replaced during the sync", "Recovery: "] {
+            assert!(stderr.contains(expected), "{}", stderr);
+        }
+        assert_eq!(fs::read(replaced_state).unwrap(), snapshot);
+        for marker in &markers {
+            assert!(marker.exists(), "missing {}", marker.display());
+        }
+        // The replacement must not be taken for a side that lost its files.
+        assert_failure(&case.sync());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn roots_replaced_after_the_commit_are_not_recorded() {
+    replace_root_after_commit(false);
+}
+
+#[test]
+fn symlinked_roots_retargeted_after_the_commit_are_not_recorded() {
+    replace_root_after_commit(true);
+}
+
+#[test]
+fn local_roots_replaced_during_an_unchanged_save_are_not_recorded() {
+    let case = SyncCase::new(&["+."]);
+    write(&case.local.join("a.txt"), "from local");
+    write(&case.remote.join("b.txt"), "from remote");
+    assert_success(case.sync());
+    // The received files can only be verified once their timestamps are in the past.
+    thread::sleep(Duration::from_millis(1100));
+    let remote_state = remote_state_file(&case);
+    let local_snapshot = fs::read(case.local_state()).unwrap();
+    let remote_inode = fs::metadata(&remote_state).unwrap().ino();
+
+    // Each side now saves the verified identity of the file it received.
+    let mut child = case.sync_child_with_pause("DUET_TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::metadata(&remote_state).unwrap().ino() == remote_inode {
+        assert!(child.try_wait().unwrap().is_none(), "sync ended early");
+        assert!(Instant::now() < deadline, "remote snapshot was not saved");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::rename(&case.local, case.local.with_extension("moved")).unwrap();
+    fs::create_dir(&case.local).unwrap();
+    // This ends the pause.
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+
+    assert_failure(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("was replaced during the sync"),
+        "{}",
+        stderr
+    );
+    assert_eq!(fs::read(case.local_state()).unwrap(), local_snapshot);
+}
+
+#[test]
+fn profile_names_do_not_control_the_terminal() {
+    let mut case = SyncCase::new(&["+file.txt"]);
+    let profile = case.profile.with_file_name("bad\x1b[2J\x07name");
+    fs::rename(&case.profile, &profile).unwrap();
+    case.profile = profile;
+    write(&case.local.join("file.txt"), "initial");
+
+    let output = case.sync();
+    assert_success(output.clone());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let banner = stdout
+        .lines()
+        .find(|line| line.starts_with("Using profile: "))
+        .unwrap();
+    assert!(banner.contains(r"bad\u{1b}[2J\u{7}name"), "{:?}", banner);
+    assert!(!banner.contains(char::is_control), "{:?}", banner);
+}
+
 #[test]
 fn sigint_after_intermediate_wave_checkpoint_stops_before_next_wave() {
     let case = SyncCase::new(&["+."]);
@@ -724,6 +838,95 @@ fn sigint_after_intermediate_wave_checkpoint_stops_before_next_wave() {
     assert_success(case.sync_with_args(&args));
     assert_eq!(read(&case.remote.join("c-local.bin")), local_c);
     assert_eq!(read(&case.local.join("d-remote.bin")), remote_d);
+}
+
+/// Write the snapshot that Duet 0.8 would have saved for some regular files.
+fn write_v1_state(state: &Path, root: &Path, files: &[&str]) {
+    #[derive(serde::Serialize)]
+    struct Entry {
+        path: PathBuf,
+        size: u64,
+        mtime: i64,
+        ino: u64,
+        mode: u32,
+        target: Option<PathBuf>,
+        is_dir: bool,
+        checksum: u32,
+    }
+    let entries = files
+        .iter()
+        .map(|file| {
+            let metadata = fs::metadata(root.join(file)).unwrap();
+            Entry {
+                path: file.into(),
+                size: metadata.size(),
+                mtime: metadata.mtime(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                target: None,
+                is_dir: false,
+                checksum: adler32::adler32(&fs::read(root.join(file)).unwrap()[..]).unwrap(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let bytes = bincode::serde::encode_to_vec(&entries, bincode::config::legacy()).unwrap();
+    fs::write(state, bytes).unwrap();
+}
+
+#[test]
+fn interrupted_multi_wave_migration_leaves_the_rest_for_the_next_sync() {
+    let case = SyncCase::new(&["+."]);
+    let files = ["a-edited", "b-edited", "c-removed", "d-edited", "e-same"];
+    for file in files {
+        write(&case.local.join(file), "initial");
+    }
+    assert_success(case.sync());
+    let remote_state = remote_state_file(&case);
+    write_v1_state(&case.local_state(), &case.local, &files);
+    write_v1_state(&remote_state, &case.remote, &files);
+
+    let new = |letter: &str| letter.repeat(3 * 1024);
+    write(&case.local.join("a-edited"), &new("a"));
+    write(&case.remote.join("b-edited"), &new("b"));
+    fs::remove_file(case.local.join("c-removed")).unwrap();
+    write(&case.local.join("d-edited"), &new("d"));
+    write(&case.remote.join("f-added"), &new("f"));
+    write(&case.local.join("g-added"), &new("g"));
+
+    let args = ["--staging-limit", "4KiB", "--staging-reserve", "0%"];
+    let remote_marker = apply_marker_for(&remote_state);
+    let mut child =
+        case.sync_child_with_pause_and_args("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS", &args);
+    wait_for_marker_phase_while_child_runs(&remote_marker, "committed", &mut child);
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(6), "{:?}", output);
+
+    // Both snapshots have been upgraded, although only the first wave was applied.
+    for state in [case.local_state(), remote_state] {
+        assert!(fs::read(state).unwrap().starts_with(b"DUETSNP\0\x03"));
+    }
+    assert_eq!(read(&case.remote.join("a-edited")), new("a"));
+    assert_eq!(read(&case.remote.join("d-edited")), "initial");
+    assert!(!case.remote.join("g-added").exists());
+
+    assert_success(case.sync_with_args(&args));
+    for root in [&case.local, &case.remote] {
+        for (file, letter) in [
+            ("a-edited", "a"),
+            ("b-edited", "b"),
+            ("d-edited", "d"),
+            ("f-added", "f"),
+            ("g-added", "g"),
+        ] {
+            assert_eq!(read(&root.join(file)), new(letter), "{}", file);
+        }
+        assert!(!root.join("c-removed").exists());
+        assert_eq!(read(&root.join("e-same")), "initial");
+    }
+    let output = case.sync();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No changes detected"));
+    assert_success(output);
 }
 
 #[test]

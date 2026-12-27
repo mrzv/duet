@@ -71,17 +71,12 @@
 //! }
 //! ```
 
-extern crate adler32;
-extern crate blake2_rfc;
-extern crate futures;
-#[cfg(test)]
-extern crate rand;
-extern crate serde;
-//#[macro_use]
-//extern crate serde_derive;
-
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read};
+#[cfg(test)]
+use std::io::{Seek, SeekFrom, Write};
+
+use serde::{Deserialize, Serialize};
 
 const BLAKE2_SIZE: usize = 32;
 
@@ -144,7 +139,8 @@ pub fn signature<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     FromSource(u64),
     Literal(Vec<u8>),
@@ -166,8 +162,9 @@ impl State {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
 /// The result of comparing two files
+#[cfg(test)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Delta {
     /// Description of the new file in terms of blocks.
     pub blocks: Vec<Block>,
@@ -186,6 +183,7 @@ pub enum DeltaOp {
 /// remote file when uploading.
 ///
 /// `block` must be a buffer the same size as `sig.window`.
+#[cfg(test)]
 pub fn compare<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
     sig: &Signature,
     mut r: R,
@@ -333,31 +331,12 @@ fn matching_index(
     None
 }
 
-/// Restore a file, using a "delta" (resulting from
-/// [`compare`](fn.compare.html))
-#[allow(dead_code)]
-pub fn restore<W: Write>(mut w: W, s: &[u8], delta: &Delta) -> Result<(), std::io::Error> {
-    for d in delta.blocks.iter() {
-        match *d {
-            Block::FromSource(i) => {
-                let i = i as usize;
-                if i + delta.window <= s.len() {
-                    w.write(&s[i..i + delta.window])?
-                } else {
-                    w.write(&s[i..])?
-                }
-            }
-            Block::Literal(ref l) => w.write(l)?,
-        };
-    }
-    Ok(())
-}
-
 /// Same as [`restore`](fn.restore.html), except that this function
 /// uses a seekable, readable stream instead of the entire file in a
 /// slice.
 ///
 /// `buf` must be a buffer the same size as `sig.window`.
+#[cfg(test)]
 pub fn restore_seek<W: Write, R: Read + Seek, B: AsRef<[u8]> + AsMut<[u8]>>(
     mut w: W,
     mut s: R,
