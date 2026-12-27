@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -77,6 +77,23 @@ fn is_match(regexes: &Regexes, p: &Path) -> bool {
     false
 }
 
+/// Prefixes of the staging and pruning paths Duet creates inside a sync root.
+const INTERNAL_ARTIFACT_PREFIXES: [&str; 2] = [".duet-stage-", ".duet-prune-"];
+
+/// Whether a basename belongs to Duet itself. An interrupted run can orphan such
+/// paths, and they must never be synchronized as user data.
+fn is_internal_artifact(name: &OsStr) -> bool {
+    INTERNAL_ARTIFACT_PREFIXES
+        .iter()
+        .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+}
+
+/// Whether a relative path is, or lies below, one of Duet's own artifacts.
+pub(crate) fn is_internal_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(name) if is_internal_artifact(name)))
+}
+
 pub mod change;
 pub mod location;
 
@@ -95,11 +112,54 @@ impl std::fmt::Display for ContentDigest {
     }
 }
 
+/// Nanosecond value marking an identity decoded from a format that recorded only
+/// whole-second mtimes and no ctime.
+const UNKNOWN_NSEC: i64 = -1;
+
+/// Host-local inode state that identifies one version of a filesystem object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskIdentity {
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    ino: u64,
+}
+
+impl From<&std::fs::Metadata> for DiskIdentity {
+    fn from(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+impl From<&libc::stat> for DiskIdentity {
+    fn from(stat: &libc::stat) -> Self {
+        Self {
+            mtime: stat.st_mtime as i64,
+            mtime_nsec: stat.st_mtime_nsec as i64,
+            ctime: stat.st_ctime as i64,
+            ctime_nsec: stat.st_ctime_nsec as i64,
+            ino: stat.st_ino as u64,
+        }
+    }
+}
+
+/// `mtime` (whole seconds) is synchronized between sides; the nanoseconds, ctime,
+/// and inode only identify the file on the host that recorded the entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirEntryWithMeta {
     path: PathBuf,
     size: u64,
     mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
     ino: u64,
     mode: u32,
     target: Option<PathBuf>,
@@ -122,12 +182,48 @@ pub struct LegacyEntry {
     checksum: u32,
 }
 
+/// Exact entry layout of the V2 snapshots written by Duet 0.9.x.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct EntryV2 {
+    path: PathBuf,
+    size: u64,
+    mtime: i64,
+    ino: u64,
+    mode: u32,
+    target: Option<PathBuf>,
+    is_dir: bool,
+    checksum: u32,
+    digest: Option<ContentDigest>,
+}
+
+impl From<EntryV2> for DirEntryWithMeta {
+    fn from(entry: EntryV2) -> Self {
+        Self {
+            path: entry.path,
+            size: entry.size,
+            mtime: entry.mtime,
+            mtime_nsec: UNKNOWN_NSEC,
+            ctime: 0,
+            ctime_nsec: UNKNOWN_NSEC,
+            ino: entry.ino,
+            mode: entry.mode,
+            target: entry.target,
+            is_dir: entry.is_dir,
+            checksum: entry.checksum,
+            digest: entry.digest,
+        }
+    }
+}
+
 impl From<LegacyEntry> for DirEntryWithMeta {
     fn from(entry: LegacyEntry) -> Self {
         Self {
             path: entry.path,
             size: entry.size,
             mtime: entry.mtime,
+            mtime_nsec: UNKNOWN_NSEC,
+            ctime: 0,
+            ctime_nsec: UNKNOWN_NSEC,
             ino: entry.ino,
             mode: entry.mode,
             target: entry.target,
@@ -166,6 +262,9 @@ impl DirEntryWithMeta {
             path,
             size: 0,
             mtime: 0,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
             ino: 0,
             mode: 0o100644,
             target: None,
@@ -181,6 +280,9 @@ impl DirEntryWithMeta {
             path,
             size,
             mtime: 0,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
             ino: 0,
             mode: 0o100644,
             target: None,
@@ -197,6 +299,9 @@ impl DirEntryWithMeta {
             path,
             size: metadata.size(),
             mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
             ino: metadata.ino(),
             mode: metadata.mode(),
             target: None,
@@ -212,6 +317,9 @@ impl DirEntryWithMeta {
             path,
             size: 0,
             mtime: 0,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
             ino: 0,
             mode: 0o40755,
             target: None,
@@ -242,6 +350,9 @@ impl DirEntryWithMeta {
             path,
             size: 0,
             mtime,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
             ino: 0,
             mode,
             target: Some(target),
@@ -254,9 +365,16 @@ impl DirEntryWithMeta {
     fn same(&self, other: &Self) -> bool {
         assert_eq!(self.path, other.path);
         (self.is_symlink() || self.mode == other.mode)
-            && self.target == other.target
+            && self.same_target(other)
             && self.is_dir == other.is_dir
-            && (self.is_dir || self.same_scan_identity(other))
+            && (self.is_dir
+                || if self.is_symlink() {
+                    // The target is compared directly, so a symlink has no
+                    // unread contents for the host-local identity to guard.
+                    self.mtime == other.mtime
+                } else {
+                    self.same_scan_identity(other)
+                })
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -273,11 +391,75 @@ impl DirEntryWithMeta {
                 return self.size == other.size && left == right;
             }
         }
-        self.same_scan_identity(other)
+        // Released peers use exactly these fields, and both sides must agree on
+        // which files need a signature. See `mark_contents_changed`.
+        self.same_coarse_identity(other)
+    }
+
+    /// Compare symlink targets byte for byte. `Path` equality ignores trailing
+    /// separators and `.` components, which are significant in a target.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.target.as_deref().map(Path::as_os_str) == other.target.as_deref().map(Path::as_os_str)
+    }
+
+    /// Make `same_contents` report a content change to every peer, even without
+    /// digests and when size, whole-second mtime, and inode all match. `self` is
+    /// the baseline of a change, whose inode is not used for anything else.
+    pub(crate) fn mark_contents_changed(&mut self, new: &Self) {
+        if self.same_coarse_identity(new) {
+            self.ino = new.ino.wrapping_add(1);
+        }
+    }
+
+    /// Record that this entry's timestamps no longer prove its contents unchanged,
+    /// so that it is rehashed once it has been carried into a newer snapshot.
+    pub(crate) fn forget_precise_identity(&mut self) {
+        self.mtime_nsec = UNKNOWN_NSEC;
+        self.ctime_nsec = UNKNOWN_NSEC;
+    }
+
+    fn same_coarse_identity(&self, other: &Self) -> bool {
+        self.size == other.size && self.mtime == other.mtime && self.ino == other.ino
     }
 
     fn same_scan_identity(&self, other: &Self) -> bool {
-        self.size == other.size && self.mtime == other.mtime && self.ino == other.ino
+        self.same_coarse_identity(other)
+            && (!self.has_precise_identity()
+                || !other.has_precise_identity()
+                || (self.mtime_nsec == other.mtime_nsec
+                    && self.ctime == other.ctime
+                    && self.ctime_nsec == other.ctime_nsec))
+    }
+
+    /// Whether the entry recorded sub-second mtime and ctime. Entries decoded from
+    /// V1 and V2 snapshots or legacy RPCs did not.
+    pub(crate) fn has_precise_identity(&self) -> bool {
+        self.mtime_nsec != UNKNOWN_NSEC && self.ctime_nsec != UNKNOWN_NSEC
+    }
+
+    /// Whether two hashed regular files agree on everything Duet synchronizes, so
+    /// that only their host-local identity differs. Adler-32 is not accepted as
+    /// proof of equal contents.
+    pub(crate) fn same_synced_file(&self, other: &Self) -> bool {
+        self.is_file()
+            && other.is_file()
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.mode == other.mode
+            && matches!((self.digest, other.digest), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Whether hashed contents agree, using Adler-32 only if a digest is missing.
+    pub(crate) fn same_content_hashes(&self, other: &Self) -> bool {
+        match (self.digest, other.digest) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.checksum == other.checksum,
+        }
+    }
+
+    /// Whether the file's timestamps are not strictly older than `seconds`.
+    pub(crate) fn touched_at_or_after(&self, seconds: i64) -> bool {
+        self.mtime >= seconds || self.ctime >= seconds
     }
 
     pub fn is_symlink(&self) -> bool {
@@ -309,13 +491,39 @@ impl DirEntryWithMeta {
         self.digest = old.digest;
     }
 
+    pub(crate) fn clear_digest(&mut self) {
+        self.digest = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_digest(&mut self, digest: Option<ContentDigest>) {
         self.digest = digest;
     }
 
-    pub fn set_ino(&mut self, ino: u64) {
-        self.ino = ino;
+    /// Record the host-local identity of the object now on disk, after mutating it.
+    /// The whole-second mtime is synchronized metadata and stays as requested: one
+    /// that differs on disk is a concurrent change for the next scan to report.
+    pub(crate) fn set_disk_identity(&mut self, identity: impl Into<DiskIdentity>) {
+        let identity = identity.into();
+        self.mtime_nsec = identity.mtime_nsec;
+        self.ctime = identity.ctime;
+        self.ctime_nsec = identity.ctime_nsec;
+        self.ino = identity.ino;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_disk_identity(&self, other: &Self) -> bool {
+        self.disk_identity() == other.disk_identity()
+    }
+
+    fn disk_identity(&self) -> DiskIdentity {
+        DiskIdentity {
+            mtime: self.mtime,
+            mtime_nsec: self.mtime_nsec,
+            ctime: self.ctime,
+            ctime_nsec: self.ctime_nsec,
+            ino: self.ino,
+        }
     }
 
     #[cfg(test)]
@@ -401,6 +609,7 @@ impl DirEntryWithMeta {
             || metadata.size() != self.size
             || metadata.mtime() != self.mtime
             || metadata.mode() != self.mode
+            || (self.has_precise_identity() && DiskIdentity::from(metadata) != self.disk_identity())
         {
             return Err(eyre!(
                 "file changed between scan and checksum: {}",
@@ -610,6 +819,11 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
+        if is_internal_artifact(&child.file_name()) {
+            log::trace!("Skipping (Duet internal): {:?}", path);
+            continue;
+        }
+
         if is_match(&context.ignore, &path) {
             log::trace!("Skipping (ignored): {:?}", path);
             continue;
@@ -646,14 +860,21 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
-        if meta.is_dir() && context.dev != meta.dev() && context.scope.relevant(relative_path) {
+        // Skipping these entries instead would make them look deleted.
+        let selected = context.scope.selected(relative_path);
+        let descends = meta.is_dir() && context.scope.relevant(relative_path);
+        let needed = descends || (selected && location.is_include());
+        if needed && context.dev != meta.dev() {
             return Err(eyre!(
                 "refusing to cross filesystem boundary at {}",
                 path.display()
             ));
         }
+        if needed && relative_path.to_str().is_none() {
+            return Err(eyre!("file name is not valid UTF-8: {}", path.display()));
+        }
 
-        if meta.is_dir() && context.dev == meta.dev() {
+        if descends {
             child_jobs.push(ScanJob {
                 path: path.clone(),
                 pft: pft.clone(),
@@ -665,13 +886,20 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
             continue;
         }
 
-        // check restriction and crossing the filesystem boundary
-        if context.scope.selected(relative_path) && context.dev == meta.dev() {
+        if selected {
             log::trace!("Reporting: {:?}", path);
             let target = if file_type.is_symlink() {
-                Some(fs::read_link(&path).await.wrap_err_with(|| {
+                let target = fs::read_link(&path).await.wrap_err_with(|| {
                     format!("unable to read symlink target for {}", path.display())
-                })?)
+                })?;
+                if target.to_str().is_none() {
+                    return Err(eyre!(
+                        "symlink target is not valid UTF-8: {} -> {}",
+                        path.display(),
+                        target.display()
+                    ));
+                }
+                Some(target)
             } else {
                 None
             };
@@ -683,6 +911,9 @@ async fn scan_one_directory(context: Arc<ScanContext>, job: ScanJob) -> Result<V
                     target,
                     size: meta.size(),
                     mtime: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
                     ino: meta.ino(),
                     mode: meta.mode(),
                     is_dir: meta.is_dir(),
@@ -1014,18 +1245,7 @@ mod tests {
         let contents = (0..100_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let path = temp.path().join("file.bin");
         std::fs::write(&path, &contents).unwrap();
-        let metadata = path.metadata().unwrap();
-        let mut entry = DirEntryWithMeta {
-            path: PathBuf::from("file.bin"),
-            size: metadata.size(),
-            mtime: metadata.mtime(),
-            ino: metadata.ino(),
-            mode: metadata.mode(),
-            target: None,
-            is_dir: false,
-            checksum: 0,
-            digest: None,
-        };
+        let mut entry = DirEntryWithMeta::test_file_from_path(PathBuf::from("file.bin"), &path);
 
         entry
             .compute_content_hashes(temp.path(), 64 * 1024, || false)
@@ -1103,6 +1323,233 @@ mod tests {
         );
     }
 
+    async fn scan_all(base: &Path, restrict: &str) -> Result<Vec<DirEntryWithMeta>> {
+        let (tx, mut rx) = mpsc::channel(128);
+        scan(
+            base,
+            restrict,
+            &vec![Location::Include(PathBuf::new())],
+            &Vec::new(),
+            tx,
+        )
+        .await?;
+        let mut entries = Vec::new();
+        while let Some(entry) = rx.recv().await {
+            entries.push(entry);
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn paths(entries: &[DirEntryWithMeta]) -> Vec<&str> {
+        entries.iter().map(|e| e.path().to_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn scan_records_exact_disk_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+        filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(100, 123_456_789))
+            .unwrap();
+
+        let entries = scan_all(temp.path(), "").await.unwrap();
+
+        let identity = entries[0].disk_identity();
+        assert_eq!(identity, DiskIdentity::from(&file.metadata().unwrap()));
+        assert_eq!((identity.mtime, identity.mtime_nsec), (100, 123_456_789));
+    }
+
+    #[test]
+    fn symlink_targets_are_compared_byte_for_byte() {
+        let link = |target: &str| {
+            DirEntryWithMeta::test_symlink(PathBuf::from("link"), PathBuf::from(target))
+        };
+        for (old, new) in [("file", "file/"), ("a/b", "a/./b"), ("a/b", "a//b")] {
+            assert_eq!(Path::new(old), Path::new(new));
+            let (old, new) = (link(old), link(new));
+            assert!(old.same(&old.clone()));
+            assert!(!old.same(&new));
+            assert_eq!(
+                changes(std::iter::once(&old), std::iter::once(&new)).count(),
+                1
+            );
+            let (old, new) = (Change::Added(old), Change::Added(new));
+            assert!(!change::same(&old, &new));
+            assert!(!change::same_strong(&old, &new));
+        }
+    }
+
+    #[test]
+    fn digestless_content_comparison_matches_released_peers() {
+        let old = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
+        let mut new = DirEntryWithMeta::test_file(PathBuf::from("a"), 2);
+        new.mtime_nsec = 5;
+        new.ctime = 5;
+        assert!(old.same_contents(&new));
+
+        // A detected content change has to survive the legacy wire format.
+        let mut marked = old.clone();
+        marked.mark_contents_changed(&new);
+        assert!(!marked.same_contents(&new));
+        let legacy = |entry: &DirEntryWithMeta| DirEntryWithMeta::from(LegacyEntry::from(entry));
+        assert!(!legacy(&marked).same_contents(&legacy(&new)));
+    }
+
+    #[test]
+    fn scan_identity_compares_subsecond_times_only_when_both_are_known() {
+        let precise = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
+        for edit in [
+            |e: &mut DirEntryWithMeta| e.mtime_nsec = 1,
+            |e: &mut DirEntryWithMeta| e.ctime = 1,
+            |e: &mut DirEntryWithMeta| e.ctime_nsec = 1,
+        ] {
+            let mut changed = precise.clone();
+            edit(&mut changed);
+            assert!(!precise.same(&changed));
+
+            let coarse = DirEntryWithMeta::from(LegacyEntry::from(&precise));
+            assert!(!coarse.has_precise_identity());
+            assert!(coarse.same(&changed));
+
+            // Host-local fields never affect cross-side equivalence.
+            let (left, right) = (
+                Change::Added(precise.clone()),
+                Change::Added(changed.clone()),
+            );
+            assert!(change::same(&left, &right));
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_skips_duet_internal_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        for directory in [".duet-stage-1-2-3", "sub/.duet-prune-1-2-cache", "sub/keep"] {
+            let directory = temp.path().join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("file"), b"data").unwrap();
+        }
+        std::fs::write(temp.path().join(".duet-prune-1-2-file"), b"data").unwrap();
+        std::fs::write(temp.path().join(".duet-notes"), b"user data").unwrap();
+
+        let entries = scan_all(temp.path(), "").await.unwrap();
+        assert_eq!(
+            paths(&entries),
+            [".duet-notes", "sub", "sub/keep", "sub/keep/file"]
+        );
+
+        // An explicit restriction does not reach into them either.
+        let entries = scan_all(temp.path(), ".duet-stage-1-2-3").await.unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_non_utf8_names_and_symlink_targets() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || std::ffi::OsString::from_vec(b"bad\xffname".to_vec());
+
+        let names = tempfile::tempdir().unwrap();
+        std::fs::create_dir(names.path().join("ok")).unwrap();
+        // Some filesystems (e.g. APFS) refuse to create such names at all.
+        if std::fs::write(names.path().join(bad()), b"data").is_ok() {
+            let error = scan_all(names.path(), "").await.unwrap_err().to_string();
+            assert!(error.contains("file name is not valid UTF-8"), "{}", error);
+            assert!(error.contains("bad\u{fffd}name"), "{}", error);
+            // Entries outside the restriction are not Duet's concern.
+            scan_all(names.path(), "ok").await.unwrap();
+        }
+
+        let targets = tempfile::tempdir().unwrap();
+        if std::os::unix::fs::symlink(bad(), targets.path().join("link")).is_ok() {
+            let error = scan_all(targets.path(), "").await.unwrap_err().to_string();
+            assert!(
+                error.contains("symlink target is not valid UTF-8"),
+                "{}",
+                error
+            );
+            assert!(error.contains("link -> bad\u{fffd}name"), "{}", error);
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_fails_on_every_selected_entry_from_another_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let foreign_dev = base.metadata().unwrap().dev() + 1;
+        for kind in ["file", "directory", "symlink"] {
+            let path = base.join(kind);
+            match kind {
+                "file" => std::fs::write(&path, b"data").unwrap(),
+                "directory" => std::fs::create_dir(&path).unwrap(),
+                _ => std::os::unix::fs::symlink("target", &path).unwrap(),
+            }
+            let scan_with = |locations: Locations| {
+                let (tx, rx) = mpsc::channel(8);
+                let to = locations.len() - 1;
+                let context = Arc::new(ScanContext {
+                    locations: Arc::new(locations.iter().map(|l| l.prefix(&base)).collect()),
+                    scope: Arc::new(ScanScope::default()),
+                    base: Arc::new(base.clone()),
+                    ignore: Arc::new(Vec::new()),
+                    dev: foreign_dev,
+                    tx,
+                });
+                let job = ScanJob {
+                    path: base.clone(),
+                    pft: ParentFromTo {
+                        parent: 0,
+                        from: 0,
+                        to,
+                    },
+                };
+                async move {
+                    let _rx = rx;
+                    scan_one_directory(context, job).await
+                }
+            };
+
+            let include = Location::Include(PathBuf::new());
+            let error = scan_with(vec![include.clone()]).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("refusing to cross filesystem boundary at"),
+                "{}: {}",
+                kind,
+                error
+            );
+            assert!(error.to_string().contains(kind), "{}: {}", kind, error);
+
+            // Excluded entries are still free to live anywhere.
+            scan_with(vec![include, Location::Exclude(PathBuf::from(kind))])
+                .await
+                .unwrap();
+
+            if kind == "directory" {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_follows_symlinked_base_onto_another_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        // Use a second filesystem when the host has one; otherwise this still
+        // covers a symlinked base on the same filesystem.
+        let target = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        std::fs::write(target.path().join("file"), b"data").unwrap();
+        let base = temp.path().join("base");
+        std::os::unix::fs::symlink(target.path(), &base).unwrap();
+
+        let entries = scan_all(&base, "").await.unwrap();
+
+        assert_eq!(paths(&entries), ["file"]);
+    }
+
     #[test]
     fn filesystem_boundary_relevance_includes_restrict_ancestors() {
         let scope = ScanScope::new(PathBuf::from("mount/wanted"), Vec::new());
@@ -1169,7 +1616,8 @@ pub(crate) async fn scan_scope_with_limit<P: AsRef<Path>>(
         return Ok(());
     }
 
-    let dev = tokio::fs::symlink_metadata(&*base)
+    // Follow a symlinked base: its entries live on the target's filesystem.
+    let dev = tokio::fs::metadata(&*base)
         .await
         .wrap_err_with(|| format!("unable to read metadata for scan base {}", base.display()))?
         .dev();

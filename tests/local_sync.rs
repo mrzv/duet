@@ -35,6 +35,46 @@ fn write_legacy_file_state(state: &Path, root: &Path, relative: &str, checksum: 
     bincode::serde::encode_into_std_write(&entries, &mut file, bincode::config::legacy()).unwrap();
 }
 
+#[derive(Serialize)]
+struct EntryV2Fixture {
+    path: PathBuf,
+    size: u64,
+    mtime: i64,
+    ino: u64,
+    mode: u32,
+    target: Option<PathBuf>,
+    is_dir: bool,
+    checksum: u32,
+    digest: Option<[u8; 32]>,
+}
+
+/// Write the snapshot Duet 0.9.x would have saved for the given regular files.
+fn write_v2_file_state(state: &Path, root: &Path, files: &[&str]) {
+    let entries = files
+        .iter()
+        .map(|relative| {
+            let metadata = fs::symlink_metadata(root.join(relative)).unwrap();
+            let contents = fs::read(root.join(relative)).unwrap();
+            let mut digest = [0; 32];
+            digest.copy_from_slice(blake2_rfc::blake2b::blake2b(32, &[], &contents).as_bytes());
+            EntryV2Fixture {
+                path: PathBuf::from(relative),
+                size: metadata.size(),
+                mtime: metadata.mtime(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                target: None,
+                is_dir: false,
+                checksum: adler32::adler32(&contents[..]).unwrap(),
+                digest: Some(digest),
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut bytes = b"DUETSNP\0\x02".to_vec();
+    bincode::serde::encode_into_std_write(&entries, &mut bytes, bincode::config::legacy()).unwrap();
+    fs::write(state, bytes).unwrap();
+}
+
 struct SyncCase {
     _temp: TempDir,
     local: PathBuf,
@@ -194,6 +234,79 @@ fn local_added_file_copies_to_remote() {
     assert_success(case.sync());
 
     assert_eq!(read(&case.remote.join("a.txt")), "from local");
+}
+
+fn remote_state_file(case: &SyncCase) -> PathBuf {
+    fs::read_dir(case.profile.with_extension("remotes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .expect("remote state file")
+}
+
+fn overwrite_keeping_mtime(path: &Path, contents: &str) {
+    let mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap());
+    write(path, contents);
+    filetime::set_file_mtime(path, mtime).unwrap();
+}
+
+#[test]
+fn same_size_edit_with_unchanged_mtime_propagates_in_both_directions() {
+    let case = SyncCase::new_with_rules("+.\n");
+    write(&case.local.join("a.txt"), "initial");
+    write(&case.remote.join("b.txt"), "initial");
+    assert_success(case.sync());
+
+    overwrite_keeping_mtime(&case.local.join("a.txt"), "updated");
+    overwrite_keeping_mtime(&case.remote.join("b.txt"), "changed");
+    assert_success(case.sync());
+
+    assert_eq!(read(&case.remote.join("a.txt")), "updated");
+    assert_eq!(read(&case.local.join("b.txt")), "changed");
+}
+
+#[test]
+fn v2_snapshots_upgrade_without_conflicts() {
+    let case = SyncCase::new_with_rules("+.\n");
+    let files = ["a.txt", "b.txt", "c.txt"];
+    for file in files {
+        write(&case.local.join(file), "initial");
+    }
+    assert_success(case.sync());
+    let local_state = case.profile.with_extension("snp");
+    let remote_state = remote_state_file(&case);
+    write_v2_file_state(&local_state, &case.local, &files);
+    write_v2_file_state(&remote_state, &case.remote, &files);
+
+    // Every file still has to match its imprecise baseline on the unedited side.
+    overwrite_keeping_mtime(&case.local.join("a.txt"), "updated");
+    overwrite_keeping_mtime(&case.remote.join("b.txt"), "changed");
+    assert_success(case.sync());
+
+    for (file, expected) in files.iter().zip(["updated", "changed", "initial"]) {
+        assert_eq!(read(&case.local.join(file)), expected);
+        assert_eq!(read(&case.remote.join(file)), expected);
+    }
+    for state in [local_state, remote_state] {
+        assert!(fs::read(state).unwrap().starts_with(b"DUETSNP\0\x03"));
+    }
+}
+
+#[test]
+fn reverted_chmod_does_not_conflict_with_a_change_on_the_other_side() {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), "initial");
+    assert_success(case.sync());
+
+    let mode = fs::metadata(case.local.join("a.txt"))
+        .unwrap()
+        .permissions();
+    fs::set_permissions(case.local.join("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(case.local.join("a.txt"), mode).unwrap();
+    write(&case.remote.join("a.txt"), "from remote");
+    assert_success(case.sync());
+
+    assert_eq!(read(&case.local.join("a.txt")), "from remote");
 }
 
 #[test]

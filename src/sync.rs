@@ -1,4 +1,4 @@
-use super::scan::{Change, ContentDigest, DirEntryWithMeta as Entry};
+use super::scan::{is_internal_path, Change, ContentDigest, DirEntryWithMeta as Entry};
 use color_eyre::eyre::{eyre, Result, WrapErr};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Ordering;
@@ -1236,7 +1236,15 @@ fn validate_change_paths(change: &Change) -> Result<()> {
 
 fn validate_entry_path(entry: &Entry) -> Result<()> {
     validate_canonical_entry_path(entry.path())
-        .wrap_err_with(|| format!("invalid action entry path {}", entry.path().display()))
+        .wrap_err_with(|| format!("invalid action entry path {}", entry.path().display()))?;
+    // Scans never report these, so only a peer that predates that rule sends them.
+    if is_internal_path(entry.path()) {
+        return Err(eyre!(
+            "action entry path {} is reserved for Duet's own temporary files",
+            entry.path().display()
+        ));
+    }
+    Ok(())
 }
 
 fn validate_canonical_entry_path(path: &Path) -> Result<()> {
@@ -4025,7 +4033,7 @@ impl MutationDurabilityLedger {
         &mut self,
         token: MutationDurabilityToken,
         requested_mtime: i64,
-    ) -> Result<u64> {
+    ) -> Result<libc::stat> {
         verify_directory_handle_identity(
             &token.directory,
             token.identity,
@@ -4113,9 +4121,8 @@ impl MutationDurabilityLedger {
                 token.mutation_path.display()
             ));
         }
-        let ino = before.st_ino as u64;
         self.arm(token)?;
-        Ok(ino)
+        Ok(after)
     }
 
     fn mkdir_private_staged(&mut self, token: MutationDurabilityToken) -> Result<fs::File> {
@@ -5031,7 +5038,7 @@ fn apply_parent_mutations(actions: &[Action]) -> Vec<ParentMutation> {
                 }
                 Change::Modified(old, new) if old.is_dir() && new.is_dir() => {}
                 Change::Modified(old, new) if old.is_symlink() && new.is_symlink() => {
-                    if old.target() != new.target() {
+                    if !old.same_target(new) {
                         mutations.push(ParentMutation {
                             path: new.path().clone(),
                             allow_writable_guard: false,
@@ -5347,7 +5354,7 @@ fn collect_removed_directory_blockers(
                 let file_type = entry.file_type().wrap_err_with(|| {
                     format!("unable to preflight directory entry {}", path.display())
                 })?;
-                let base_dev = fs::symlink_metadata(base)
+                let base_dev = fs::metadata(base)
                     .wrap_err_with(|| {
                         format!("failed to read sync base metadata for {}", base.display())
                     })?
@@ -5405,7 +5412,7 @@ fn preflight_removed_directory_contents(
                 let file_type = entry.file_type().wrap_err_with(|| {
                     format!("unable to preflight directory entry {}", path.display())
                 })?;
-                let base_dev = fs::symlink_metadata(base)
+                let base_dev = fs::metadata(base)
                     .wrap_err_with(|| {
                         format!("failed to read sync base metadata for {}", base.display())
                     })?
@@ -5478,7 +5485,7 @@ fn prune_ignored_removal_blockers(
         let kind = policy.classify(relative_path);
         if policy.should_prune(&kind) {
             if file_type.is_dir() {
-                let base_dev = fs::symlink_metadata(base)
+                let base_dev = fs::metadata(base)
                     .wrap_err_with(|| {
                         format!("failed to read sync base metadata for {}", base.display())
                     })?
@@ -6957,7 +6964,11 @@ impl TempOutput {
         }
 
         let mut final_entry = entry.clone();
-        final_entry.set_ino(final_meta.ino());
+        final_entry.set_disk_identity(&final_meta);
+        // Publication advances ctime, and by the time the new one can be read,
+        // someone may have edited the file and restored its mtime. Never vouch for
+        // it with either: the next scan reads the contents instead.
+        final_entry.forget_precise_identity();
         Ok(final_entry)
     }
 
@@ -7128,9 +7139,9 @@ impl TempOutput {
             )?;
             self.verify_at_identity(parent_directory, &self.final_name, &self.final_path)?;
             self.staging
-                .record_published_parent(&self.parent_path, parent_identity)
-        })?;
-        Ok(final_entry)
+                .record_published_parent(&self.parent_path, parent_identity)?;
+            Ok(final_entry)
+        })
     }
 
     fn publish_without_replacing(
@@ -7196,14 +7207,16 @@ impl TempOutput {
             self.verify_at_identity(parent_directory, &self.final_name, &self.final_path)?;
             self.staging
                 .record_published_parent(&self.parent_path, parent_identity)?;
-            unlinkat(self.staging.directory.as_raw_fd(), &self.output_name, 0).wrap_err_with(|| {
-                format!(
-                    "failed to remove temporary file {}",
-                    self.temp_path.display()
-                )
-            })
-        })?;
-        Ok(final_entry)
+            unlinkat(self.staging.directory.as_raw_fd(), &self.output_name, 0).wrap_err_with(
+                || {
+                    format!(
+                        "failed to remove temporary file {}",
+                        self.temp_path.display()
+                    )
+                },
+            )?;
+            Ok(final_entry)
+        })
     }
 
     #[cfg(test)]
@@ -7255,9 +7268,9 @@ impl TempOutput {
             )?;
             self.verify_at_identity(parent_directory, &self.final_name, &self.final_path)?;
             self.staging
-                .record_published_parent(&self.parent_path, parent_identity)
-        })?;
-        Ok(final_entry)
+                .record_published_parent(&self.parent_path, parent_identity)?;
+            Ok(final_entry)
+        })
     }
 
     #[cfg(test)]
@@ -7613,7 +7626,6 @@ impl FilePublicationBatch {
             } = item.prepared;
             let on_commit = |entry: &Entry| -> Result<()> {
                 recorder.record_committed_step("rename-file", entry.path())?;
-                new_entries.push(entry.clone());
                 recorder.record_committed_step("update-metadata", entry.path())?;
                 recorder.record_committed_action(&actions[action_index])?;
                 #[cfg(test)]
@@ -7622,14 +7634,15 @@ impl FilePublicationBatch {
                 }
                 Ok(())
             };
-            match publication {
+            let published = match publication {
                 OutputPublication::Replace { expected } => {
-                    output.publish_replacing(final_entry, &expected, None, on_commit)?;
+                    output.publish_replacing(final_entry, &expected, None, on_commit)?
                 }
                 OutputPublication::NoReplace { description } => {
-                    output.publish_without_replacing(final_entry, &description, None, on_commit)?;
+                    output.publish_without_replacing(final_entry, &description, None, on_commit)?
                 }
-            }
+            };
+            new_entries.push(published);
         }
         Ok(())
     }
@@ -8889,9 +8902,9 @@ fn update_meta_staged(
 ) -> Result<Entry> {
     if entry.is_symlink() {
         let token = ledger.prepare_parent(path)?;
-        let ino = ledger.symlink_times_staged(token, entry.mtime())?;
+        let updated = ledger.symlink_times_staged(token, entry.mtime())?;
         let mut result = entry.clone();
-        result.set_ino(ino);
+        result.set_disk_identity(&updated);
         return Ok(result);
     }
 
@@ -8945,7 +8958,7 @@ fn update_directory_meta_staged(
         .metadata()
         .wrap_err_with(|| format!("failed to verify metadata for {}", path.display()))?;
     let mut result = entry.clone();
-    result.set_ino(final_metadata.ino());
+    result.set_disk_identity(&final_metadata);
     ledger.mark_synced(path, identity);
     Ok(result)
 }
@@ -9985,32 +9998,33 @@ impl DetailApplier {
         let actions = &self.actions;
         let action = &actions[action_index];
         let recorder = &mut self.recorder;
-        let local_results = &mut self.local_results;
         #[cfg(test)]
         let post_commit_hook = self.output_batch.post_commit_hook.clone();
         let on_commit = |entry: &Entry| -> Result<()> {
             recorder.record_regular_publication(action, entry)?;
-            assign_local_result(actions, local_results, action_index, entry.clone())?;
             #[cfg(test)]
             if let Some(hook) = &post_commit_hook {
                 hook(action_index)?;
             }
             Ok(())
         };
-        match publication {
+        let published = match publication {
             OutputPublication::Replace { expected } => {
-                output.publish_replacing(final_entry, &expected, Some(durability), on_commit)?;
+                output.publish_replacing(final_entry, &expected, Some(durability), on_commit)?
             }
-            OutputPublication::NoReplace { description } => {
-                output.publish_without_replacing(
-                    final_entry,
-                    &description,
-                    Some(durability),
-                    on_commit,
-                )?;
-            }
-        }
-        Ok(())
+            OutputPublication::NoReplace { description } => output.publish_without_replacing(
+                final_entry,
+                &description,
+                Some(durability),
+                on_commit,
+            )?,
+        };
+        assign_local_result(
+            &self.actions,
+            &mut self.local_results,
+            action_index,
+            published,
+        )
     }
 
     fn apply_directory_second_pass(
@@ -11465,7 +11479,7 @@ fn verify_current_matches_entry(filename: &Path, entry: &Entry, description: &st
         }
         let target = fs::read_link(filename)
             .wrap_err_with(|| format!("failed to read symlink {}", filename.display()))?;
-        if Some(&target) != entry.target().as_ref() {
+        if Some(target.as_os_str()) != entry.target().as_deref().map(Path::as_os_str) {
             return Err(eyre!(
                 "{} {} symlink target mismatch: expected {}, got {}",
                 description,
@@ -11537,6 +11551,14 @@ fn update_file_with_diff(
 }
 
 fn update_meta(path: &PathBuf, e: &Entry) -> Result<Entry> {
+    update_meta_with_hook(path, e, || Ok(()))
+}
+
+fn update_meta_with_hook(
+    path: &PathBuf,
+    e: &Entry,
+    after_update: impl FnOnce() -> Result<()>,
+) -> Result<Entry> {
     let meta = fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
     if e.is_symlink() {
@@ -11578,10 +11600,16 @@ fn update_meta(path: &PathBuf, e: &Entry) -> Result<Entry> {
         file.sync_all()
             .wrap_err_with(|| format!("failed to sync metadata for {}", path.display()))?;
     }
+    after_update()?;
     let mut new_entry = e.clone();
     let final_meta = fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to verify metadata for {}", path.display()))?;
-    new_entry.set_ino(final_meta.ino());
+    new_entry.set_disk_identity(&final_meta);
+    if new_entry.is_file() {
+        // Setting mtime would mask an edit made after the caller checked the
+        // contents, so have the next scan read them again.
+        new_entry.forget_precise_identity();
+    }
     Ok(new_entry)
 }
 
@@ -12470,6 +12498,256 @@ mod tests {
                     .starts_with(".duet-stage-")
             })
             .collect()
+    }
+
+    #[test]
+    fn actions_on_internal_artifacts_are_rejected() {
+        for path in [".duet-stage-1-2-3", "dir/.duet-prune-1-2-cache/file"] {
+            let entry = test_file_entry(path, b"data");
+            for change in [
+                Change::Added(entry.clone()),
+                Change::Removed(entry.clone()),
+                Change::Modified(entry.clone(), entry.clone()),
+            ] {
+                let error = validate_actions(&[Action::Local(change)]).unwrap_err();
+                assert!(error.to_string().contains("reserved for Duet"), "{}", error);
+            }
+            // Snapshots saved before the rule existed must still load.
+            validate_entries("state file", &[entry]).unwrap();
+        }
+        let user_file = test_file_entry("dir/.duet-notes", b"data");
+        validate_actions(&[Action::Local(Change::Added(user_file))]).unwrap();
+    }
+
+    /// Check an applied entry against the disk. Another process may have edited a
+    /// file before its final identity could be read, so files must not record it.
+    fn assert_matches_disk(base: &Path, entry: &Entry) {
+        let metadata = fs::symlink_metadata(base.join(entry.path())).unwrap();
+        let mut expected = entry.clone();
+        expected.set_disk_identity(&metadata);
+        assert_eq!(entry.has_precise_identity(), !entry.is_file());
+        assert_eq!(entry.mtime(), metadata.mtime());
+        if entry.is_file() {
+            assert_eq!(entry.ino(), metadata.ino());
+        } else {
+            assert!(
+                entry.same_disk_identity(&expected),
+                "recorded {:?}, but disk has {:?}",
+                entry,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn applied_entries_record_the_identity_left_on_disk() {
+        for staged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            fs::create_dir(&base).unwrap();
+            let chmod_old = synced_existing_file_entry(&base, "b-chmod", b"same");
+            let mut chmod_new = chmod_old.clone();
+            chmod_new.set_mode(0o100600);
+            let edit_old = synced_existing_file_entry(&base, "c-edit", b"old");
+            let link_old = synced_existing_file_entry(&base, "e-link", b"file");
+            let actions = [
+                Change::Added(test_file_entry("a-add", b"added")),
+                Change::Modified(chmod_old.clone(), chmod_new),
+                Change::Modified(edit_old.clone(), test_file_entry("c-edit", b"newer")),
+                Change::Added(Entry::test_dir(PathBuf::from("d-dir"))),
+                Change::Modified(
+                    link_old.clone(),
+                    Entry::test_symlink(PathBuf::from("e-link"), PathBuf::from("a-add")),
+                ),
+            ]
+            .map(Action::Local)
+            .to_vec();
+            let delta = Delta {
+                blocks: vec![Block::Literal(b"newer".to_vec())],
+                window: 1,
+            };
+            let mut entries = vec![chmod_old, edit_old, link_old];
+
+            if staged {
+                let mut applier =
+                    DetailApplier::new_with_attempt(base.clone(), actions, entries, None);
+                stream_file(&mut applier, 0, b"added").unwrap();
+                for payload in [
+                    DetailPayload::DiffBegin,
+                    DetailPayload::DiffBytes(b"newer".to_vec()),
+                    DetailPayload::DiffEnd,
+                ] {
+                    applier
+                        .apply_frame(DetailFrame {
+                            action_index: 2,
+                            payload,
+                        })
+                        .unwrap();
+                }
+                entries = applier.finish().unwrap();
+            } else {
+                let details = vec![
+                    ChangeDetails::Contents(b"added".to_vec()),
+                    ChangeDetails::Diff(delta),
+                ];
+                apply_detailed_changes(&base, &actions, &details, &mut entries, None).unwrap();
+            }
+
+            assert_eq!(fs::read(base.join("c-edit")).unwrap(), b"newer");
+            assert_eq!(entries.len(), 5);
+            for entry in &entries {
+                assert_matches_disk(&base, entry);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_racing_publication_are_found_despite_delayed_snapshot() {
+        let edits: [(&str, fn(&Path), bool); 3] = [
+            ("none", |_| {}, false),
+            (
+                "same size and mtime",
+                |path| {
+                    let mtime = fs::metadata(path).unwrap().modified().unwrap();
+                    fs::write(path, b"EDITED").unwrap();
+                    filetime::set_file_mtime(path, mtime.into()).unwrap();
+                },
+                true,
+            ),
+            (
+                "mode",
+                |path| fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap(),
+                true,
+            ),
+        ];
+        for (name, edit, expected) in edits {
+            for replace in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("base");
+                fs::create_dir(&base).unwrap();
+                let final_path = base.join("file");
+                let old = replace.then(|| synced_existing_file_entry(&base, "file", b"old"));
+                let staging = StagingArea::new(&base).unwrap();
+                let mut output = TempOutput::new(final_path.clone(), staging.shared()).unwrap();
+                let entry = test_file_entry("file", b"synced");
+                output.file.as_mut().unwrap().write_all(b"synced").unwrap();
+                let prepared = output.prepare_metadata(&entry).unwrap();
+                output.sync_all().unwrap();
+
+                // Edit after publication, but before the entry is recorded.
+                let on_commit = |_: &Entry| {
+                    edit(&final_path);
+                    Ok(())
+                };
+                let published = match &old {
+                    Some(old) => output.publish_replacing(prepared, old, None, on_commit),
+                    None => output.publish_without_replacing(prepared, "test", None, on_commit),
+                }
+                .unwrap();
+                drop(staging);
+
+                let changes = changes_after_delayed_save(&base, published).await;
+                let found = matches!(&changes[..], [Change::Modified(_, _)]);
+                assert_eq!(found, expected, "{} {:?}", name, changes);
+                assert_eq!(changes.is_empty(), !expected, "{}", name);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touches_racing_metadata_updates_are_found_despite_delayed_snapshot() {
+        let touch = |path: &Path| {
+            filetime::set_symlink_file_times(
+                path,
+                filetime::FileTime::zero(),
+                filetime::FileTime::from_unix_time(1234, 0),
+            )
+            .unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, entry) in [
+            ("file", test_file_entry("target", b"synced")),
+            (
+                "symlink",
+                Entry::test_symlink(PathBuf::from("target"), PathBuf::from("elsewhere")),
+            ),
+        ] {
+            for touched in [false, true] {
+                let base = dir.path().join(format!("{}-{}", name, touched));
+                fs::create_dir(&base).unwrap();
+                let path = base.join("target");
+                if entry.is_symlink() {
+                    std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+                } else {
+                    fs::write(&path, b"synced").unwrap();
+                }
+
+                // Touch after the update, but before the entry is recorded.
+                let updated = update_meta_with_hook(&path, &entry, || {
+                    if touched {
+                        touch(&path);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+                assert_eq!(updated.mtime(), entry.mtime(), "{}", name);
+                let changes = changes_after_delayed_save(&base, updated).await;
+                if touched {
+                    assert!(
+                        matches!(&changes[..], [Change::Modified(_, new)] if new.mtime() == 1234),
+                        "{} {:?}",
+                        name,
+                        changes
+                    );
+                } else {
+                    assert!(changes.is_empty(), "{} {:?}", name, changes);
+                }
+            }
+        }
+
+        // Staged updates of directories keep the requested mtime too, and those of
+        // symlinks fail.
+        let mut ledger = MutationDurabilityLedger::new();
+        ledger.after_namespace_mutation_hook = Some(Arc::new(move |path: &Path| {
+            touch(path);
+            Ok(())
+        }));
+        let directory = dir.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        let entry = Entry::test_dir(PathBuf::from("directory"));
+        let updated = update_meta_staged(&directory, &entry, &mut ledger).unwrap();
+        assert_eq!(fs::metadata(&directory).unwrap().mtime(), 1234);
+        assert_eq!(updated.mtime(), entry.mtime());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        let entry = Entry::test_symlink(PathBuf::from("link"), PathBuf::from("elsewhere"));
+        let error = update_meta_staged(&link, &entry, &mut ledger).unwrap_err();
+        assert!(
+            error.to_string().contains("exact timestamps"),
+            "{:#}",
+            error
+        );
+    }
+
+    /// Record an entry in a snapshot saved long after it was applied, then scan.
+    async fn changes_after_delayed_save(base: &PathBuf, entry: Entry) -> Vec<Change> {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        crate::state::save_entries(&state, &vec![entry]).unwrap();
+        let later = crate::state::unix_seconds() + 3600;
+        filetime::set_file_mtime(&state, filetime::FileTime::from_unix_time(later, 0)).unwrap();
+        crate::state::old_and_changes(
+            base,
+            &crate::scan::ScanScope::default(),
+            &vec![Location::Include(PathBuf::new())],
+            &Vec::new(),
+            Some(&state),
+            true,
+        )
+        .await
+        .unwrap()
+        .changes
     }
 
     fn synced_existing_file_entry(base: &Path, path: &str, contents: &[u8]) -> Entry {
@@ -15699,7 +15977,7 @@ mod tests {
                 final_entry.mode() & 0o777
             );
             assert_eq!(metadata.mtime(), final_entry.mtime());
-            assert_eq!(final_entry.ino(), metadata.ino());
+            assert_matches_disk(&base, &final_entry);
         }
     }
 
@@ -16170,9 +16448,8 @@ mod tests {
         assert_eq!(staged_paths.len(), 1);
         assert!(!staged_paths[0].exists());
         for entry in all_old {
-            let metadata = fs::symlink_metadata(base.join(entry.path())).unwrap();
-            assert_eq!(entry.ino(), metadata.ino());
-            assert_eq!(metadata.mode() & SYNCED_MODE_MASK, 0o644);
+            assert_matches_disk(&base, &entry);
+            assert_eq!(mode(&base.join(entry.path())), 0o644);
         }
     }
 
@@ -17451,6 +17728,50 @@ mod tests {
 
         assert!(!base.join("removed").exists());
         assert!(new_entries.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pruning_uses_the_filesystem_a_symlinked_base_points_to() {
+        let link_dir = tempfile::tempdir().unwrap();
+        let link_dev = fs::metadata(link_dir.path()).unwrap().dev();
+        // The link and its target must be on different filesystems to matter.
+        let target = match tempfile::tempdir_in("/dev/shm") {
+            Ok(target) if fs::metadata(target.path()).unwrap().dev() != link_dev => target,
+            _ => return,
+        };
+        let base = link_dir.path().join("root");
+        std::os::unix::fs::symlink(target.path(), &base).unwrap();
+        fs::create_dir_all(base.join("top/removed/__pycache__")).unwrap();
+        fs::write(base.join("top/removed/__pycache__/cache.pyc"), b"cache").unwrap();
+        let old = synced_existing_dir_entry(&base, "top/removed");
+        let actions = vec![Action::Local(Change::Removed(old.clone()))];
+        let policy = ScanPolicy::with_prune(
+            vec![
+                Location::Exclude(PathBuf::from(".")),
+                Location::Include(PathBuf::from("top/removed")),
+            ],
+            Vec::new(),
+            vec!["__pycache__".to_string()],
+        );
+
+        let report =
+            preflight_apply_report(&base, &actions, Some(&policy), ApplyOptions::default())
+                .unwrap();
+        assert_eq!(report.blockers.len(), 1);
+        assert!(report.blockers[0].prunable);
+        preflight_apply_with_policy(&base, &actions, Some(&policy), ApplyOptions::default())
+            .unwrap();
+        let applier = DetailApplier::new_with_attempt_and_policy(
+            base.clone(),
+            actions,
+            vec![old],
+            None,
+            Some(policy),
+            ApplyOptions::default(),
+        );
+        assert!(applier.finish().unwrap().is_empty());
+        assert!(!target.path().join("top/removed").exists());
     }
 
     #[test]
@@ -19130,6 +19451,9 @@ mod tests {
         );
         assert!(!base.join("z-remove.txt").exists());
         assert_eq!(entries.len(), 3);
+        for entry in &entries {
+            assert_matches_disk(&base, entry);
+        }
         let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
         assert_eq!(
             parse_staged_apply_attempt(&marker).unwrap().phase,

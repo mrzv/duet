@@ -226,7 +226,9 @@ mod tests {
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o700))
             .unwrap();
-        let command = command.path().to_string_lossy().to_string();
+        // Linux refuses to execute a file that is still open for writing (ETXTBSY).
+        let script = command.into_temp_path();
+        let command = script.to_string_lossy().to_string();
         let mut server = launch_server(&None, command, Path::new("/dev/null"))
             .await
             .unwrap();

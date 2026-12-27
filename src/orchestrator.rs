@@ -409,7 +409,14 @@ pub async fn sync(
     performance.record_phase("local_scan", local_scan_duration);
     performance.record_phase("remote_scan_rpc", remote_scan_duration);
     let local_context = local_result?;
-    let remote_context = remote_result?;
+    let mut remote_context = remote_result?;
+    // A peer that predates the rule can still report Duet's own leftovers.
+    remote_context
+        .changes
+        .retain(|change| !crate::scan::is_internal_path(change.path()));
+    remote_context
+        .current
+        .retain(|entry| !crate::scan::is_internal_path(entry.path()));
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
     }
@@ -1125,7 +1132,7 @@ pub async fn sync(
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let format = if strong {
-                        state::SnapshotFormat::V2
+                        state::SnapshotFormat::V3
                     } else {
                         state::SnapshotFormat::LegacyV1
                     };
@@ -1371,7 +1378,7 @@ pub async fn sync(
             tokio::task::spawn_blocking(move || {
                 let start = Instant::now();
                 let format = if strong {
-                    state::SnapshotFormat::V2
+                    state::SnapshotFormat::V3
                 } else {
                     state::SnapshotFormat::LegacyV1
                 };

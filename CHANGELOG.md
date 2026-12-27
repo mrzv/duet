@@ -9,6 +9,10 @@
 
 ### Changed
 
+- Snapshots now record sub-second mtime and ctime in a new V3 format. V1 and V2 snapshots are still read and are rewritten as V3 by the next sync that saves state; older Duet releases cannot read V3.
+- Bumped the strong-digest and scan-exclude capabilities to `content-digest-blake2b256-v2` and `scan-excludes-v2`. Syncing with a 0.9.x peer falls back to legacy V1 snapshots with Adler-32 checksums, and `--exclude` requires both sides to be upgraded. Upgrade both sides together: a 0.9.x client can stop with an `unexpected signature` error, before changing any files, when its server is newer.
+- Lines starting with `#` in `[ignore]` and `[prune]` are now glob patterns rather than comments, so patterns such as `#*#` work.
+- Profile location rules (`+`/`-`) with absolute paths or `..` components are rejected when the profile is loaded.
 - Display remote-to-local transfer hints as `local <- remote` to match the sync plan's direction layout.
 - Show right-aligned binary file sizes before filenames in sync plans and local change listings; directories and symlinks leave the size column blank, unresolved conflicts show the larger file size, and resolved conflicts show the selected version's size.
 - Supported recovery journals larger than 16 MiB with incremental validation, bounded inspection output, streamed legacy phase rewrites, and existing V3 same-inode phase updates, while preserving record-size limits and identity-checked cleanup.
@@ -23,6 +27,15 @@
 - Changed new staged recovery markers to a V3 same-inode journal with five preallocated fixed-size BLAKE2b-256 hash-chained phase slots, removing five full-marker replacements and parent-directory fsyncs per lifecycle while retaining V1/V2 recovery and fail-closed cleanup semantics; exact marker removal now quarantines before classification, cleanup, identity verification, and unlink, quarantine restoration syncs the parent, and identical V1/V3 creation retries repeat exact-content marker and parent durability barriers.
 
 ### Fixed
+- Fixed missed same-size edits made within the same second as the last sync, by comparing sub-second mtime and ctime and rehashing files whose timestamps are not older than the snapshot that last verified them, including across restricted syncs, unresolved conflicts, and slow syncs. Files that Duet has just written are rehashed by later runs until another sync that applies changes saves a new snapshot; runs that find nothing to do save none. Files recorded by V1 or V2 snapshots are rehashed on every run until a sync saves a V3 snapshot; with a 0.9.x peer that is every run.
+- Fixed host-only metadata changes, such as a reverted chmod or a new hard link, being reported as modifications of files whose contents and synchronized metadata are unchanged.
+- Fixed files and symlinks on another filesystem being silently skipped and treated as deleted; scans now refuse any selected entry that crosses a filesystem boundary, and scanning and pruning under a symlinked sync root use its target's filesystem.
+- Fixed leftover `.duet-stage-*` and `.duet-prune-*` paths being synchronized as user data; ones that older releases already recorded are dropped from the snapshot without being deleted.
+- Fixed a file or symlink touched while Duet was updating its metadata having the new modification time recorded as already synchronized.
+- Fixed missed symlink edits that only add or remove a trailing `/`, repeated separators, or `.` components.
+- Fixed opaque serialization failures for non-UTF-8 file names and symlink targets; scans now stop with an error naming the path.
+- Fixed concurrent first runs observing an empty client id file or choosing different ids; running out of file locks (`ENOLCK`) is now reported instead of risking a second id.
+- Fixed panics when displaying out-of-range modification times or non-UTF-8 location rules, misclassified OS error codes, and ignored errors when checking for existing remote state.
 - Fixed staged synchronization of directories replaced with symlinks, applying tracked descendant removals before the replacement while preserving external targets, removal blockers, and conflicting descendants.
 - Fixed permission-denied failures when staging modifications to read-only files on macOS by normalizing private clone permissions before opening them for writes.
 - Fixed staged creation of missing destination directories on Linux by normalizing restrictive umask results through descriptor-relative operations before reopening the exact directory with a descriptor usable for metadata updates.

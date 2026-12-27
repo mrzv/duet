@@ -90,7 +90,7 @@ fn same_with_file_contents(
         | (Change::Modified(_, d1), Change::Modified(_, d2)) => {
             assert_eq!(d1.path, d2.path);
             (d1.is_symlink() && d2.is_symlink() || d1.mode == d2.mode)
-                && d1.target == d2.target
+                && d1.same_target(d2)
                 && d1.is_dir == d2.is_dir
                 && (d1.is_dir || d1.mtime == d2.mtime)
                 && (!d1.is_file() || same_file(d1, d2))

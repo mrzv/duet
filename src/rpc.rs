@@ -38,14 +38,17 @@ pub(crate) const CAPABILITY_PREFLIGHT_REPORT: &str = "preflight-report-v1";
 pub(crate) const CAPABILITY_RECOVERY: &str = "recovery-v1";
 pub(crate) const CAPABILITY_PREFLIGHT_APPLY: &str = "preflight-apply-v1";
 pub(crate) const CAPABILITY_REMOVAL_BLOCKER_REPORT: &str = "removal-blocker-report-v1";
-pub(crate) const CAPABILITY_CONTENT_DIGEST_BLAKE2B256: &str = "content-digest-blake2b256-v1";
+// The digest and scan-exclude capabilities cover every RPC that carries scan
+// entries. Bump both whenever the serialized `DirEntryWithMeta` layout changes,
+// so that mixed releases fall back or refuse instead of misreading each other.
+pub(crate) const CAPABILITY_CONTENT_DIGEST_BLAKE2B256: &str = "content-digest-blake2b256-v2";
 pub(crate) const CAPABILITY_COORDINATED_MARKER_CLEANUP: &str = "coordinated-marker-cleanup-v1";
 pub(crate) const CAPABILITY_STAGED_APPLY: &str = "staged-apply-v1";
 pub(crate) const CAPABILITY_STAGING_CAPACITY: &str = "staging-capacity-v1";
 pub(crate) const CAPABILITY_CHECKPOINTED_STAGING: &str = "checkpointed-staging-v1";
 pub(crate) const CAPABILITY_STAGING_RESERVE_ENFORCEMENT: &str = "staging-reserve-enforcement-v1";
 pub(crate) const CAPABILITY_STAGING_INODE_CAPACITY: &str = "staging-inode-capacity-v1";
-pub(crate) const CAPABILITY_SCAN_EXCLUDES: &str = "scan-excludes-v1";
+pub(crate) const CAPABILITY_SCAN_EXCLUDES: &str = "scan-excludes-v2";
 pub(crate) const CAPABILITY_STAGED_COMMIT_PROFILE: &str = "staged-commit-profile-v1";
 pub(crate) const CAPABILITY_STAGED_VALIDATION_RECEIPT: &str = "staged-validation-receipt-v1";
 pub(crate) const CAPABILITY_STAGED_MARKER_PROFILE: &str = "staged-marker-profile-v1";
@@ -664,7 +667,7 @@ impl DuetServerImpl {
             }
         }
         let format = if strong {
-            SnapshotFormat::V2
+            SnapshotFormat::V3
         } else {
             SnapshotFormat::LegacyV1
         };
@@ -1124,7 +1127,11 @@ impl DuetServer for DuetServerImpl {
                 .map_err(|e| RPCError::new(RPCErrorKind::Other, e.to_string()))?;
             let stable_state = profile::remote_state_in(&self.remote_state_dir, &stable_id);
             let legacy_state = profile::remote_state_in(&self.remote_state_dir, &legacy_id);
-            if !stable_state.exists() && legacy_state.exists() {
+            let state_exists = |path: &Path| {
+                path.try_exists()
+                    .map_err(|e| rpc_error("select remote state", Some(path), e))
+            };
+            if !state_exists(&stable_state)? && state_exists(&legacy_state)? {
                 return Ok(legacy_id);
             }
         }
@@ -1268,7 +1275,7 @@ impl DuetServer for DuetServerImpl {
     }
 
     fn save_state_v2(&self) -> Result<(), RPCError> {
-        self.save_state_as(SnapshotFormat::V2, true)
+        self.save_state_as(SnapshotFormat::V3, true)
     }
 
     fn prepare_migration_v2(&mut self) -> Result<(), RPCError> {
@@ -1279,7 +1286,7 @@ impl DuetServer for DuetServerImpl {
 
     fn save_state_pending(&self, strong: bool) -> Result<(), RPCError> {
         let format = if strong {
-            SnapshotFormat::V2
+            SnapshotFormat::V3
         } else {
             SnapshotFormat::LegacyV1
         };
@@ -2175,7 +2182,7 @@ mod tests {
             crate::state::load_entries_with_format(&state)
                 .unwrap()
                 .format,
-            SnapshotFormat::V2
+            SnapshotFormat::V3
         );
         assert!(server
             .complete_staged_apply("wrong-attempt".to_string())
@@ -2269,6 +2276,23 @@ mod tests {
     }
 
     #[test]
+    fn select_remote_state_id_reports_filesystem_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = DuetServerImpl::new().unwrap();
+        // Looking up a name below a regular file fails with ENOTDIR.
+        server.remote_state_dir = dir.path().join("file");
+        std::fs::write(&server.remote_state_dir, b"").unwrap();
+
+        let error = server
+            .select_remote_state_id("stable".to_string(), Some("legacy".to_string()))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("select remote state"), "{}", error);
+        assert!(error.contains("kind: not_directory"), "{}", error);
+    }
+
+    #[test]
     fn select_remote_state_id_prefers_stable_for_new_state() {
         let dir = tempfile::tempdir().unwrap();
         let mut server = DuetServerImpl::new().unwrap();
@@ -2301,9 +2325,9 @@ mod tests {
         assert_eq!(legacy.entries[0].digest(), None);
 
         server.save_state_v2().unwrap();
-        let v2 = crate::state::load_entries_with_format(&path).unwrap();
-        assert_eq!(v2.format, SnapshotFormat::V2);
-        assert_eq!(v2.entries[0].digest(), entry.digest());
+        let strong = crate::state::load_entries_with_format(&path).unwrap();
+        assert_eq!(strong.format, SnapshotFormat::V3);
+        assert_eq!(strong.entries[0].digest(), entry.digest());
     }
 
     #[test]
@@ -2325,7 +2349,7 @@ mod tests {
             crate::state::load_entries_with_format(&remote_state)
                 .unwrap()
                 .format,
-            SnapshotFormat::V2
+            SnapshotFormat::V3
         );
         server.clear_apply_attempt("peer".to_string()).unwrap();
         assert!(!marker.exists());

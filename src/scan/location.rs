@@ -60,8 +60,8 @@ impl Eq for Location {}
 impl fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self {
-            Location::Include(path) => write!(f, "+ {}", path.to_str().unwrap()),
-            Location::Exclude(path) => write!(f, "- {}", path.to_str().unwrap()),
+            Location::Include(path) => write!(f, "+ {}", path.display()),
+            Location::Exclude(path) => write!(f, "- {}", path.display()),
         }
     }
 }
@@ -96,6 +96,17 @@ pub fn canonicalize(locations: &Locations) -> Locations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn display_does_not_panic_on_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"bad\xff".to_vec()));
+
+        assert_eq!(Location::Include(path.clone()).to_string(), "+ bad\u{fffd}");
+        assert_eq!(Location::Exclude(path).to_string(), "- bad\u{fffd}");
+    }
 
     #[test]
     fn canonicalize_treats_root_paths_as_equivalent_and_keeps_later_rule() {

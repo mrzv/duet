@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::io::{BufWriter, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::profile;
 use crate::progress;
 use crate::scan::change::LegacyChange;
 use crate::scan::location::Locations;
-use crate::scan::{self, Change, DirEntryWithMeta, LegacyEntry};
+use crate::scan::{self, Change, DirEntryWithMeta, EntryV2, LegacyEntry};
 use crate::sync;
 
 pub type Entries = Vec<DirEntryWithMeta>;
@@ -26,6 +26,7 @@ pub type LegacyChanges = Vec<LegacyChange>;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DUETSNP\0";
 const SNAPSHOT_VERSION_V2: u8 = 2;
+const SNAPSHOT_VERSION_V3: u8 = 3;
 const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 const MAX_HASH_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const MAX_HASH_WORKERS: usize = 64;
@@ -35,13 +36,17 @@ const HASH_BUFFER_BYTES_ENV: &str = "DUET_HASH_BUFFER_BYTES";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotFormat {
     LegacyV1,
+    /// Written by Duet 0.9.x; still readable, but no longer written.
     V2,
+    V3,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedEntries {
     pub entries: Entries,
     pub format: SnapshotFormat,
+    /// Whole-second mtime of the snapshot file, if it was read from one.
+    pub saved_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,17 +71,27 @@ pub fn decode_entries(contents: &[u8]) -> Result<LoadedEntries> {
             .get(SNAPSHOT_MAGIC.len())
             .copied()
             .ok_or_else(|| eyre!("truncated snapshot header"))?;
-        if version != SNAPSHOT_VERSION_V2 {
-            return Err(eyre!("unsupported snapshot version {version}"));
-        }
         let payload = &contents[SNAPSHOT_MAGIC.len() + 1..];
-        let (entries, consumed): (Entries, usize) = decode_from_slice(payload, config)?;
+        let (entries, consumed, format) = match version {
+            SNAPSHOT_VERSION_V2 => {
+                let (entries, consumed): (Vec<EntryV2>, usize) =
+                    decode_from_slice(payload, config)?;
+                let entries = entries.into_iter().map(Into::into).collect();
+                (entries, consumed, SnapshotFormat::V2)
+            }
+            SNAPSHOT_VERSION_V3 => {
+                let (entries, consumed): (Entries, usize) = decode_from_slice(payload, config)?;
+                (entries, consumed, SnapshotFormat::V3)
+            }
+            _ => return Err(eyre!("unsupported snapshot version {version}")),
+        };
         if consumed != payload.len() {
-            return Err(eyre!("trailing bytes in V2 snapshot"));
+            return Err(eyre!("trailing bytes in V{version} snapshot"));
         }
         Ok(LoadedEntries {
             entries,
-            format: SnapshotFormat::V2,
+            format,
+            saved_at: None,
         })
     } else {
         let (legacy, consumed): (Vec<LegacyEntry>, usize) = decode_from_slice(contents, config)?;
@@ -86,6 +101,7 @@ pub fn decode_entries(contents: &[u8]) -> Result<LoadedEntries> {
         Ok(LoadedEntries {
             entries: legacy.into_iter().map(Into::into).collect(),
             format: SnapshotFormat::LegacyV1,
+            saved_at: None,
         })
     }
 }
@@ -97,15 +113,24 @@ pub fn load_entries_with_format(statefile: &Path) -> Result<LoadedEntries> {
     {
         return Ok(LoadedEntries {
             entries: Vec::new(),
-            format: SnapshotFormat::V2,
+            format: SnapshotFormat::V3,
+            saved_at: None,
         });
     }
     log::debug!("Loading: {}", statefile.display());
-    let contents = std::fs::read(statefile)
-        .wrap_err_with(|| format!("unable to read state file {}", statefile.display()))?;
-    let loaded = decode_entries(&contents)
+    let read = || -> std::io::Result<(Vec<u8>, i64)> {
+        let mut file = std::fs::File::open(statefile)?;
+        let saved_at = file.metadata()?.mtime();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok((contents, saved_at))
+    };
+    let (contents, saved_at) =
+        read().wrap_err_with(|| format!("unable to read state file {}", statefile.display()))?;
+    let mut loaded = decode_entries(&contents)
         .wrap_err_with(|| format!("unable to decode state file {}", statefile.display()))?;
     sync::validate_entries("state file", &loaded.entries)?;
+    loaded.saved_at = Some(saved_at);
     Ok(loaded)
 }
 
@@ -119,9 +144,10 @@ fn write_entries(writer: &mut impl Write, entries: &Entries, format: SnapshotFor
             let legacy: Vec<LegacyEntry> = entries.iter().map(Into::into).collect();
             encode_into_std_write(&legacy, writer, bincode::config::legacy())?;
         }
-        SnapshotFormat::V2 => {
+        SnapshotFormat::V2 => return Err(eyre!("V2 snapshots are read-only")),
+        SnapshotFormat::V3 => {
             writer.write_all(SNAPSHOT_MAGIC)?;
-            writer.write_all(&[SNAPSHOT_VERSION_V2])?;
+            writer.write_all(&[SNAPSHOT_VERSION_V3])?;
             encode_into_std_write(entries, writer, bincode::config::legacy())?;
         }
     }
@@ -157,7 +183,7 @@ pub fn save_entries_as(statefile: &Path, entries: &Entries, format: SnapshotForm
 }
 
 pub fn save_entries(statefile: &PathBuf, entries: &Entries) -> Result<()> {
-    save_entries_as(statefile, entries, SnapshotFormat::V2)
+    save_entries_as(statefile, entries, SnapshotFormat::V3)
 }
 
 async fn collect_scan<F>(scanner: F, mut rx: mpsc::Receiver<DirEntryWithMeta>) -> Result<Entries>
@@ -450,7 +476,65 @@ pub fn replace_scope(entries: &mut Entries, scope: &scan::ScanScope, current: &E
     entries.sort();
 }
 
+fn find_entry(entries: &Entries, path: &Path) -> Option<usize> {
+    entries
+        .binary_search_by(|entry| entry.path().as_path().cmp(path))
+        .ok()
+}
+
+/// Whether an unchanged identity fails to prove unchanged contents, because the
+/// file could have been edited after the snapshot recorded it without a visible
+/// timestamp change. This is Git's "racily clean" index entry problem.
+fn is_racily_clean(
+    old: &DirEntryWithMeta,
+    current: &DirEntryWithMeta,
+    saved_at: Option<i64>,
+) -> bool {
+    !old.has_precise_identity()
+        || saved_at.map_or(true, |saved_at| current.touched_at_or_after(saved_at))
+}
+
+/// Current time in whole seconds, comparable with file timestamps.
+pub(crate) fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// Stop trusting the identity of files touched since the scan started. A later edit
+/// could leave the same timestamps, and the snapshot may be saved too late for its
+/// own mtime to reveal that.
+pub(crate) fn forget_unsettled_identities(entries: &mut Entries, scan_started: i64) {
+    for entry in entries {
+        if entry.is_file() && entry.touched_at_or_after(scan_started) {
+            entry.forget_precise_identity();
+        }
+    }
+}
+
 pub async fn old_and_changes(
+    base: &PathBuf,
+    scope: &scan::ScanScope,
+    locations: &Locations,
+    ignore: &profile::Ignore,
+    statefile: Option<&PathBuf>,
+    strong: bool,
+) -> Result<ScanContext> {
+    let scan_started = unix_seconds();
+    old_and_changes_since(
+        scan_started,
+        base,
+        scope,
+        locations,
+        ignore,
+        statefile,
+        strong,
+    )
+    .await
+}
+
+async fn old_and_changes_since(
+    scan_started: i64,
     base: &PathBuf,
     scope: &scan::ScanScope,
     locations: &Locations,
@@ -464,37 +548,53 @@ pub async fn old_and_changes(
             Some(path) => load_entries_with_format(path),
             None => Ok(LoadedEntries {
                 entries: Vec::new(),
-                format: SnapshotFormat::V2,
+                format: SnapshotFormat::V3,
+                saved_at: None,
             }),
         }
     };
     let (loaded, current) = tokio::join!(loaded, restricted_current_scan);
-    let loaded = loaded?;
+    let LoadedEntries {
+        entries: mut all_old,
+        format,
+        saved_at,
+    } = loaded?;
+    // Older releases could record Duet's own leftovers. Scans now skip them, so
+    // keeping the baseline would report them as deleted.
+    all_old.retain(|entry| !scan::is_internal_path(entry.path()));
     let mut current = current?;
     current.retain(|entry| scope.selected(entry.path()));
-    let restricted_old: Vec<_> = loaded
-        .entries
+    let restricted_old: Vec<_> = all_old
         .iter()
         .filter(|e| scope.selected(e.path()))
         .collect();
     let mut changes: Changes =
         scan::changes(restricted_old.iter().copied(), current.iter()).collect();
-    for entry in &mut current {
+    // Indices into `current` whose contents have to be read, and the baselines of
+    // those that only a content comparison can prove unchanged.
+    let mut unhashed = Vec::new();
+    let mut racily_clean = Vec::new();
+    for (index, entry) in current.iter_mut().enumerate() {
         if changes
             .binary_search_by(|change| change.path().cmp(entry.path()))
-            .is_err()
+            .is_ok()
         {
-            if let Ok(index) = restricted_old.binary_search_by(|old| old.path().cmp(entry.path())) {
-                entry.inherit_content_hashes(restricted_old[index]);
+            unhashed.push(index);
+        } else if let Ok(old) = restricted_old.binary_search_by(|old| old.path().cmp(entry.path()))
+        {
+            let old = restricted_old[old];
+            entry.inherit_content_hashes(old);
+            if entry.is_file() && is_racily_clean(old, entry, saved_at) {
+                unhashed.push(index);
+                racily_clean.push((index, old.clone()));
             }
         }
     }
-    let legacy_snapshot = loaded.format == SnapshotFormat::LegacyV1;
-    if legacy_snapshot {
+    if format == SnapshotFormat::LegacyV1 {
         log::debug!("loaded headerless V1 snapshot");
     }
     let migration_needed = strong
-        && (loaded.format == SnapshotFormat::LegacyV1
+        && (format == SnapshotFormat::LegacyV1
             || restricted_old
                 .iter()
                 .any(|old| old.is_file() && old.digest().is_none()));
@@ -502,38 +602,74 @@ pub async fn old_and_changes(
     if migration_needed {
         hash_manifest(base, &mut current).await?;
     } else {
-        let work = changes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, change)| match change {
-                Change::Added(new) | Change::Modified(_, new) if new.is_file() => {
-                    Some((index, new.clone()))
-                }
-                _ => None,
-            })
+        let work = unhashed
+            .into_iter()
+            .filter(|index| current[*index].is_file())
+            .map(|index| (index, current[index].clone()))
             .collect();
         for (index, entry) in hash_work_with_limit(base, work, hash_worker_limit()).await? {
-            match &mut changes[index] {
-                Change::Added(new) | Change::Modified(_, new) => *new = entry,
-                Change::Removed(_) => unreachable!("removed entries are not hashed"),
-            }
+            current[index] = entry;
         }
-        // Keep the retained current manifest useful to the V2 migration/action flow.
-        for change in &changes {
-            let new = match change {
-                Change::Added(e) | Change::Modified(_, e) => Some(e),
-                _ => None,
-            };
-            if let Some(new) = new {
-                if let Ok(index) = current.binary_search_by(|entry| entry.path().cmp(new.path())) {
-                    current[index] = new.clone();
+    }
+    forget_unsettled_identities(&mut current, scan_started);
+
+    changes.retain_mut(|change| {
+        if let Change::Added(new) | Change::Modified(_, new) = change {
+            let index = find_entry(&current, new.path()).expect("changed entry was scanned");
+            *new = current[index].clone();
+        }
+        // Reverted chmods, new hard links, and similar only touch host-local state.
+        // Reporting them would conflict with real changes on the other side.
+        !matches!(change, Change::Modified(old, new) if old.same_synced_file(new))
+    });
+    for (index, old) in racily_clean {
+        if !old.same_content_hashes(&current[index]) {
+            changes.push(Change::Modified(old, current[index].clone()));
+        }
+    }
+    changes.sort();
+
+    for old in all_old.iter_mut().filter(|old| old.is_file()) {
+        let changed = changes
+            .binary_search_by(|change| change.path().cmp(old.path()))
+            .is_ok();
+        let verified = find_entry(&current, old.path())
+            .map(|index| &current[index])
+            .filter(|entry| entry.is_file() && !changed);
+        if let Some(entry) = verified {
+            // Remember the identity just verified, so the next saved snapshot
+            // matches the live file even if nothing was synchronized.
+            *old = entry.clone();
+        } else if saved_at.map_or(true, |saved_at| old.touched_at_or_after(saved_at)) {
+            // Out of scope, or part of an unapplied change. A newer snapshot would
+            // move the cutoff past this entry and hide an edit it cannot rule out.
+            old.forget_precise_identity();
+        }
+    }
+
+    if !strong {
+        // The legacy protocol drops digests. Drop them here too, so that both sides
+        // decide from the same fields whether a file needs its contents sent.
+        all_old
+            .iter_mut()
+            .chain(&mut current)
+            .for_each(DirEntryWithMeta::clear_digest);
+        for change in &mut changes {
+            match change {
+                Change::Added(entry) | Change::Removed(entry) => entry.clear_digest(),
+                Change::Modified(old, new) => {
+                    if old.is_file() && new.is_file() && !old.same_content_hashes(new) {
+                        old.mark_contents_changed(new);
+                    }
+                    old.clear_digest();
+                    new.clear_digest();
                 }
             }
         }
     }
 
     Ok(ScanContext {
-        all_old: loaded.entries,
+        all_old,
         changes,
         current,
         migration_needed,
@@ -902,15 +1038,318 @@ mod tests {
     }
 
     #[test]
-    fn v2_snapshot_preserves_digest() {
+    fn v3_snapshot_preserves_digest() {
         let mut entry = DirEntryWithMeta::test_file(PathBuf::from("a"), 7);
         entry.set_digest(Some(ContentDigest([9; 32])));
         let mut bytes = Vec::new();
-        write_entries(&mut bytes, &vec![entry], SnapshotFormat::V2).unwrap();
+        write_entries(&mut bytes, &vec![entry], SnapshotFormat::V3).unwrap();
         assert!(bytes.starts_with(SNAPSHOT_MAGIC));
         let loaded = decode_entries(&bytes).unwrap();
-        assert_eq!(loaded.format, SnapshotFormat::V2);
+        assert_eq!(loaded.format, SnapshotFormat::V3);
         assert_eq!(loaded.entries[0].digest(), Some(ContentDigest([9; 32])));
+    }
+
+    #[test]
+    fn v2_snapshot_from_released_versions_remains_readable() {
+        let mut bytes = b"DUETSNP\0\x02".to_vec();
+        bytes.extend([1, 0, 0, 0, 0, 0, 0, 0]); // entry count
+        bytes.extend([1, 0, 0, 0, 0, 0, 0, 0, b'a']); // path
+        bytes.extend([5, 0, 0, 0, 0, 0, 0, 0]); // size
+        bytes.extend([6, 0, 0, 0, 0, 0, 0, 0]); // mtime
+        bytes.extend([7, 0, 0, 0, 0, 0, 0, 0]); // inode
+        bytes.extend([0xa4, 0x81, 0, 0]); // mode 0100644
+        bytes.extend([0, 0]); // no symlink target, not a directory
+        bytes.extend([0x78, 0x56, 0x34, 0x12]); // Adler-32
+        bytes.push(1); // digest present
+        bytes.extend([9; 32]);
+
+        let loaded = decode_entries(&bytes).unwrap();
+
+        assert_eq!(loaded.format, SnapshotFormat::V2);
+        let entry = &loaded.entries[0];
+        assert_eq!(entry.path(), Path::new("a"));
+        assert_eq!((entry.size(), entry.mtime(), entry.ino()), (5, 6, 7));
+        assert_eq!(entry.mode(), 0o100644);
+        assert_eq!(entry.checksum(), 0x12345678);
+        assert_eq!(entry.digest(), Some(ContentDigest([9; 32])));
+        assert!(!entry.has_precise_identity());
+
+        bytes.push(0);
+        assert!(decode_entries(&bytes).is_err());
+        assert!(write_entries(&mut Vec::new(), &loaded.entries, SnapshotFormat::V2).is_err());
+    }
+
+    /// A synced root with one file whose snapshot was taken by a real scan.
+    struct Baseline {
+        dir: tempfile::TempDir,
+        base: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Baseline {
+        async fn new(contents: &[u8]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let state = dir.path().join("state");
+            std::fs::create_dir(&base).unwrap();
+            std::fs::write(base.join("file"), contents).unwrap();
+            let baseline = Self { dir, base, state };
+            let mut entries = baseline.context(true).await.current;
+            hash_manifest(&baseline.base, &mut entries).await.unwrap();
+            save_entries(&baseline.state, &entries).unwrap();
+            baseline
+        }
+
+        fn file(&self) -> PathBuf {
+            self.base.join("file")
+        }
+
+        async fn context(&self, strong: bool) -> ScanContext {
+            self.scoped_context(scan::ScanScope::default(), strong)
+                .await
+        }
+
+        /// Scan as if the file had settled well before the scan started.
+        async fn scoped_context(&self, scope: scan::ScanScope, strong: bool) -> ScanContext {
+            self.context_since(i64::MAX, scope, strong).await
+        }
+
+        async fn context_since(
+            &self,
+            scan_started: i64,
+            scope: scan::ScanScope,
+            strong: bool,
+        ) -> ScanContext {
+            old_and_changes_since(
+                scan_started,
+                &self.base,
+                &scope,
+                &vec![crate::scan::location::Location::Include(PathBuf::new())],
+                &Vec::new(),
+                Some(&self.state),
+                strong,
+            )
+            .await
+            .unwrap()
+        }
+
+        fn date_snapshot(&self, seconds_after_file: i64) {
+            let file = self.file().metadata().unwrap();
+            let seconds = file.mtime().max(file.ctime()) + seconds_after_file;
+            filetime::set_file_mtime(&self.state, filetime::FileTime::from_unix_time(seconds, 0))
+                .unwrap();
+        }
+
+        /// Make the snapshot claim that the live file has the given contents, as if
+        /// a later edit had left no trace in the file's identity.
+        fn record_as(&self, contents: &[u8], digest: bool) {
+            let mut entry =
+                DirEntryWithMeta::test_file_from_path(PathBuf::from("file"), &self.file());
+            let mut recorded = DirEntryWithMeta::test_file_with_size(
+                PathBuf::from("file"),
+                contents.len() as u64,
+                adler32::adler32(contents).unwrap(),
+            );
+            recorded.set_digest(digest.then(|| crate::sync::content_digest(contents)));
+            entry.inherit_content_hashes(&recorded);
+            save_entries(&self.state, &vec![entry]).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn same_second_same_size_in_place_edit_is_a_modification() {
+        let baseline = Baseline::new(b"initial").await;
+        let before = baseline.file().metadata().unwrap();
+
+        std::fs::write(baseline.file(), b"updated").unwrap();
+        filetime::set_file_mtime(
+            baseline.file(),
+            filetime::FileTime::from_unix_time(before.mtime(), before.mtime_nsec() as u32),
+        )
+        .unwrap();
+
+        let context = baseline.context(true).await;
+        let [Change::Modified(old, new)] = &context.changes[..] else {
+            panic!("expected one modification, got {:?}", context.changes);
+        };
+        assert_eq!(old.digest(), Some(crate::sync::content_digest(b"initial")));
+        assert_eq!(new.digest(), Some(crate::sync::content_digest(b"updated")));
+    }
+
+    #[tokio::test]
+    async fn racily_clean_file_is_rehashed_and_promoted_when_contents_differ() {
+        let baseline = Baseline::new(b"updated").await;
+        for (strong, digest) in [(true, true), (false, true), (false, false)] {
+            baseline.record_as(b"initial", digest);
+            for seconds_after_file in [-1, 0] {
+                baseline.date_snapshot(seconds_after_file);
+                let context = baseline.context(strong).await;
+                let [Change::Modified(old, new)] = &context.changes[..] else {
+                    panic!("expected one modification, got {:?}", context.changes);
+                };
+                assert_ne!(old.checksum(), new.checksum());
+                assert!(!old.same_contents(new));
+                assert_eq!(new.checksum(), adler32::adler32(&b"updated"[..]).unwrap());
+                assert_eq!(new.digest().is_some(), strong);
+                assert_eq!(context.all_old[0].checksum(), old.checksum());
+            }
+            // An older identity is trusted without reading the file.
+            baseline.date_snapshot(1);
+            assert!(baseline.context(strong).await.changes.is_empty());
+        }
+
+        baseline.record_as(b"updated", true);
+        baseline.date_snapshot(0);
+        assert!(baseline.context(true).await.changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn racy_edit_survives_later_snapshots_that_did_not_verify_it() {
+        let baseline = Baseline::new(b"updated").await;
+        let assert_edit_visible = |context: &ScanContext| {
+            assert!(
+                matches!(&context.changes[..], [Change::Modified(old, new)]
+                    if old.path() == Path::new("file") && !old.same_contents(new)),
+                "{:?}",
+                context.changes
+            );
+        };
+        // A restricted sync leaves the file out of scope. An unresolved conflict or
+        // an intermediate checkpoint sees the change but keeps the old baseline.
+        for scope in [
+            scan::ScanScope::new(PathBuf::from("elsewhere"), Vec::new()),
+            scan::ScanScope::new(PathBuf::new(), vec![PathBuf::from("file")]),
+            scan::ScanScope::default(),
+        ] {
+            for (strong, format) in [
+                (true, SnapshotFormat::V3),
+                (false, SnapshotFormat::LegacyV1),
+            ] {
+                baseline.record_as(b"initial", true);
+                baseline.date_snapshot(0);
+                // Repeated saves must not lose the mark either.
+                for _ in 0..2 {
+                    let context = baseline.scoped_context(scope.clone(), strong).await;
+                    save_entries_as(&baseline.state, &context.all_old, format).unwrap();
+                    baseline.date_snapshot(10);
+                }
+                assert_edit_visible(&baseline.context(strong).await);
+            }
+        }
+
+        // Verifying the file restores its precise identity.
+        baseline.record_as(b"updated", true);
+        baseline.date_snapshot(0);
+        let context = baseline.context(true).await;
+        assert!(context.changes.is_empty());
+        assert!(context.all_old[0].has_precise_identity());
+    }
+
+    #[tokio::test]
+    async fn previously_tracked_internal_artifacts_are_dropped_not_deleted() {
+        let baseline = Baseline::new(b"contents").await;
+        let mut entries = load_entries(&baseline.state).unwrap();
+        for path in [
+            ".duet-stage-1-2-3",
+            ".duet-stage-1-2-3/file",
+            "dir/.duet-prune-1-2-x",
+        ] {
+            entries.push(DirEntryWithMeta::test_file(PathBuf::from(path), 1));
+        }
+        entries.sort();
+        save_entries(&baseline.state, &entries).unwrap();
+
+        let context = baseline.context(true).await;
+
+        assert!(context.changes.is_empty(), "{:?}", context.changes);
+        assert_eq!(context.all_old.len(), 1);
+        assert_eq!(context.all_old[0].path(), Path::new("file"));
+    }
+
+    #[tokio::test]
+    async fn host_local_identity_changes_are_not_reported() {
+        let baseline = Baseline::new(b"contents").await;
+        let mode = baseline.file().metadata().unwrap().permissions();
+        std::fs::set_permissions(baseline.file(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(baseline.file(), mode).unwrap();
+        std::fs::hard_link(baseline.file(), baseline.dir.path().join("link")).unwrap();
+
+        let context = baseline.context(true).await;
+
+        assert!(context.changes.is_empty(), "{:?}", context.changes);
+        // The refreshed baseline describes the live file.
+        let live = DirEntryWithMeta::test_file_from_path(PathBuf::from("file"), &baseline.file());
+        assert!(context.all_old[0].same_disk_identity(&live));
+        assert_eq!(
+            context.all_old[0].digest(),
+            Some(crate::sync::content_digest(b"contents"))
+        );
+    }
+
+    #[test]
+    fn entries_without_precise_identity_are_always_racy() {
+        let mut bytes = Vec::new();
+        let precise = DirEntryWithMeta::test_file(PathBuf::from("a"), 1);
+        write_entries(&mut bytes, &vec![precise.clone()], SnapshotFormat::LegacyV1).unwrap();
+        let coarse = decode_entries(&bytes).unwrap().entries.remove(0);
+
+        assert!(!is_racily_clean(&precise, &precise, Some(1)));
+        assert!(is_racily_clean(&precise, &precise, Some(0)));
+        assert!(is_racily_clean(&precise, &precise, None));
+        assert!(is_racily_clean(&coarse, &precise, Some(1)));
+    }
+
+    #[tokio::test]
+    async fn edit_after_verification_is_found_despite_delayed_snapshot() {
+        let baseline = Baseline::new(b"updated").await;
+        let file = baseline.file().metadata().unwrap();
+        let touched = file.mtime().max(file.ctime());
+
+        // `scan_started` is the second the file was last touched in, or the next.
+        for (scan_started, settled) in [(touched, false), (touched + 1, true)] {
+            baseline.record_as(b"updated", true);
+            baseline.date_snapshot(0);
+            let mut context = baseline
+                .context_since(scan_started, scan::ScanScope::default(), true)
+                .await;
+            assert!(context.changes.is_empty());
+            for entries in [&context.current, &context.all_old] {
+                assert_eq!(entries[0].has_precise_identity(), settled);
+            }
+
+            // Pretend the scan read other contents and that the edit to the live
+            // ones left the same timestamps, then save much later.
+            let mut verified = DirEntryWithMeta::test_file(
+                PathBuf::from("file"),
+                adler32::adler32(&b"initial"[..]).unwrap(),
+            );
+            verified.set_digest(Some(crate::sync::content_digest(b"initial")));
+            context.all_old[0].inherit_content_hashes(&verified);
+            save_entries(&baseline.state, &context.all_old).unwrap();
+            baseline.date_snapshot(3600);
+
+            let found = !baseline.context(true).await.changes.is_empty();
+            // Once the second has passed, such an edit would have moved ctime.
+            assert_eq!(found, !settled);
+        }
+    }
+
+    #[tokio::test]
+    async fn files_changed_during_the_scan_are_reported_without_a_precise_identity() {
+        let baseline = Baseline::new(b"initial").await;
+        std::fs::write(baseline.file(), b"longer update").unwrap();
+
+        let context = baseline
+            .context_since(0, scan::ScanScope::default(), true)
+            .await;
+
+        // The changed entry becomes this side's new baseline once it is synced.
+        assert!(
+            matches!(&context.changes[..], [Change::Modified(_, new)]
+                if !new.has_precise_identity() && new.digest().is_some()),
+            "{:?}",
+            context.changes
+        );
     }
 
     #[test]
@@ -1012,7 +1451,7 @@ mod tests {
         assert!(migrated
             .iter()
             .any(|entry| entry.path() == Path::new("tree/skip") && entry.digest().is_none()));
-        save_entries_as(&state_path, &migrated, SnapshotFormat::V2).unwrap();
+        save_entries_as(&state_path, &migrated, SnapshotFormat::V3).unwrap();
 
         let rerun = old_and_changes(
             &dir.path().to_path_buf(),

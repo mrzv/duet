@@ -114,6 +114,7 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
     let local_base = full(&prf.local)?;
     let scan_ignore = prf.scan_ignore();
 
+    let scan_started = state::unix_seconds();
     let mut current_entries = state::scan_entries(
         &local_base,
         &PathBuf::from(""),
@@ -122,6 +123,7 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
     )
     .await?;
     state::hash_manifest(&local_base, &mut current_entries).await?;
+    state::forget_unsettled_identities(&mut current_entries, scan_started);
 
     let statefile = match statefile {
         Some(statefile) => statefile,

@@ -204,26 +204,36 @@ fn classify_error_message(message: &str) -> &'static str {
     let message = message.to_lowercase();
     if message.contains("disk quota exceeded")
         || message.contains("quota exceeded")
-        || message.contains(&format!("os error {}", libc::EDQUOT))
+        || contains_os_error(&message, libc::EDQUOT)
     {
         "quota_exceeded"
     } else if message.contains("no space left on device")
         || message.contains("no space left")
-        || message.contains(&format!("os error {}", libc::ENOSPC))
+        || contains_os_error(&message, libc::ENOSPC)
     {
         "no_space"
     } else if message.contains("permission denied")
         || message.contains("permissiondenied")
-        || message.contains("os error 13")
+        || contains_os_error(&message, libc::EACCES)
     {
         "permission_denied"
-    } else if message.contains("no such file or directory") || message.contains("os error 2") {
+    } else if message.contains("no such file or directory")
+        || contains_os_error(&message, libc::ENOENT)
+    {
         "not_found"
-    } else if message.contains("not a directory") || message.contains("os error 20") {
+    } else if message.contains("not a directory") || contains_os_error(&message, libc::ENOTDIR) {
         "not_directory"
     } else {
         "other"
     }
+}
+
+/// Match an exact errno, so that `os error 2` is not found in `os error 20`.
+fn contains_os_error(message: &str, code: i32) -> bool {
+    let needle = format!("os error {code}");
+    message.match_indices(&needle).any(|(start, _)| {
+        !message[start + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
 }
 
 fn single_line(value: &str) -> String {
@@ -387,6 +397,23 @@ mod tests {
             StructuredSyncError::from_message("local", "write", None, "disk quota exceeded").kind,
             "quota_exceeded"
         );
+    }
+
+    #[test]
+    fn os_error_codes_are_matched_exactly() {
+        for (message, kind) in [
+            ("failed (os error 2)", "not_found"),
+            ("failed: os error 2", "not_found"),
+            ("failed (os error 20)", "not_directory"),
+            ("failed (os error 21)", "other"),
+            ("failed (os error 22)", "other"),
+            ("failed (os error 24)", "other"),
+            ("failed (os error 13)", "permission_denied"),
+            ("failed (os error 131)", "other"),
+            ("failed (os error 21)\nfailed (os error 2)", "not_found"),
+        ] {
+            assert_eq!(classify_error_message(message), kind, "{message}");
+        }
     }
 
     #[test]

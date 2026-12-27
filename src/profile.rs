@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, prelude::*, BufReader};
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,38 +94,114 @@ pub fn remote_state_dir() -> Result<PathBuf, io::Error> {
 }
 
 pub fn client_id() -> Result<String, io::Error> {
-    let mut path = config_dir()?;
-    std::fs::create_dir_all(&path)?;
-    path.push("client-id");
+    client_id_in(&config_dir()?)
+}
 
-    match std::fs::read_to_string(&path) {
-        Ok(existing) => {
-            let existing = existing.trim();
-            validate_remote_state_id(existing)?;
-            Ok(existing.to_string())
-        }
+fn client_id_in(dir: &Path) -> Result<String, io::Error> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("client-id");
+    match read_client_id(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let id = generate_client_id()?;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    writeln!(file, "{}", id)?;
-                    Ok(id)
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let existing = std::fs::read_to_string(&path)?;
-                    let existing = existing.trim();
-                    validate_remote_state_id(existing)?;
-                    Ok(existing.to_string())
-                }
-                Err(e) => Err(e),
-            }
+            create_client_id(dir, &path, flock_exclusive, |from, to| {
+                std::fs::hard_link(from, to)
+            })
         }
-        Err(e) => Err(e),
+        result => result,
     }
+}
+
+fn read_client_id(path: &Path) -> Result<String, io::Error> {
+    let existing = std::fs::read_to_string(path)?;
+    let existing = existing.trim();
+    validate_remote_state_id(existing)?;
+    Ok(existing.to_string())
+}
+
+/// Publish a complete client id without ever exposing a partially written file.
+/// When several processes race, all of them return the id that was published.
+///
+/// Every writer checks for an existing id and publishes its own under one lock,
+/// because the rename needed without hard links would replace a concurrent id.
+fn create_client_id(
+    dir: &Path,
+    path: &Path,
+    flock: impl Fn(&File) -> io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<String, io::Error> {
+    let lock = lock_client_id(dir, flock)?;
+    match read_client_id(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+    let id = generate_client_id()?;
+    // Name the temporary after independent random bytes, so racing threads and
+    // processes never share it.
+    let temp_path = dir.join(format!(".client-id-{}.tmp", generate_client_id()?));
+    let published = write_new_file(&temp_path, &format!("{id}\n")).and_then(|()| {
+        match link(&temp_path, path) {
+            Err(e)
+                if lock.is_some()
+                    && (is_unsupported(&e) || e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                // Some filesystems have no hard links.
+                std::fs::rename(&temp_path, path)
+            }
+            result => result,
+        }
+    });
+    let _ = std::fs::remove_file(&temp_path);
+    match published {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    read_client_id(path)
+}
+
+/// Take the lock that serializes client id creation until the file is closed.
+/// Returns `None` where the filesystem has no `flock`; publishing is then limited
+/// to hard links, which never replace an existing id. Any other failure, such as
+/// running out of locks, is an error: other writers may well hold the lock.
+///
+/// The lock file is left behind: deleting it would let a waiting process and a new
+/// one hold locks on different files.
+fn lock_client_id(dir: &Path, flock: impl Fn(&File) -> io::Result<()>) -> io::Result<Option<File>> {
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(dir.join(".client-id.lock"))?;
+    loop {
+        match flock(&lock) {
+            Ok(()) => return Ok(Some(lock)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if is_unsupported(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn flock_exclusive(file: &File) -> io::Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether the filesystem or kernel lacks the operation altogether.
+fn is_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS]
+            .iter()
+            .any(|code| error.raw_os_error() == Some(*code))
+}
+
+fn write_new_file(path: &Path, contents: &str) -> Result<(), io::Error> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
 }
 
 fn generate_client_id() -> Result<String, io::Error> {
@@ -234,7 +311,12 @@ pub fn parse_file(profile_location: &Path) -> Result<Profile, io::Error> {
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
+            continue;
+        }
+        // `#` may start a glob (e.g. `#*#`), so glob sections have no comments.
+        let in_globs = matches!(section, ProfileSection::Ignore | ProfileSection::Prune);
+        if trimmed.starts_with('#') && !in_globs {
             continue;
         }
 
@@ -264,11 +346,9 @@ pub fn parse_file(profile_location: &Path) -> Result<Profile, io::Error> {
         match section {
             ProfileSection::Locations => {
                 if let Some(path) = trimmed.strip_prefix('+') {
-                    p.locations
-                        .push(Location::Include(PathBuf::from(path.trim())));
+                    p.locations.push(Location::Include(location_path(path)?));
                 } else if let Some(path) = trimmed.strip_prefix('-') {
-                    p.locations
-                        .push(Location::Exclude(PathBuf::from(path.trim())));
+                    p.locations.push(Location::Exclude(location_path(path)?));
                 } else {
                     return parse_error(&line);
                 }
@@ -307,6 +387,17 @@ enum ProfileSection {
     Ignore,
     Prune,
     Staging,
+}
+
+fn location_path(path: &str) -> Result<PathBuf, io::Error> {
+    let path = PathBuf::from(path.trim());
+    crate::sync::validate_scan_path(&path).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid location rule: {error}"),
+        )
+    })?;
+    Ok(path)
 }
 
 fn parse_error(line: &str) -> Result<Profile, io::Error> {
@@ -441,6 +532,122 @@ mod tests {
         assert!(profile.locations[0].is_exclude());
         assert_eq!(profile.locations[0].path(), &PathBuf::from("."));
         assert!(profile.locations[1].is_include());
+    }
+
+    fn parse_contents(contents: &str) -> Result<Profile, io::Error> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        parse_file(file.path())
+    }
+
+    #[test]
+    fn hash_prefixed_globs_are_kept_verbatim_in_glob_sections() {
+        let profile = parse_contents(
+            "# comment\n/local\n# comment\nremote /remote\n+src\n# comment\n\
+             [ignore]\n#*#\n\n.#*\ntrailing \n[prune]\n#cache#\n\
+             [staging]\n# comment\nreserve = 1GiB\n",
+        )
+        .unwrap();
+
+        assert_eq!(profile.local, "/local");
+        assert_eq!(profile.remote, "remote /remote");
+        assert_eq!(profile.locations.len(), 2);
+        assert_eq!(profile.ignore, ["#*#", ".#*", "trailing "]);
+        assert_eq!(profile.prune, ["#cache#"]);
+        assert!(profile.staging_reserve.is_some());
+    }
+
+    #[test]
+    fn rejects_location_rules_outside_the_sync_root() {
+        for rule in ["+/etc", "-/etc", "+../other", "-src/../../other", "+ .."] {
+            let error =
+                parse_contents(&format!("/local\nremote /remote\n{rule}\n")).expect_err(rule);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{rule}");
+            assert!(error.to_string().contains("invalid location rule"));
+        }
+        for rule in ["+", "+.", "+./src", "-src/..hidden"] {
+            parse_contents(&format!("/local\nremote /remote\n{rule}\n")).expect(rule);
+        }
+    }
+
+    type Link = fn(&Path, &Path) -> io::Result<()>;
+    const HARD_LINK: Link = |from, to| std::fs::hard_link(from, to);
+    const UNSUPPORTED: Link = |_, _| Err(io::ErrorKind::Unsupported.into());
+    const DENIED: Link = |_, _| Err(io::ErrorKind::PermissionDenied.into());
+
+    #[test]
+    fn concurrent_client_id_creation_agrees_on_one_complete_id() {
+        for links in [
+            [HARD_LINK, HARD_LINK],
+            [UNSUPPORTED, UNSUPPORTED],
+            [DENIED, DENIED],
+            // Writers that can and cannot create hard links must also agree.
+            [HARD_LINK, DENIED],
+        ] {
+            for _ in 0..20 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("client-id");
+                let barrier = std::sync::Barrier::new(16);
+                let ids = std::thread::scope(|scope| {
+                    let workers = (0..16)
+                        .map(|worker| {
+                            let (dir, path, barrier) = (dir.path(), &path, &barrier);
+                            scope.spawn(move || {
+                                barrier.wait();
+                                // Every worker already saw that there is no id yet.
+                                create_client_id(dir, path, flock_exclusive, links[worker % 2])
+                                    .unwrap()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    workers
+                        .into_iter()
+                        .map(|worker| worker.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+
+                assert!(ids.iter().all(|id| id == &ids[0]), "{:?}", ids);
+                assert_eq!(client_id_in(dir.path()).unwrap(), ids[0]);
+                // Only the id and the lock remain.
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn client_id_is_never_renamed_into_place_without_the_lock() {
+        let create = |code, link: Link| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("client-id");
+            let flock = |_: &File| Err(io::Error::from_raw_os_error(code));
+            let result = create_client_id(dir.path(), &path, flock, link);
+            assert_eq!(path.exists(), result.is_ok());
+            // The temporary never outlives the attempt; the lock file does.
+            let files = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(files, 1 + result.is_ok() as usize);
+            result
+        };
+
+        // Locks exist here but are exhausted, so another writer may hold this one.
+        for link in [HARD_LINK, DENIED] {
+            let error = create(libc::ENOLCK, link).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOLCK));
+        }
+        for code in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS] {
+            create(code, HARD_LINK).unwrap();
+            let error = create(code, DENIED).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let error = create(code, UNSUPPORTED).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn client_id_is_created_once_and_then_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("missing/config");
+        let id = client_id_in(&config).unwrap();
+        assert_eq!(client_id_in(&config).unwrap(), id);
     }
 
     #[test]

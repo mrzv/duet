@@ -1,15 +1,23 @@
 use std::{env, fs, path::Path, process::Command};
 
 fn main() {
-    // Dirty-version detection depends on source contents, not only VCS metadata.
-    println!("cargo:rerun-if-changed=.");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs/heads");
-    println!("cargo:rerun-if-changed=.git/refs/tags");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
-    println!("cargo:rerun-if-changed=.jj/repo");
-    println!("cargo:rerun-if-changed=.jj/working_copy/checkout");
-    println!("cargo:rerun-if-changed=.jj/working_copy/tree_state");
+    // Dirty-version detection depends on the crate's own sources, not only VCS
+    // metadata. Watching the whole checkout would also track build output.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    // `built` records dependency versions from the lock file.
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    for path in [
+        ".git/HEAD",
+        ".git/refs/heads",
+        ".git/refs/tags",
+        ".git/packed-refs",
+        ".jj/repo",
+        ".jj/working_copy/checkout",
+        ".jj/working_copy/tree_state",
+    ] {
+        rerun_if_changed(Path::new(path));
+    }
     emit_vcs_rerun_paths();
     println!(
         "cargo:rustc-env=DUET_VERSION_SUFFIX={}",
@@ -75,18 +83,25 @@ fn jj_version_suffix(version: &str) -> Option<String> {
     Some(format!("+{}.{}", count, commit))
 }
 
+/// Watch a path only if it exists: Cargo treats a missing one as always changed,
+/// which would rebuild the crate every time.
+fn rerun_if_changed(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
 fn emit_vcs_rerun_paths() {
     if let Ok(git_dir) = command_output("git", &["rev-parse", "--absolute-git-dir"]) {
-        println!("cargo:rerun-if-changed={}/HEAD", git_dir);
-        println!("cargo:rerun-if-changed={}/refs/heads", git_dir);
-        println!("cargo:rerun-if-changed={}/refs/tags", git_dir);
-        println!("cargo:rerun-if-changed={}/packed-refs", git_dir);
+        for path in ["HEAD", "refs/heads", "refs/tags", "packed-refs"] {
+            rerun_if_changed(&Path::new(&git_dir).join(path));
+        }
     }
 
     if let Ok(repo) = fs::read_to_string(".jj/repo") {
         let path = Path::new(".jj").join(repo.trim());
         if let Ok(path) = fs::canonicalize(path) {
-            println!("cargo:rerun-if-changed={}", path.display());
+            rerun_if_changed(&path);
         }
     }
 }

@@ -261,6 +261,22 @@ mod tests {
         assert!(shown.contains("\\u{1b}"));
         assert!(shown.contains("\\n"));
     }
+
+    #[test]
+    fn show_mtime_handles_out_of_range_timestamps() {
+        let link = |mtime| {
+            Entry::test_symlink_with_mode_and_mtime(
+                PathBuf::from("link"),
+                PathBuf::from("target"),
+                0o120777,
+                mtime,
+            )
+        };
+        for mtime in [i64::MIN, i64::MAX] {
+            assert_eq!(show_mtime(&link(mtime)), format!("unix:{}", mtime));
+        }
+        assert!(!show_mtime(&link(0)).starts_with("unix:"));
+    }
 }
 
 pub fn details(action: &Action) -> String {
@@ -341,7 +357,7 @@ fn show_meta(e: &Entry, before: &Entry) -> String {
             highlight(show_mtime(e), e.mtime() != before.mtime()),
             highlight(
                 e.target().as_ref().unwrap().display().to_string(),
-                e.target() != before.target()
+                !e.same_target(before)
             )
         )
     } else if e.is_dir() {
@@ -364,8 +380,10 @@ fn show_meta(e: &Entry, before: &Entry) -> String {
 fn show_mtime(e: &Entry) -> String {
     let mtime = e.mtime();
     use chrono::prelude::*;
-    let date_time = Local.timestamp_opt(mtime, 0).unwrap();
-    date_time.format("%a %Y-%m-%d %H:%M:%S").to_string()
+    match Local.timestamp_opt(mtime, 0).single() {
+        Some(date_time) => date_time.format("%a %Y-%m-%d %H:%M:%S").to_string(),
+        None => format!("unix:{mtime}"),
+    }
 }
 
 fn show_permissions(e: &Entry) -> String {

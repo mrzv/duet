@@ -62,22 +62,23 @@ impl SyncCase {
             .unwrap()
     }
 
-    fn sync_child(&self) -> Child {
-        self.sync_child_with_pause("DUET_TEST_PAUSE_AFTER_REMOTE_APPLY_PREPARE_MS")
-    }
-
+    /// Pause long enough for the test to interrupt the child.
     fn sync_child_with_pause(&self, variable: &str) -> Child {
         self.sync_child_with_pause_and_args(variable, &[])
     }
 
     fn sync_child_with_pause_and_args(&self, variable: &str, args: &[&str]) -> Child {
+        self.sync_child_paused_for(variable, 30_000, args)
+    }
+
+    fn sync_child_paused_for(&self, variable: &str, pause_ms: u32, args: &[&str]) -> Child {
         Command::new(duet_bin())
             .arg("--profile-file")
             .arg(&self.profile)
             .args(args)
             .arg("-b")
             .env("NO_COLOR", "1")
-            .env(variable, "30000")
+            .env(variable, pause_ms.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -146,24 +147,6 @@ fn remote_state_file(case: &SyncCase) -> PathBuf {
         .unwrap()
         .unwrap()
         .path()
-}
-
-fn wait_for_path_while_child_runs(path: &Path, child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if path.exists() {
-            return;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!(
-                "child exited with {} before {} appeared",
-                status,
-                path.display()
-            );
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!("timed out waiting for {}", path.display());
 }
 
 fn wait_for_marker_phase_while_child_runs(path: &Path, phase: &str, child: &mut Child) {
@@ -545,8 +528,10 @@ fn staged_validation_catches_remote_permission_race_before_commit() {
     std::os::unix::fs::symlink("target.txt", &local_link).unwrap();
     let remote_state = remote_state_file(&case);
     let marker = apply_marker_for(&remote_state);
-    let mut child = case.sync_child();
-    wait_for_path_while_child_runs(&marker, &mut child);
+    // The child is not interrupted here, so it resumes when the pause expires.
+    let mut child =
+        case.sync_child_paused_for("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS", 2_000, &[]);
+    wait_for_marker_phase_while_child_runs(&marker, "prepared", &mut child);
     let guard = PermissionGuard::set(&case.remote, 0o555);
 
     let output = child.wait_with_output().unwrap();
