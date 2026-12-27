@@ -6,10 +6,13 @@
 
 - Added an interactive `s` toggle between filename order and largest-first file size, preserving selection and updating size order after conflict resolution.
 - Added profile-level `[staging]` `reserve = <size|percent>` configuration, with `--staging-reserve` taking precedence.
+- Added an optional `[mountpoint]` profile section listing relative paths that must exist inside both sync roots; a sync refuses to scan either side while one is missing.
+- Added a default-on guard that stops `-b` and `-y` from deleting everything tracked in scope, including directory-only trees, or at least 10 files that make up half or more of the tracked files, on either side. `--allow-bulk-delete` overrides it, prompts still ask as before, and dry runs only print a note.
+- Added `--allow-root-change`; without it, a sync is refused when either sync root resolves to a different directory than the one its snapshot was saved for.
 
 ### Changed
 
-- Snapshots now record sub-second mtime and ctime in a new V3 format. V1 and V2 snapshots are still read and are rewritten as V3 by the next sync that saves state; older Duet releases cannot read V3.
+- Snapshots now record sub-second mtime and ctime in a new V3 format, with a header holding an id shared by both replicas, a generation that counts committed saves, the resolved sync root, and the scan time. A sync is refused if the two snapshots do not belong together, or if only one side has one. V1 and V2 snapshots are still read and are rewritten as V3 by the next sync that saves state; older Duet releases cannot read V3.
 - Bumped the strong-digest and scan-exclude capabilities to `content-digest-blake2b256-v2` and `scan-excludes-v2`. Syncing with a 0.9.x peer falls back to legacy V1 snapshots with Adler-32 checksums, and `--exclude` requires both sides to be upgraded. Upgrade both sides together: a 0.9.x client can stop with an `unexpected signature` error, before changing any files, when its server is newer.
 - Lines starting with `#` in `[ignore]` and `[prune]` are now glob patterns rather than comments, so patterns such as `#*#` work.
 - Profile location rules (`+`/`-`) with absolute paths or `..` components are rejected when the profile is loaded.
@@ -27,7 +30,11 @@
 - Changed new staged recovery markers to a V3 same-inode journal with five preallocated fixed-size BLAKE2b-256 hash-chained phase slots, removing five full-marker replacements and parent-directory fsyncs per lifecycle while retaining V1/V2 recovery and fail-closed cleanup semantics; exact marker removal now quarantines before classification, cleanup, identity verification, and unlink, quarantine restoration syncs the parent, and identical V1/V3 creation retries repeat exact-content marker and parent durability barriers.
 
 ### Fixed
-- Fixed missed same-size edits made within the same second as the last sync, by comparing sub-second mtime and ctime and rehashing files whose timestamps are not older than the snapshot that last verified them, including across restricted syncs, unresolved conflicts, and slow syncs. Files that Duet has just written are rehashed by later runs until another sync that applies changes saves a new snapshot; runs that find nothing to do save none. Files recorded by V1 or V2 snapshots are rehashed on every run until a sync saves a V3 snapshot; with a 0.9.x peer that is every run.
+- Fixed overlapping syncs and recoveries of one profile overwriting each other's snapshots; each side's state file is now locked before it is read, and a second run stops at once.
+- Fixed upgrades from V1 snapshots deleting or overwriting files whose contents had changed without a visible timestamp change; they are reported as conflicts. An upgrade that finds nothing to synchronize now saves the new snapshots instead of repeating on every run.
+- Fixed syncs into a symlinked sync root failing with `is not a directory`.
+- Fixed `--profile-performance` and `--profile-performance-json` reporting nothing when there was nothing to synchronize.
+- Fixed missed same-size edits made within the same second as the last sync, by comparing sub-second mtime and ctime and rehashing files whose timestamps are not older than the snapshot that last verified them, including across restricted syncs, unresolved conflicts, and slow syncs. Files that Duet has just written, or that V1 or V2 snapshots recorded, are rehashed once by the next run, which saves the verified identities even if it finds nothing to synchronize. With a 0.9.x peer they are rehashed on every run.
 - Fixed host-only metadata changes, such as a reverted chmod or a new hard link, being reported as modifications of files whose contents and synchronized metadata are unchanged.
 - Fixed files and symlinks on another filesystem being silently skipped and treated as deleted; scans now refuse any selected entry that crosses a filesystem boundary, and scanning and pruning under a symlinked sync root use its target's filesystem.
 - Fixed leftover `.duet-stage-*` and `.duet-prune-*` paths being synchronized as user data; ones that older releases already recorded are dropped from the snapshot without being deleted.

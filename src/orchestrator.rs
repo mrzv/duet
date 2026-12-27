@@ -22,6 +22,7 @@ use crate::remote;
 use crate::resolution::{self, AllResolution};
 use crate::rpc::{self, DuetServerAsync};
 use crate::scan::{self, Change};
+use crate::session::{self, PairGeneration, PlannedDeletions, StateLock, StateSession};
 use crate::state;
 use crate::sync as sync_ops;
 use crate::sync_error;
@@ -274,16 +275,23 @@ pub async fn sync(
     let interrupt = InterruptState::new();
     install_ctrlc_handler(interrupt.clone())?;
     let total_start = Instant::now();
-    let print_performance = options.profile_performance;
-    let performance_json = options.profile_performance_json.clone();
-    let profiling_enabled = print_performance || performance_json.is_some();
+    let profiling_enabled =
+        options.profile_performance || options.profile_performance_json.is_some();
     let mut performance = PerformanceProfile::default();
 
     let setup_start = Instant::now();
     env_logger::init();
 
     let context = prepare_context(source, path, &options.excludes)?;
+    let _state_lock = StateLock::acquire(&context.local_state)?;
     sync_ops::check_apply_attempt_clear(&context.local_state)?;
+    let local_base = session::resolve_root(&context.local_base)?;
+    let local_session = StateSession::open(
+        &context.local_state,
+        &local_base,
+        &context.profile.mountpoints,
+    )?;
+    local_session.check_root("local", options.allow_root_change)?;
     performance.record_phase("setup", setup_start.elapsed());
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
@@ -293,7 +301,7 @@ pub async fn sync(
         profile: prf,
         local_id,
         legacy_local_id,
-        local_base,
+        local_base: _,
         remote_base,
         remote_server,
         remote_cmd,
@@ -366,10 +374,29 @@ pub async fn sync(
         remote.set_remote_state_dir(remote_state_dir).await.map_err(remote_state_dir_error)?;
     }
     let remote_id = select_remote_state_id(&remote, &remote_info, local_id, legacy_local_id).await?;
-    let strong = has_remote_capability(&remote_info, rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256);
+    if !prf.mountpoints.is_empty() {
+        require_remote_capability(&remote_info, rpc::CAPABILITY_STATE_SESSION)?;
+    }
+    let strong = has_remote_capability(&remote_info, rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256)
+        && has_remote_capability(&remote_info, rpc::CAPABILITY_STATE_SESSION);
     if !strong {
         eprintln!("Warning: peer lacks {}; Adler-32 compatibility fallback is active and snapshots will be saved as legacy V1.", rpc::CAPABILITY_CONTENT_DIGEST_BLAKE2B256);
     }
+    // Neither side may be scanned before the state of both is locked and checked.
+    let session = if strong {
+        let remote_session = remote
+            .begin_state_session(remote_id.clone(), prf.mountpoints.clone())
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't open remote state", e))?;
+        remote_session.check_root("remote", options.allow_root_change)?;
+        Some(SyncSession {
+            pair: PairGeneration::agree(&local_session, &remote_session)?,
+            local: local_session,
+            remote: remote_session,
+        })
+    } else {
+        None
+    };
     performance.record_phase("remote_setup", remote_setup_start.elapsed());
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
@@ -385,19 +412,21 @@ pub async fn sync(
     let remote_ignore = scan_ignore.clone();
     let remote_fut = async {
         let start = Instant::now();
-        let result = if !remote_scope.excludes.is_empty() {
-            remote.changes_scope(remote_scope, remote_locations, remote_ignore, remote_id.clone(), strong).await
+        let result = if strong {
+            remote.session_changes(remote_scope, remote_locations, remote_ignore).await
+                .map(|scan| (scan.changes, Some(scan.tracked), scan.needs_save))
+                .map_err(|e| remote_rpc_error("Couldn't get remote changes", e))
+        } else if !remote_scope.excludes.is_empty() {
+            remote.changes_scope(remote_scope, remote_locations, remote_ignore, remote_id.clone(), false).await
+                .map(|changes| (changes, None, false))
                 .map_err(|e| remote_rpc_error("Couldn't get remote scoped changes", e))
-        } else if strong {
-            remote.changes_v2(remote_scope.restrict, remote_locations, remote_ignore, remote_id.clone()).await
-                .map_err(|e| remote_rpc_error("Couldn't get remote V2 changes", e))
         } else {
             remote.changes(remote_scope.restrict, remote_locations, remote_ignore, remote_id.clone()).await
-                .map(|changes| state::ChangesV2 {
+                .map(|changes| (state::ChangesV2 {
                     changes: changes.into_iter().map(Into::into).collect(),
                     current: Vec::new(),
                     migration_needed: false,
-                })
+                }, None, false))
                 .map_err(|e| remote_rpc_error("Couldn't get remote changes", e))
         };
         (result, start.elapsed())
@@ -409,7 +438,12 @@ pub async fn sync(
     performance.record_phase("local_scan", local_scan_duration);
     performance.record_phase("remote_scan_rpc", remote_scan_duration);
     let local_context = local_result?;
-    let mut remote_context = remote_result?;
+    let (mut remote_context, remote_tracked, remote_needs_save) = remote_result?;
+    let local_tracked = local_context.tracked;
+    // An older peer does not say. Its baseline tracks the same entries as the local one.
+    let remote_tracked = remote_tracked.unwrap_or(local_tracked);
+    let local_needs_save = local_context.needs_save;
+    let local_scan_started = local_context.scan_started;
     // A peer that predates the rule can still report Duet's own leftovers.
     remote_context
         .changes
@@ -457,6 +491,9 @@ pub async fn sync(
         show_debug_info(&remote_info, tuning);
     }
     performance.counters.total_actions = actions.len();
+    // Plans that nobody confirms must not wipe out a side whose files went missing.
+    let unattended = options.batch
+        || (options.yes && num_unresolved_conflicts(actions.iter()) == 0);
     let resolution = if options.dry_run {
         show_dry_run_actions(&actions, options.verbose);
         AllResolution::Proceed
@@ -494,6 +531,37 @@ pub async fn sync(
     }
 
     if actions.is_empty() && !options.dry_run {
+        if let Some(session) = &session {
+            let save = session.unchanged_saves(migration, local_needs_save, remote_needs_save);
+            if save != (UnchangedSaves { local: false, remote: false }) {
+                if !interrupt.try_begin_commit() {
+                    return Ok(SyncOutcome::Interrupted);
+                }
+                let start = Instant::now();
+                // Neither snapshot may change unless both can.
+                if save.remote {
+                    remote.preflight_state_save().await
+                        .map_err(|e| remote_rpc_error("Couldn't preflight remote state save", e))?;
+                }
+                if save.local {
+                    sync_ops::preflight_state_save(&local_state)?;
+                }
+                let generation = session.pair.unchanged();
+                if save.remote {
+                    remote.set_state_generation(generation.clone()).await
+                        .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
+                    remote.save_unchanged_state().await
+                        .map_err(|e| remote_rpc_error("Couldn't save remote state", e))?;
+                }
+                if save.local {
+                    let header =
+                        generation.header(session.local.header(), &local_base, local_scan_started);
+                    state::save_snapshot(&local_state, &local_all_old, Some(&header))?;
+                }
+                performance.record_phase("unchanged_state_save", start.elapsed());
+            }
+        }
+        report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
 
@@ -504,15 +572,7 @@ pub async fn sync(
             performance.counters.active_actions,
             performance.counters.unresolved_conflicts,
         );
-        if profiling_enabled {
-            performance.finish(total_start.elapsed());
-            if print_performance {
-                performance.print_human();
-            }
-            if let Some(path) = performance_json {
-                performance.write_json(&path)?;
-            }
-        }
+        report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
 
@@ -528,6 +588,35 @@ pub async fn sync(
     }
     let actions: Arc<Actions> = Arc::new(actions);
     performance.counters.active_actions = actions.len();
+    if unattended && !options.allow_bulk_delete {
+        let deletions = [
+            (
+                "local",
+                PlannedDeletions::count(local_tracked, &local_changes, actions.iter()),
+            ),
+            (
+                "remote",
+                PlannedDeletions::count(
+                    remote_tracked,
+                    &remote_changes,
+                    reverse(&actions).iter(),
+                ),
+            ),
+        ];
+        for (side, deletions) in &deletions {
+            let Some(problem) = deletions.bulk_deletion(side) else {
+                continue;
+            };
+            if options.dry_run {
+                println!("Note: {problem}; without --allow-bulk-delete, -b and -y refuse to do so");
+            } else {
+                return Err(eyre!(
+                    "{problem}. Check that the other side is mounted and complete, then run \
+                     without -b or -y to confirm the changes, or pass --allow-bulk-delete"
+                ));
+            }
+        }
+    }
 
     if options.dry_run && actions.is_empty() {
         finish_dry_run(
@@ -535,15 +624,7 @@ pub async fn sync(
             performance.counters.active_actions,
             performance.counters.unresolved_conflicts,
         );
-        if profiling_enabled {
-            performance.finish(total_start.elapsed());
-            if print_performance {
-                performance.print_human();
-            }
-            if let Some(path) = performance_json {
-                performance.write_json(&path)?;
-            }
-        }
+        report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
 
@@ -699,15 +780,7 @@ pub async fn sync(
             performance.counters.active_actions,
             performance.counters.unresolved_conflicts,
         );
-        if profiling_enabled {
-            performance.finish(total_start.elapsed());
-            if print_performance {
-                performance.print_human();
-            }
-            if let Some(path) = performance_json {
-                performance.write_json(&path)?;
-            }
-        }
+        report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
     if apply_options.prune_ignored {
@@ -716,7 +789,11 @@ pub async fn sync(
             .await
             .map_err(|e| remote_rpc_error("Failed to set remote apply options", e))?;
     }
+    // Every checkpoint saves a new generation on both sides.
+    let mut pair = session.as_ref().map(|session| session.pair.clone());
+    let local_previous_header = session.as_ref().and_then(|session| session.local.header());
     if !apply_strategy.is_staged() {
+        begin_generation(&remote, &mut pair).await?;
         set_remote_actions(&remote, remote_actions, strong).await?;
     }
     performance.record_phase("preflight_and_set_actions", preflight_start.elapsed());
@@ -804,6 +881,9 @@ pub async fn sync(
                 plan.waves.len()
             );
             let set_actions_start = Instant::now();
+            let local_header = begin_generation(&remote, &mut pair)
+                .await?
+                .map(|pair| pair.header(local_previous_header, &local_base, local_scan_started));
             set_remote_actions(&remote, remote_wave_actions, strong).await?;
             record_phase_aggregate(
                 &mut performance,
@@ -1131,13 +1211,11 @@ pub async fn sync(
                 },
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
-                    let format = if strong {
-                        state::SnapshotFormat::V3
-                    } else {
-                        state::SnapshotFormat::LegacyV1
-                    };
-                    let result =
-                        state::save_entries_as(&local_state_for_save, &entries_for_save, format);
+                    let result = state::save_snapshot(
+                        &local_state_for_save,
+                        &entries_for_save,
+                        local_header.as_ref(),
+                    );
                     (result, start.elapsed())
                 })
             );
@@ -1363,6 +1441,8 @@ pub async fn sync(
         );
         let local_state_display = local_state.display().to_string();
         let local_state_for_save = local_state.clone();
+        let local_header = pair
+            .map(|pair| pair.header(local_previous_header, &local_base, local_scan_started));
         let (remote_result, local_result) = tokio::join!(
             async {
                 let start = Instant::now();
@@ -1377,12 +1457,11 @@ pub async fn sync(
             },
             tokio::task::spawn_blocking(move || {
                 let start = Instant::now();
-                let format = if strong {
-                    state::SnapshotFormat::V3
-                } else {
-                    state::SnapshotFormat::LegacyV1
-                };
-                let result = state::save_entries_as(&local_state_for_save, &local_all_old, format);
+                let result = state::save_snapshot(
+                    &local_state_for_save,
+                    &local_all_old,
+                    local_header.as_ref(),
+                );
                 (result, start.elapsed())
             })
         );
@@ -1408,15 +1487,7 @@ pub async fn sync(
         performance.record_phase("state_save_total", state_save_start.elapsed());
     }
 
-    if profiling_enabled {
-        performance.finish(total_start.elapsed());
-        if print_performance {
-            performance.print_human();
-        }
-        if let Some(path) = performance_json {
-            performance.write_json(&path)?;
-        }
-    }
+    report_performance(performance, total_start, &options)?;
 
     Ok(SyncOutcome::Success)
     }
@@ -1430,6 +1501,80 @@ pub async fn sync(
     } else {
         result
     }
+}
+
+/// What both sides' snapshots say about each other.
+struct SyncSession {
+    pair: PairGeneration,
+    local: StateSession,
+    remote: StateSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnchangedSaves {
+    local: bool,
+    remote: bool,
+}
+
+impl SyncSession {
+    /// Which snapshots to rewrite after finding nothing to synchronize.
+    fn unchanged_saves(
+        &self,
+        migration: bool,
+        local_needs_save: bool,
+        remote_needs_save: bool,
+    ) -> UnchangedSaves {
+        if self.local.snapshot.is_none() || self.remote.snapshot.is_none() {
+            // Never synchronized. The first changes will create both snapshots.
+            return UnchangedSaves {
+                local: false,
+                remote: false,
+            };
+        }
+        let pair = self.pair.unchanged();
+        let outdated = |side: &StateSession| side.root_changed() || !pair.is_recorded_by(side);
+        UnchangedSaves {
+            local: migration || local_needs_save || outdated(&self.local),
+            remote: migration || remote_needs_save || outdated(&self.remote),
+        }
+    }
+}
+
+/// Tell the remote which generation its next snapshot save starts. Peers that
+/// save legacy snapshots have none.
+async fn begin_generation<'a, R>(
+    remote: &R,
+    pair: &'a mut Option<PairGeneration>,
+) -> Result<Option<&'a PairGeneration>>
+where
+    R: DuetServerAsync,
+{
+    if let Some(pair) = pair.as_mut() {
+        *pair = pair.next();
+        remote
+            .set_state_generation(pair.clone())
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
+    }
+    Ok(pair.as_ref())
+}
+
+fn report_performance(
+    mut performance: PerformanceProfile,
+    total_start: Instant,
+    options: &SyncOptions,
+) -> Result<()> {
+    if !options.profile_performance && options.profile_performance_json.is_none() {
+        return Ok(());
+    }
+    performance.finish(total_start.elapsed());
+    if options.profile_performance {
+        performance.print_human();
+    }
+    if let Some(path) = &options.profile_performance_json {
+        performance.write_json(path)?;
+    }
+    Ok(())
 }
 
 fn outbound_scan_locations(
@@ -3264,9 +3409,34 @@ fn build_migration_actions(
                 _ => false,
             };
 
+            // Only one side changed, but the two old baselines may never have agreed.
+            // Do not replace anything that the changed side's baseline does not know.
+            let diverged = |change: Option<&Change>, target: Option<&scan::DirEntryWithMeta>| {
+                let baseline = match change {
+                    Some(Change::Removed(old) | Change::Modified(old, _)) => Some(old),
+                    _ => None,
+                };
+                target.map_or(false, |target| {
+                    !baseline.map_or(false, |baseline| target.matches_baseline(baseline))
+                })
+            };
+
             match (local_change.is_some(), remote_change.is_some(), equivalent) {
-                (true, false, _) => migration_change(remote, local).map(Action::Remote),
-                (false, true, _) => migration_change(local, remote).map(Action::Local),
+                (true, false, false) if diverged(local_change, remote) => {
+                    Some(migration_conflict(local, remote))
+                }
+                (false, true, false) if diverged(remote_change, local) => {
+                    Some(migration_conflict(local, remote))
+                }
+                (true, false, true) | (false, true, true) => match (local, remote) {
+                    (Some(a), Some(b)) => Some(Action::Identical(
+                        Change::Added(a.clone()),
+                        Change::Added(b.clone()),
+                    )),
+                    _ => None,
+                },
+                (true, false, false) => migration_change(remote, local).map(Action::Remote),
+                (false, true, false) => migration_change(local, remote).map(Action::Local),
                 (true, true, true) => match (local, remote) {
                     (Some(a), Some(b)) => Some(Action::Identical(
                         Change::Added(a.clone()),
@@ -3630,6 +3800,8 @@ mod tests {
             verbose: false,
             debug_info: false,
             prune_ignored: false,
+            allow_root_change: false,
+            allow_bulk_delete: false,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,
@@ -3784,6 +3956,46 @@ mod tests {
             [Action::Remote(Change::Modified(_, new))] => assert_eq!(new.digest(), local.digest()),
             other => panic!("unexpected migration actions: {:?}", other),
         }
+    }
+
+    #[test]
+    fn migration_never_replaces_contents_the_changed_side_did_not_know() {
+        let old = digested_entry("file", b"old");
+        let new = digested_entry("file", b"new");
+        let other = digested_entry("file", b"was");
+        let mut other_mode = old.clone();
+        other_mode.set_mode(0o100600);
+        for (change, current) in [
+            (
+                Change::Modified(old.clone(), new.clone()),
+                vec![new.clone()],
+            ),
+            (Change::Removed(old.clone()), Vec::new()),
+            (Change::Added(new.clone()), vec![new.clone()]),
+        ] {
+            let changes = vec![change];
+            let unchanged = Vec::new();
+            for (target, safe) in [
+                (&old, !matches!(changes[0], Change::Added(_))),
+                (&other, false),
+                (&other_mode, false),
+            ] {
+                let target = vec![target.clone()];
+                let remote = build_migration_actions(&changes, &unchanged, &current, &target);
+                let local = build_migration_actions(&unchanged, &changes, &target, &current);
+                assert_eq!(matches!(remote[..], [Action::Remote(_)]), safe);
+                assert_eq!(matches!(local[..], [Action::Local(_)]), safe);
+                for actions in [remote, local] {
+                    assert_eq!(matches!(actions[..], [Action::Conflict(_, _)]), !safe);
+                }
+            }
+        }
+
+        // Both sides already agree, whatever their baselines say.
+        let changes = vec![Change::Modified(other, new.clone())];
+        let current = vec![new];
+        let actions = build_migration_actions(&changes, &Vec::new(), &current, &current);
+        assert!(matches!(actions[..], [Action::Identical(_, _)]));
     }
 
     #[test]
@@ -4167,6 +4379,7 @@ mod tests {
                 locations: Vec::new(),
                 ignore: Vec::new(),
                 prune: Vec::new(),
+                mountpoints: Vec::new(),
                 staging_reserve: None,
             },
             local_state: PathBuf::from("profile.snp"),

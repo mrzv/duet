@@ -53,7 +53,8 @@ impl RecoveryCase {
         let remote_states: Vec<_> = fs::read_dir(config.join("remotes"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_file())
+            // The state's lock file sits next to it.
+            .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
             .collect();
         assert_eq!(remote_states.len(), 1);
         case.remote_state = remote_states.into_iter().next().unwrap();

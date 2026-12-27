@@ -13,7 +13,8 @@ use crate::actions::{self, Actions, LegacyActions};
 use crate::performance::{duration_ms, RemoteStreamProfile};
 use crate::profile;
 use crate::scan::location::Locations;
-use crate::state::{ChangesV2, Entries, LegacyChanges, SnapshotFormat};
+use crate::session::{self, PairGeneration, StateLock, StateSession};
+use crate::state::{ChangesV2, Entries, LegacyChanges, SessionChanges, SnapshotHeader};
 use crate::sync::{
     self, ApplyStreamId, ChangeDetails, DetailFrame, DetailProducer, DetailStreamId,
     SignatureWithPath,
@@ -52,6 +53,7 @@ pub(crate) const CAPABILITY_SCAN_EXCLUDES: &str = "scan-excludes-v2";
 pub(crate) const CAPABILITY_STAGED_COMMIT_PROFILE: &str = "staged-commit-profile-v1";
 pub(crate) const CAPABILITY_STAGED_VALIDATION_RECEIPT: &str = "staged-validation-receipt-v1";
 pub(crate) const CAPABILITY_STAGED_MARKER_PROFILE: &str = "staged-marker-profile-v1";
+pub(crate) const CAPABILITY_STATE_SESSION: &str = "state-session-v1";
 const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_PROFILE_FILE_STATE_DIR,
     CAPABILITY_STREAMED_DETAILS,
@@ -80,6 +82,7 @@ const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_STAGED_COMMIT_PROFILE,
     CAPABILITY_STAGED_VALIDATION_RECEIPT,
     CAPABILITY_STAGED_MARKER_PROFILE,
+    CAPABILITY_STATE_SESSION,
 ];
 
 pub(crate) fn client_capabilities() -> &'static [&'static str] {
@@ -171,8 +174,8 @@ pub trait DuetServer {
         actions: LegacyActions,
         options: sync::ApplyOptions,
     ) -> Result<sync::ApplyPreflightReport, RPCError>;
-    fn describe_apply_attempt(&self, remote_id: String) -> Result<Option<String>, RPCError>;
-    fn clear_apply_attempt(&self, remote_id: String) -> Result<(), RPCError>;
+    fn describe_apply_attempt(&mut self, remote_id: String) -> Result<Option<String>, RPCError>;
+    fn clear_apply_attempt(&mut self, remote_id: String) -> Result<(), RPCError>;
     fn preflight_apply(
         &self,
         actions: LegacyActions,
@@ -259,6 +262,25 @@ pub trait DuetServer {
         &mut self,
         attempt_id: String,
     ) -> Result<sync::StagedMarkerLifecycleProfile, RPCError>;
+    /// Lock the state file until the server exits, and report what must be checked
+    /// before scanning.
+    fn begin_state_session(
+        &mut self,
+        remote_id: String,
+        mountpoints: Vec<PathBuf>,
+    ) -> Result<StateSession, RPCError>;
+    fn session_changes(
+        &mut self,
+        scope: crate::scan::ScanScope,
+        locations: Locations,
+        ignore: profile::Ignore,
+    ) -> Result<SessionChanges, RPCError>;
+    /// Choose the generation that the following V3 snapshot saves record.
+    fn set_state_generation(&mut self, generation: PairGeneration) -> Result<(), RPCError>;
+    /// Save the snapshot although nothing was applied.
+    fn save_unchanged_state(&mut self) -> Result<(), RPCError>;
+    /// Check that the snapshot can be saved, without changing it.
+    fn preflight_state_save(&self) -> Result<(), RPCError>;
 }
 
 enum ApplyStream {
@@ -322,6 +344,11 @@ struct DuetServerImpl {
     stream_performance: RemoteStreamProfile,
     current_scan: Entries,
     scope: crate::scan::ScanScope,
+    state_lock: Option<StateLock>,
+    session_id: Option<String>,
+    header: Option<SnapshotHeader>,
+    scan_started: i64,
+    generation: Option<PairGeneration>,
 }
 
 impl DuetServerImpl {
@@ -347,6 +374,11 @@ impl DuetServerImpl {
             stream_performance: RemoteStreamProfile::default(),
             current_scan: Vec::new(),
             scope: crate::scan::ScanScope::default(),
+            state_lock: None,
+            session_id: None,
+            header: None,
+            scan_started: 0,
+            generation: None,
         })
     }
 
@@ -366,6 +398,24 @@ impl DuetServerImpl {
         self.apply_attempt_id.as_deref()
     }
 
+    /// Fail while a staged apply still needs the root, the snapshot, and the state lock
+    /// that it started with. Check this before changing any of them.
+    fn check_no_staged_apply(&self, operation: &str) -> Result<(), RPCError> {
+        match &self.staged_apply {
+            None | Some(StagedApplyState::Aborted { .. }) => Ok(()),
+            Some(
+                StagedApplyState::Preparing { state_path, .. }
+                | StagedApplyState::Prepared { state_path, .. }
+                | StagedApplyState::Committing { state_path, .. }
+                | StagedApplyState::Committed { state_path, .. },
+            ) => Err(rpc_error(
+                operation,
+                Some(state_path),
+                "a staged apply attempt is already active",
+            )),
+        }
+    }
+
     fn reset_changes_context(&mut self) {
         self.changes_ready = false;
         self.all_old.clear();
@@ -374,7 +424,67 @@ impl DuetServerImpl {
         self.scope = crate::scan::ScanScope::default();
         self.apply_options = sync::ApplyOptions::default();
         self.staging_policy = None;
+        self.header = None;
+        self.generation = None;
         self.reset_actions_context();
+    }
+
+    /// Lock the state file that the following scan and sync use, for as long as the
+    /// server runs. Clients that predate state sessions get the same protection from
+    /// their first scan or recovery call.
+    fn lock_state(&mut self, state: &Path) -> Result<(), RPCError> {
+        if !self.holds_lock(state) {
+            self.state_lock = Some(acquire_state_lock(state)?);
+        }
+        Ok(())
+    }
+
+    fn holds_lock(&self, state: &Path) -> bool {
+        matches!(&self.state_lock, Some(lock) if lock.covers(state))
+    }
+
+    /// Lock a state file for a recovery call. If the server already holds the lock of
+    /// another state, keep that one and return a lock for just this call.
+    fn lock_for_recovery(&mut self, state: &Path) -> Result<Option<StateLock>, RPCError> {
+        if self.state_lock.is_some() && !self.holds_lock(state) {
+            return acquire_state_lock(state).map(Some);
+        }
+        self.lock_state(state)?;
+        Ok(None)
+    }
+
+    /// Save the scanned snapshot over a state file that this server has locked.
+    fn save_locked_snapshot(
+        &self,
+        operation: &str,
+        state: &Path,
+        strong: bool,
+    ) -> Result<(), RPCError> {
+        if !self.holds_lock(state) {
+            return Err(rpc_error(operation, Some(state), "the state is not locked"));
+        }
+        let header = self.snapshot_header(strong)?;
+        crate::state::save_snapshot(state, &self.all_old, header.as_ref())
+            .map_err(|e| rpc_report_error(operation, Some(state), e))
+    }
+
+    /// The header to save, or `None` for a legacy snapshot.
+    fn snapshot_header(&self, strong: bool) -> Result<Option<SnapshotHeader>, RPCError> {
+        if !strong {
+            return Ok(None);
+        }
+        let generation = self.generation.as_ref().ok_or_else(|| {
+            rpc_error(
+                "save remote state",
+                None,
+                "the snapshot generation must be set before saving",
+            )
+        })?;
+        Ok(Some(generation.header(
+            self.header.as_ref(),
+            &self.base,
+            self.scan_started,
+        )))
     }
 
     fn reset_actions_context(&mut self) {
@@ -427,7 +537,8 @@ impl DuetServerImpl {
         ignore: profile::Ignore,
         remote_id: String,
         strong: bool,
-    ) -> Result<ChangesV2, RPCError> {
+    ) -> Result<SessionChanges, RPCError> {
+        self.check_no_staged_apply("scan changes")?;
         self.reset_changes_context();
         sync::validate_scan_path(&scope.restrict)
             .map_err(|e| rpc_report_error("validate scan path", Some(&scope.restrict), e))?;
@@ -442,6 +553,7 @@ impl DuetServerImpl {
             .map_err(|e| RPCError::new(RPCErrorKind::Other, e.to_string()))?;
         self.remote_id = remote_id;
         let remote_state = profile::remote_state_in(&self.remote_state_dir, &self.remote_id);
+        self.lock_state(&remote_state)?;
         sync::check_apply_attempt_clear(&remote_state)
             .map_err(|e| rpc_report_error("check apply recovery", Some(&remote_state), e))?;
         let result = tokio::runtime::Handle::current().block_on(crate::state::old_and_changes(
@@ -464,11 +576,17 @@ impl DuetServerImpl {
                 );
                 self.current_scan = context.current.clone();
                 self.scope = scope.clone();
+                self.header = context.header;
+                self.scan_started = context.scan_started;
                 self.changes_ready = true;
-                Ok(ChangesV2 {
-                    changes: context.changes,
-                    current: context.current,
-                    migration_needed: context.migration_needed,
+                Ok(SessionChanges {
+                    changes: ChangesV2 {
+                        changes: context.changes,
+                        current: context.current,
+                        migration_needed: context.migration_needed,
+                    },
+                    tracked: context.tracked,
+                    needs_save: context.needs_save,
                 })
             }
             Err(e) => Err(rpc_report_error(
@@ -500,11 +618,10 @@ impl DuetServerImpl {
         Ok(())
     }
 
-    fn save_state_as(&self, format: SnapshotFormat, clear_marker: bool) -> Result<(), RPCError> {
+    fn save_state_as(&self, strong: bool, clear_marker: bool) -> Result<(), RPCError> {
         let remote_state = self.initialized_remote_state("save state")?;
         self.accepted_actions("save state")?;
-        crate::state::save_entries_as(&remote_state, &self.all_old, format)
-            .map_err(|e| rpc_report_error("save remote state", Some(&remote_state), e))?;
+        self.save_locked_snapshot("save remote state", &remote_state, strong)?;
         if clear_marker {
             sync::finish_apply_attempt(&remote_state)
                 .map_err(|e| rpc_report_error("finish apply recovery", Some(&remote_state), e))?;
@@ -666,13 +783,7 @@ impl DuetServerImpl {
                 *state_save_started = true;
             }
         }
-        let format = if strong {
-            SnapshotFormat::V3
-        } else {
-            SnapshotFormat::LegacyV1
-        };
-        crate::state::save_entries_as(&state_path, &self.all_old, format)
-            .map_err(|e| rpc_report_error("save staged state", Some(&state_path), e))?;
+        self.save_locked_snapshot("save staged state", &state_path, strong)?;
         if let Some(StagedApplyState::Committed { state_saved, .. }) = &mut self.staged_apply {
             *state_saved = true;
         }
@@ -735,11 +846,13 @@ fn validate_locations(locations: &Locations) -> Result<(), Report> {
 
 impl DuetServer for DuetServerImpl {
     fn set_base(&mut self, base: String) -> Result<(), RPCError> {
-        self.base = match crate::full(&base) {
+        self.check_no_staged_apply("set base")?;
+        self.base = match crate::full(&base).and_then(|base| session::resolve_root(&base)) {
             Ok(s) => s,
             Err(e) => return Err(rpc_report_error("set base", Some(Path::new(&base)), e)),
         };
         self.reset_changes_context();
+        self.session_id = None;
         log::debug!("Set base {}", self.base.display());
         Ok(())
     }
@@ -763,6 +876,7 @@ impl DuetServer for DuetServerImpl {
                 remote_id,
                 false,
             )?
+            .changes
             .changes
             .into_iter()
             .map(Into::into)
@@ -848,13 +962,15 @@ impl DuetServer for DuetServerImpl {
     }
 
     fn save_state(&self) -> Result<(), RPCError> {
-        self.save_state_as(SnapshotFormat::LegacyV1, true)
+        self.save_state_as(false, true)
     }
 
     fn set_remote_state_dir(&mut self, remote_state_dir: PathBuf) -> Result<(), RPCError> {
+        self.check_no_staged_apply("set remote state dir")?;
         log::debug!("Set remote state dir {}", remote_state_dir.display());
         self.remote_state_dir = remote_state_dir;
         self.reset_changes_context();
+        self.session_id = None;
         Ok(())
     }
 
@@ -1181,14 +1297,16 @@ impl DuetServer for DuetServerImpl {
             .map_err(|e| rpc_report_error("preflight apply", Some(&self.base), e))
     }
 
-    fn describe_apply_attempt(&self, remote_id: String) -> Result<Option<String>, RPCError> {
+    fn describe_apply_attempt(&mut self, remote_id: String) -> Result<Option<String>, RPCError> {
         let remote_state = self.remote_state_for_id(&remote_id)?;
+        let _lock = self.lock_for_recovery(&remote_state)?;
         sync::describe_apply_attempt(&remote_state)
             .map_err(|e| rpc_report_error("describe recovery marker", Some(&remote_state), e))
     }
 
-    fn clear_apply_attempt(&self, remote_id: String) -> Result<(), RPCError> {
+    fn clear_apply_attempt(&mut self, remote_id: String) -> Result<(), RPCError> {
         let remote_state = self.remote_state_for_id(&remote_id)?;
+        let _lock = self.lock_for_recovery(&remote_state)?;
         sync::clear_apply_attempt(&remote_state)
             .map_err(|e| rpc_report_error("clear recovery marker", Some(&remote_state), e))
     }
@@ -1220,6 +1338,7 @@ impl DuetServer for DuetServerImpl {
             remote_id,
             true,
         )
+        .map(|scan| scan.changes)
     }
 
     fn set_actions_v2(&mut self, actions: Actions) -> Result<(), RPCError> {
@@ -1275,7 +1394,7 @@ impl DuetServer for DuetServerImpl {
     }
 
     fn save_state_v2(&self) -> Result<(), RPCError> {
-        self.save_state_as(SnapshotFormat::V3, true)
+        self.save_state_as(true, true)
     }
 
     fn prepare_migration_v2(&mut self) -> Result<(), RPCError> {
@@ -1285,12 +1404,7 @@ impl DuetServer for DuetServerImpl {
     }
 
     fn save_state_pending(&self, strong: bool) -> Result<(), RPCError> {
-        let format = if strong {
-            SnapshotFormat::V3
-        } else {
-            SnapshotFormat::LegacyV1
-        };
-        self.save_state_as(format, false)
+        self.save_state_as(strong, false)
     }
 
     fn begin_staged_apply(&mut self, attempt_id: String) -> Result<ApplyStreamId, RPCError> {
@@ -1303,15 +1417,7 @@ impl DuetServer for DuetServerImpl {
         }
         let remote_state = self.initialized_remote_state("begin staged apply")?;
         self.accepted_actions("begin staged apply")?;
-        if let Some(state) = &self.staged_apply {
-            if !matches!(state, StagedApplyState::Aborted { .. }) {
-                return Err(rpc_error(
-                    "begin staged apply",
-                    Some(&remote_state),
-                    "a staged apply attempt is already active",
-                ));
-            }
-        }
+        self.check_no_staged_apply("begin staged apply")?;
         sync::validate_actions(&self.actions)
             .map_err(|e| rpc_report_error("validate staged actions", Some(&self.base), e))?;
         sync::preflight_apply_with_policy(
@@ -1572,6 +1678,7 @@ impl DuetServer for DuetServerImpl {
         strong: bool,
     ) -> Result<ChangesV2, RPCError> {
         self.scan_changes(scope, locations, ignore, remote_id, strong)
+            .map(|scan| scan.changes)
     }
 
     fn finish_staged_prepare_profiled(
@@ -1602,6 +1709,66 @@ impl DuetServer for DuetServerImpl {
     ) -> Result<sync::StagedMarkerLifecycleProfile, RPCError> {
         self.complete_staged_apply_inner(attempt_id)
     }
+
+    fn begin_state_session(
+        &mut self,
+        remote_id: String,
+        mountpoints: Vec<PathBuf>,
+    ) -> Result<StateSession, RPCError> {
+        self.check_no_staged_apply("begin state session")?;
+        self.reset_changes_context();
+        self.session_id = None;
+        let remote_state = self.remote_state_for_id(&remote_id)?;
+        self.lock_state(&remote_state)?;
+        sync::check_apply_attempt_clear(&remote_state)
+            .map_err(|e| rpc_report_error("check apply recovery", Some(&remote_state), e))?;
+        let session = StateSession::open(&remote_state, &self.base, &mountpoints)
+            .map_err(|e| rpc_report_error("open remote state", Some(&remote_state), e))?;
+        self.session_id = Some(remote_id);
+        Ok(session)
+    }
+
+    fn session_changes(
+        &mut self,
+        scope: crate::scan::ScanScope,
+        locations: Locations,
+        ignore: profile::Ignore,
+    ) -> Result<SessionChanges, RPCError> {
+        let remote_id = self
+            .session_id
+            .clone()
+            .ok_or_else(|| rpc_error("scan changes", None, "no state session has been started"))?;
+        self.scan_changes(scope, locations, ignore, remote_id, true)
+    }
+
+    fn set_state_generation(&mut self, generation: PairGeneration) -> Result<(), RPCError> {
+        self.initialized_remote_state("set snapshot generation")?;
+        self.generation = Some(generation);
+        Ok(())
+    }
+
+    fn save_unchanged_state(&mut self) -> Result<(), RPCError> {
+        let remote_state = self.initialized_remote_state("save unchanged state")?;
+        self.check_no_staged_apply("save unchanged state")?;
+        if self.actions_ready {
+            return Err(rpc_error(
+                "save unchanged state",
+                Some(&remote_state),
+                "changes are being applied",
+            ));
+        }
+        self.save_locked_snapshot("save unchanged state", &remote_state, true)
+    }
+
+    fn preflight_state_save(&self) -> Result<(), RPCError> {
+        let remote_state = self.initialized_remote_state("preflight state save")?;
+        sync::preflight_state_save(&remote_state)
+            .map_err(|e| rpc_report_error("preflight state save", Some(&remote_state), e))
+    }
+}
+
+fn acquire_state_lock(state: &Path) -> Result<StateLock, RPCError> {
+    StateLock::acquire(state).map_err(|e| rpc_report_error("lock remote state", Some(state), e))
 }
 
 pub async fn server() -> Result<()> {
@@ -1681,6 +1848,7 @@ mod tests {
     use crate::actions::Action;
     use crate::scan::location::Location;
     use crate::scan::{self, Change};
+    use crate::state::SnapshotFormat;
     use essrpc::RPCClient;
     use std::sync::{Arc, Mutex};
 
@@ -1727,6 +1895,13 @@ mod tests {
             for<'de> T: serde::Deserialize<'de>,
         {
             Err(RPCError::new(RPCErrorKind::Other, "recorded call"))
+        }
+    }
+
+    fn test_generation() -> PairGeneration {
+        PairGeneration {
+            pair_id: "0123456789abcdef0123456789abcdef".to_string(),
+            generation: 1,
         }
     }
 
@@ -1819,6 +1994,15 @@ mod tests {
         assert!(client
             .complete_staged_apply_profiled("attempt".to_string())
             .is_err());
+        assert!(client
+            .begin_state_session("id".to_string(), Vec::new())
+            .is_err());
+        assert!(client
+            .session_changes(crate::scan::ScanScope::default(), Vec::new(), Vec::new())
+            .is_err());
+        assert!(client.set_state_generation(test_generation()).is_err());
+        assert!(client.save_unchanged_state().is_err());
+        assert!(client.preflight_state_save().is_err());
 
         assert_eq!(
             calls.lock().unwrap().as_slice(),
@@ -1859,6 +2043,11 @@ mod tests {
                 ("finish_staged_prepare_profiled", 50),
                 ("save_staged_state_pending_profiled", 51),
                 ("complete_staged_apply_profiled", 52),
+                ("begin_state_session", 53),
+                ("session_changes", 54),
+                ("set_state_generation", 55),
+                ("save_unchanged_state", 56),
+                ("preflight_state_save", 57),
             ]
         );
     }
@@ -1906,6 +2095,7 @@ mod tests {
                 CAPABILITY_STAGED_COMMIT_PROFILE.to_string(),
                 CAPABILITY_STAGED_VALIDATION_RECEIPT.to_string(),
                 CAPABILITY_STAGED_MARKER_PROFILE.to_string(),
+                CAPABILITY_STATE_SESSION.to_string(),
             ]
         );
     }
@@ -1927,13 +2117,13 @@ mod tests {
             .unwrap();
         server.remote_state_dir = dir.path().join("state");
         let remote_state = profile::remote_state_in(&server.remote_state_dir, "peer");
-        crate::state::save_entries_as(
+        crate::state::save_snapshot(
             &remote_state,
             &vec![scan::DirEntryWithMeta::test_file(
                 PathBuf::from("excluded/old"),
                 7,
             )],
-            SnapshotFormat::LegacyV1,
+            None,
         )
         .unwrap();
         let locations = vec![Location::Include(PathBuf::new())];
@@ -2024,8 +2214,10 @@ mod tests {
         server.base = base;
         server.remote_id = "peer".to_string();
         server.remote_state_dir = dir.path().join("state");
+        server.lock_state(&dir.path().join("state/peer")).unwrap();
         server.changes_ready = true;
         server.actions_ready = true;
+        server.generation = Some(test_generation());
         server
     }
 
@@ -2195,6 +2387,91 @@ mod tests {
     }
 
     #[test]
+    fn active_staged_apply_keeps_its_context_and_state_lock() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = staged_server(&dir);
+        let base = server.base.clone();
+        let state_dir = server.remote_state_dir.clone();
+        let other_base = dir.path().join("other-base");
+        std::fs::create_dir(&other_base).unwrap();
+        let retained = scan::DirEntryWithMeta::test_file(PathBuf::from("retained"), 7);
+        server.all_old = vec![retained.clone()];
+        server.session_id = Some("peer".to_string());
+
+        let assert_switches_refused = |server: &mut DuetServerImpl| {
+            let locations = || vec![Location::Include(PathBuf::new())];
+            let scope = crate::scan::ScanScope::default;
+            let results = [
+                server.set_base(other_base.to_string_lossy().into_owned()),
+                server.set_remote_state_dir(dir.path().join("other-state")),
+                server
+                    .begin_state_session("other".to_string(), Vec::new())
+                    .map(|_| ()),
+                server
+                    .begin_state_session("peer".to_string(), Vec::new())
+                    .map(|_| ()),
+                server
+                    .session_changes(scope(), locations(), Vec::new())
+                    .map(|_| ()),
+                server
+                    .changes(PathBuf::new(), locations(), Vec::new(), "other".to_string())
+                    .map(|_| ()),
+                server
+                    .changes_v2(PathBuf::new(), locations(), Vec::new(), "peer".to_string())
+                    .map(|_| ()),
+                server
+                    .changes_scope(scope(), locations(), Vec::new(), "other".to_string(), true)
+                    .map(|_| ()),
+            ];
+            for result in results {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("already active"), "{}", error);
+            }
+            assert_eq!(server.base, base);
+            assert_eq!(server.remote_state_dir, state_dir);
+            assert_eq!(server.remote_id, "peer");
+            assert_eq!(server.session_id.as_deref(), Some("peer"));
+            assert!(server.changes_ready);
+            assert_eq!(server.all_old, vec![retained.clone()]);
+            assert!(StateLock::acquire(&state_dir.join("peer")).is_err());
+            // Nothing took a lock on the other state either.
+            StateLock::acquire(&state_dir.join("other")).unwrap();
+        };
+
+        let attempt = || "attempt-1".to_string();
+        let stream = server.begin_staged_apply(attempt()).unwrap();
+        assert_switches_refused(&mut server);
+        server.finish_staged_prepare(stream, attempt()).unwrap();
+        assert_switches_refused(&mut server);
+        server.commit_staged_apply(attempt()).unwrap();
+        assert_switches_refused(&mut server);
+        server.save_staged_state_pending(attempt(), true).unwrap();
+        assert_switches_refused(&mut server);
+        server.complete_staged_apply(attempt()).unwrap();
+
+        let saved = crate::state::load_entries_with_format(&state_dir.join("peer")).unwrap();
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.header.unwrap().canonical_root, Some(base.clone()));
+
+        // A finished or aborted attempt no longer needs them.
+        let aborted_dir = tempfile::tempdir().unwrap();
+        let mut aborted = staged_server(&aborted_dir);
+        aborted.begin_staged_apply(attempt()).unwrap();
+        aborted.abort_staged_apply(attempt()).unwrap();
+        for mut server in [server, aborted] {
+            server
+                .set_base(other_base.to_string_lossy().into_owned())
+                .unwrap();
+            server
+                .begin_state_session("other".to_string(), Vec::new())
+                .unwrap();
+        }
+        StateLock::acquire(&state_dir.join("peer")).unwrap();
+    }
+
+    #[test]
     fn profiled_staged_marker_rpcs_preserve_state_transitions_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let mut server = staged_server(&dir);
@@ -2230,11 +2507,8 @@ mod tests {
     #[test]
     fn remote_recovery_methods_use_selected_state_file() {
         let dir = tempfile::tempdir().unwrap();
-        let server = {
-            let mut server = DuetServerImpl::new().unwrap();
-            server.remote_state_dir = dir.path().to_path_buf();
-            server
-        };
+        let mut server = DuetServerImpl::new().unwrap();
+        server.remote_state_dir = dir.path().to_path_buf();
         let state = dir.path().join("remote-peer");
         let marker = dir.path().join(".remote-peer.duet-apply");
         std::fs::write(
@@ -2314,11 +2588,16 @@ mod tests {
         server.remote_id = "peer".to_string();
         server.changes_ready = true;
         server.actions_ready = true;
+        server.generation = Some(test_generation());
         let mut entry = scan::DirEntryWithMeta::test_file(PathBuf::from("a"), 7);
         entry.set_digest(Some(scan::ContentDigest([3; 32])));
         server.all_old = vec![entry.clone()];
         let path = dir.path().join("peer");
 
+        let error = server.save_state().unwrap_err().to_string();
+        assert!(error.contains("not locked"), "{}", error);
+        assert!(!path.exists());
+        server.lock_state(&path).unwrap();
         server.save_state().unwrap();
         let legacy = crate::state::load_entries_with_format(&path).unwrap();
         assert_eq!(legacy.format, SnapshotFormat::LegacyV1);
@@ -2338,9 +2617,11 @@ mod tests {
         server.remote_id = "peer".to_string();
         server.changes_ready = true;
         server.actions_ready = true;
+        server.generation = Some(test_generation());
         let remote_state = dir.path().join("peer");
         sync::start_apply_attempt("remote", &remote_state, dir.path(), &[], None).unwrap();
         let marker = dir.path().join(".peer.duet-apply");
+        server.lock_state(&remote_state).unwrap();
 
         server.save_state_pending(true).unwrap();
 
@@ -2353,6 +2634,111 @@ mod tests {
         );
         server.clear_apply_attempt("peer".to_string()).unwrap();
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn state_stays_locked_from_the_first_call_until_the_server_exits() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        std::fs::create_dir(&base).unwrap();
+        let new_server = || {
+            let mut server = DuetServerImpl::new().unwrap();
+            server
+                .set_base(base.to_string_lossy().into_owned())
+                .unwrap();
+            server.remote_state_dir = dir.path().join("state");
+            server
+        };
+        let locations = || vec![Location::Include(PathBuf::new())];
+        let refused = |result: Result<(), RPCError>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("already running"), "{}", error);
+        };
+
+        let mut current = new_server();
+        current
+            .begin_state_session("peer".to_string(), Vec::new())
+            .unwrap();
+        // Released clients scan, or inspect recovery markers, without a session.
+        let mut released = new_server();
+        refused(
+            released
+                .changes(PathBuf::new(), locations(), Vec::new(), "peer".to_string())
+                .map(|_| ()),
+        );
+        refused(
+            released
+                .describe_apply_attempt("peer".to_string())
+                .map(|_| ()),
+        );
+        released
+            .changes(PathBuf::new(), locations(), Vec::new(), "other".to_string())
+            .unwrap();
+
+        // The session itself can go on.
+        current
+            .session_changes(crate::scan::ScanScope::default(), locations(), Vec::new())
+            .unwrap();
+        current.describe_apply_attempt("peer".to_string()).unwrap();
+        // Recovering another state neither takes over nor gives up the session's lock.
+        refused(
+            current
+                .describe_apply_attempt("other".to_string())
+                .map(|_| ()),
+        );
+        current.describe_apply_attempt("third".to_string()).unwrap();
+        current
+            .clear_apply_attempt("third".to_string())
+            .unwrap_err();
+        new_server()
+            .describe_apply_attempt("third".to_string())
+            .unwrap();
+        refused(
+            new_server()
+                .describe_apply_attempt("peer".to_string())
+                .map(|_| ()),
+        );
+        drop(current);
+        released
+            .changes(PathBuf::new(), locations(), Vec::new(), "peer".to_string())
+            .unwrap();
+        refused(
+            new_server()
+                .begin_state_session("peer".to_string(), Vec::new())
+                .map(|_| ()),
+        );
+    }
+
+    #[test]
+    fn strong_saves_need_a_generation_and_unchanged_saves_no_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = DuetServerImpl::new().unwrap();
+        server.base = dir.path().join("base");
+        server.remote_state_dir = dir.path().to_path_buf();
+        server.remote_id = "peer".to_string();
+        assert!(server.set_state_generation(test_generation()).is_err());
+        server.changes_ready = true;
+        server.scan_started = 1234;
+        assert!(server.save_unchanged_state().is_err());
+        assert!(!dir.path().join("peer").exists());
+
+        server.set_state_generation(test_generation()).unwrap();
+        assert!(server.save_unchanged_state().is_err());
+        server.lock_state(&dir.path().join("peer")).unwrap();
+        server.save_unchanged_state().unwrap();
+        let summary = crate::state::load_summary(&dir.path().join("peer"))
+            .unwrap()
+            .unwrap();
+        let header = summary.header.unwrap();
+        assert_eq!(header.generation, 1);
+        assert_eq!(header.pair_id, test_generation().pair_id);
+        assert_eq!(header.canonical_root, Some(server.base.clone()));
+        assert_eq!(header.saved_at, 1234);
+
+        server.actions_ready = true;
+        assert!(server.save_unchanged_state().is_err());
     }
 
     #[test]

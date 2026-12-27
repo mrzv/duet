@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{self, Read};
 use std::iter::Peekable;
+use std::os::fd::AsRawFd;
 
 pub struct MatchSorted_<T, U, K>
 where
@@ -63,6 +66,32 @@ where
     K: std::cmp::Ord,
 {
     MatchSorted::new(it1, it2)
+}
+
+pub fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether the filesystem or kernel lacks the operation altogether.
+pub fn is_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS]
+            .iter()
+            .any(|code| error.raw_os_error() == Some(*code))
+}
+
+/// A new random 128-bit id, as 32 hexadecimal digits.
+pub fn random_hex_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
 #[test]

@@ -13,6 +13,7 @@ mod resolution;
 mod rpc;
 mod rustsync;
 mod scan;
+mod session;
 mod state;
 mod sync;
 mod sync_error;

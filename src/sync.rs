@@ -11635,7 +11635,7 @@ fn open_metadata_target(path: &Path, is_dir: bool) -> io::Result<fs::File> {
     }
 }
 
-fn synced_mode(mode: u32) -> u32 {
+pub(crate) fn synced_mode(mode: u32) -> u32 {
     mode & SYNCED_MODE_MASK
 }
 

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use color_eyre::eyre::{Result, WrapErr};
 use colored::*;
 
+use crate::session::{self, StateLock};
 use crate::{full, profile, scan, state, sync};
 
 mod built_info {
@@ -31,6 +32,11 @@ FLAGS:
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
         --prune-ignored delete ignored files/directories that block removing a synced parent
+        --allow-bulk-delete
+                         let -b or -y delete everything tracked, or at least 10 files
+                         that are half or more of the tracked files, on either side
+        --allow-root-change
+                         use the saved snapshots although a sync root has moved
         --profile-performance
                          print sync phase timings and transfer counters
         --profile-performance-json <file>
@@ -99,8 +105,11 @@ pub(crate) fn license() {
 }
 
 pub(crate) fn inspect(statefile: PathBuf) -> Result<()> {
-    let entries = state::load_entries(&statefile)?;
-    for e in entries {
+    let snapshot = state::load_entries_with_format(&statefile)?;
+    if let Some(header) = &snapshot.header {
+        println!("{:?}", header);
+    }
+    for e in snapshot.entries {
         println!("{:?}", e);
     }
     Ok(())
@@ -111,8 +120,15 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
         .wrap_err_with(|| format!("Failed to read profile {}", name.yellow()))?;
     println!("Using profile: {}", name.cyan());
 
-    let local_base = full(&prf.local)?;
+    let local_base = session::resolve_root(&full(&prf.local)?)?;
     let scan_ignore = prf.scan_ignore();
+
+    let statefile = match statefile {
+        Some(statefile) => statefile,
+        None => profile::local_state(&name)?,
+    };
+    let _lock = StateLock::acquire(&statefile)?;
+    let previous = state::load_summary(&statefile)?.and_then(|snapshot| snapshot.header);
 
     let scan_started = state::unix_seconds();
     let mut current_entries = state::scan_entries(
@@ -125,11 +141,13 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
     state::hash_manifest(&local_base, &mut current_entries).await?;
     state::forget_unsettled_identities(&mut current_entries, scan_started);
 
-    let statefile = match statefile {
-        Some(statefile) => statefile,
-        None => profile::local_state(&name)?,
+    // This replaces only one side's baseline, so it does not start a new generation.
+    let header = state::SnapshotHeader {
+        canonical_root: Some(local_base),
+        saved_at: scan_started,
+        ..previous.unwrap_or_default()
     };
-    state::save_entries(&statefile, &current_entries)?;
+    state::save_snapshot(&statefile, &current_entries, Some(&header))?;
     Ok(())
 }
 
@@ -188,6 +206,20 @@ pub(crate) async fn walk(path: PathBuf) -> Result<()> {
 
 pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
     let statefile = recovery_statefile(&target)?;
+    let report_no_marker = || {
+        println!(
+            "No unfinished Duet apply attempt for {}",
+            statefile.display()
+        )
+    };
+    // Without a state directory there is nothing to recover. Locking would create it.
+    if let Some(parent) = statefile.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.try_exists()? {
+            report_no_marker();
+            return Ok(());
+        }
+    }
+    let _lock = StateLock::acquire(&statefile)?;
     match sync::describe_apply_attempt(&statefile)? {
         Some(description) => {
             println!("{}", description);
@@ -196,10 +228,7 @@ pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
                 println!("Removed recovery marker for {}", statefile.display());
             }
         }
-        None => println!(
-            "No unfinished Duet apply attempt for {}",
-            statefile.display()
-        ),
+        None => report_no_marker(),
     }
     Ok(())
 }
@@ -260,6 +289,32 @@ mod tests {
         recover(state, true, true).unwrap();
 
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn recover_refuses_while_the_state_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("profile.snp");
+        let marker = dir.path().join(".profile.snp.duet-apply");
+        std::fs::write(
+            &marker,
+            "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 0\noperation-count: 0\nunstaged-operation-count: 0\n",
+        )
+        .unwrap();
+
+        let lock = StateLock::acquire(&state).unwrap();
+        let error = recover(state.clone(), true, true).unwrap_err().to_string();
+        assert!(error.contains("already running"), "{}", error);
+        assert!(marker.exists());
+
+        drop(lock);
+        recover(state, true, true).unwrap();
+        assert!(!marker.exists());
+
+        // Looking at a mistyped path must not create anything.
+        let missing = dir.path().join("missing");
+        recover(missing.join("profile.snp"), false, false).unwrap();
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -141,12 +141,12 @@ fn apply_marker_for(state_path: &Path) -> PathBuf {
 }
 
 fn remote_state_file(case: &SyncCase) -> PathBuf {
+    // Lock files and recovery markers sit next to the state file.
     fs::read_dir(case.remote_state_dir())
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .expect("remote state file")
 }
 
 fn wait_for_marker_phase_while_child_runs(path: &Path, phase: &str, child: &mut Child) {
@@ -702,4 +702,42 @@ fn unwritable_profile_directory_fails_before_remote_mutation() {
         "expected state-save failure context\nstderr:\n{}",
         stderr
     );
+}
+
+#[test]
+fn overlapping_syncs_of_one_profile_are_refused_even_for_disjoint_paths() {
+    let case = SyncCase::new(&["+."]);
+    for name in ["one", "two"] {
+        fs::create_dir(case.local.join(name)).unwrap();
+        write(&case.local.join(name).join("file.txt"), "initial");
+    }
+    assert_success(case.sync());
+    for name in ["one", "two"] {
+        write(&case.local.join(name).join("file.txt"), "updated contents");
+    }
+
+    let remote_marker = apply_marker_for(&remote_state_file(&case));
+    let mut first =
+        case.sync_child_paused_for("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS", 2_000, &["one"]);
+    wait_for_marker_phase_while_child_runs(&remote_marker, "prepared", &mut first);
+    let second = case.sync_with_args(&["two"]);
+    let first = first.wait_with_output().unwrap();
+
+    assert_failure(&second);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("another duet operation is already running for this state file"),
+        "{}",
+        stderr
+    );
+    assert_success(first);
+    assert_eq!(read(&case.remote.join("one/file.txt")), "updated contents");
+    assert_eq!(read(&case.remote.join("two/file.txt")), "initial");
+
+    // The refused sync neither lost its change nor touched the other's snapshot.
+    assert_success(case.sync_with_args(&["two"]));
+    assert_eq!(read(&case.remote.join("two/file.txt")), "updated contents");
+    let output = case.sync();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No changes detected"));
+    assert_success(output);
 }

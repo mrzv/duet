@@ -15,6 +15,8 @@ pub struct SyncOptions {
     pub verbose: bool,
     pub debug_info: bool,
     pub prune_ignored: bool,
+    pub allow_root_change: bool,
+    pub allow_bulk_delete: bool,
     pub excludes: Vec<PathBuf>,
     pub profile_performance: bool,
     pub profile_performance_json: Option<PathBuf>,
@@ -104,6 +106,8 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
         verbose: pargs.contains(["-v", "--verbose"]),
         debug_info: pargs.contains("--debug-info"),
         prune_ignored: pargs.contains("--prune-ignored"),
+        allow_root_change: pargs.contains("--allow-root-change"),
+        allow_bulk_delete: pargs.contains("--allow-bulk-delete"),
         excludes,
         profile_performance: pargs.contains("--profile-performance"),
         profile_performance_json,
@@ -205,6 +209,8 @@ fn reject_sync_options(options: &SyncOptions) -> Result<()> {
         || options.verbose
         || options.debug_info
         || options.prune_ignored
+        || options.allow_root_change
+        || options.allow_bulk_delete
         || !options.excludes.is_empty()
         || options.profile_performance
         || options.profile_performance_json.is_some()
@@ -224,6 +230,8 @@ fn reject_recover_options(options: &SyncOptions, clear: bool) -> Result<()> {
         || options.verbose
         || options.debug_info
         || options.prune_ignored
+        || options.allow_root_change
+        || options.allow_bulk_delete
         || !options.excludes.is_empty()
         || options.profile_performance
         || options.profile_performance_json.is_some()
@@ -366,6 +374,8 @@ mod tests {
             verbose: false,
             debug_info: false,
             prune_ignored: false,
+            allow_root_change: false,
+            allow_bulk_delete: false,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,
@@ -422,6 +432,8 @@ mod tests {
                     verbose: true,
                     debug_info: false,
                     prune_ignored: true,
+                    allow_root_change: false,
+                    allow_bulk_delete: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -462,6 +474,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_safety_overrides_for_syncs_only() {
+        let Command::Sync { options, .. } =
+            parse_args(&["--allow-root-change", "--allow-bulk-delete", "work"])
+        else {
+            panic!("expected sync command");
+        };
+        assert!(options.allow_root_change && options.allow_bulk_delete);
+
+        for option in ["--allow-root-change", "--allow-bulk-delete"] {
+            assert!(parse_args_error(&[option, "_info", "work"])
+                .contains("sync options are not supported"));
+            assert!(
+                parse_args_error(&[option, "recover", "work"]).contains("only --clear and --yes")
+            );
+        }
+    }
+
+    #[test]
     fn parses_sync_command_with_debug_info() {
         assert_eq!(
             parse_args(&["--debug-info", "work"]),
@@ -477,6 +507,8 @@ mod tests {
                     verbose: false,
                     debug_info: true,
                     prune_ignored: false,
+                    allow_root_change: false,
+                    allow_bulk_delete: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -509,6 +541,8 @@ mod tests {
                     verbose: false,
                     debug_info: false,
                     prune_ignored: false,
+                    allow_root_change: false,
+                    allow_bulk_delete: false,
                     excludes: Vec::new(),
                     profile_performance: true,
                     profile_performance_json: Some(PathBuf::from("profile.json")),
@@ -536,6 +570,8 @@ mod tests {
                     verbose: false,
                     debug_info: false,
                     prune_ignored: false,
+                    allow_root_change: false,
+                    allow_bulk_delete: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,

@@ -1,11 +1,33 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct HeaderFixture {
+    pair_id: String,
+    generation: u64,
+    canonical_root: Option<PathBuf>,
+    saved_at: i64,
+    pending_checkpoint: Option<String>,
+    reconcile_required: bool,
+}
+
+fn header(state: &Path) -> HeaderFixture {
+    let bytes = fs::read(state).unwrap();
+    let payload = bytes
+        .strip_prefix(b"DUETSNP\0\x03")
+        .expect("V3 snapshot magic");
+    bincode::serde::decode_from_slice(payload, bincode::config::legacy())
+        .unwrap()
+        .0
+}
 
 #[derive(Serialize)]
 struct LegacyEntryFixture {
@@ -136,11 +158,14 @@ impl SyncCase {
     }
 
     fn sync_with_args(&self, args: &[&str]) -> Output {
+        self.run(&[args, &["-b"]].concat())
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
         Command::new(duet_bin())
             .arg("--profile-file")
             .arg(&self.profile)
             .args(args)
-            .arg("-b")
             .env("NO_COLOR", "1")
             .env("HOME", &self.home)
             .output()
@@ -236,11 +261,16 @@ fn local_added_file_copies_to_remote() {
     assert_eq!(read(&case.remote.join("a.txt")), "from local");
 }
 
+/// Lock files and recovery markers sit next to the state files.
+fn is_hidden(path: &Path) -> bool {
+    path.file_name().unwrap().to_string_lossy().starts_with('.')
+}
+
 fn remote_state_file(case: &SyncCase) -> PathBuf {
     fs::read_dir(case.profile.with_extension("remotes"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_file())
+        .find(|path| path.is_file() && !is_hidden(path))
         .expect("remote state file")
 }
 
@@ -420,7 +450,7 @@ fn snapshot_bytes(case: &SyncCase) -> Vec<(PathBuf, Vec<u8>)> {
         fs::read_dir(case.profile.with_extension("remotes"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_file()),
+            .filter(|path| path.is_file() && !is_hidden(path)),
     );
     assert!(paths.len() >= 2, "expected local and remote snapshots");
     paths.sort();
@@ -440,7 +470,7 @@ fn assert_directory_symlink_propagates(local_source: bool) {
         &case.local.join("outside.txt"),
         "outside restricted subtree",
     );
-    assert_success(case.sync_with_args(&[REPLACEMENT_SCOPE]));
+    assert_success(case.sync_with_args(&["--allow-bulk-delete", REPLACEMENT_SCOPE]));
 
     for path in [&source, &destination] {
         assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
@@ -565,6 +595,8 @@ fn checkpointed_staging_runs_multiple_bidirectional_waves() {
     assert_eq!(staging["remote_staged_regular_outputs"], 2);
     assert_eq!(staging["local_budget_bytes"], 4 * 1024);
     assert_eq!(staging["remote_budget_bytes"], 4 * 1024);
+    // Each wave saves its own checkpoint.
+    assert_eq!(paired_headers(&case)[0].generation, 2);
 
     for (name, expected) in [
         ("a-local.bin", &local_a),
@@ -590,12 +622,7 @@ fn legacy_migration_reports_metadata_hidden_adler_collision() {
     assert_success(case.sync());
 
     let local_state = case.profile.with_extension("snp");
-    let remote_state_dir = case.profile.with_extension("remotes");
-    let remote_state = fs::read_dir(&remote_state_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_file())
-        .expect("remote state file");
+    let remote_state = remote_state_file(&case);
     write_legacy_file_state(&local_state, &case.local, "a.txt", checksum);
     write_legacy_file_state(&remote_state, &case.remote, "a.txt", checksum);
     let local_state_before = fs::read(&local_state).unwrap();
@@ -776,7 +803,7 @@ fn local_removed_file_removes_remote() {
     assert_success(case.sync());
 
     fs::remove_file(local_file).unwrap();
-    assert_success(case.sync());
+    assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
 
     assert!(!remote_file.exists());
 }
@@ -790,7 +817,7 @@ fn remote_removed_file_removes_local() {
     assert_success(case.sync());
 
     fs::remove_file(remote_file).unwrap();
-    assert_success(case.sync());
+    assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
 
     assert!(!local_file.exists());
 }
@@ -805,7 +832,7 @@ fn nested_tracked_directory_removal_removes_children_before_parents() {
     assert_success(case.sync());
 
     fs::remove_dir_all(case.local.join("tree")).unwrap();
-    assert_success(case.sync());
+    assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
 
     assert!(!case.remote.join("tree").exists());
 }
@@ -1076,4 +1103,464 @@ fn large_local_modified_file_streams_to_remote() {
     assert_success(case.sync());
 
     assert_eq!(fs::read(case.remote.join("a.txt")).unwrap(), updated);
+}
+
+fn states(case: &SyncCase) -> [PathBuf; 2] {
+    [case.profile.with_extension("snp"), remote_state_file(case)]
+}
+
+/// Return both headers after checking that they describe the same sync.
+fn paired_headers(case: &SyncCase) -> [HeaderFixture; 2] {
+    let [local, remote] = states(case);
+    let headers = [header(&local), header(&remote)];
+    assert_eq!(headers[0].pair_id, headers[1].pair_id);
+    assert_eq!(headers[0].generation, headers[1].generation);
+    headers
+}
+
+fn assert_refused(output: Output, reason: &str) {
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{}", text);
+    assert!(text.contains(reason), "expected {:?} in {}", reason, text);
+}
+
+/// Files touched in the same second as a scan are never trusted by it.
+fn let_files_settle() {
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+}
+
+#[test]
+fn snapshots_share_a_pair_id_and_count_committed_syncs() {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), "initial");
+    assert_success(case.sync());
+    let first = paired_headers(&case);
+    assert_eq!(first[0].generation, 1);
+    for (header, root) in first.iter().zip([&case.local, &case.remote]) {
+        assert_eq!(header.canonical_root, Some(root.canonicalize().unwrap()));
+    }
+
+    write(&case.remote.join("a.txt"), "updated remotely");
+    assert_success(case.sync());
+    let second = paired_headers(&case);
+    assert_eq!(second[0].generation, 2);
+    assert_eq!(second[0].pair_id, first[0].pair_id);
+}
+
+#[test]
+fn unchanged_sync_saves_verified_identities_once_and_reports_performance() {
+    let case = SyncCase::new_with_rules("+.\n");
+    write(&case.local.join("a.txt"), "from local");
+    write(&case.remote.join("b.txt"), "from remote");
+    assert_success(case.sync());
+    let_files_settle();
+
+    let json = case.local.parent().unwrap().join("performance.json");
+    let phases = || {
+        assert_success(
+            case.sync_with_args(&["--profile-performance-json", json.to_str().unwrap()]),
+        );
+        let profile: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json).unwrap()).unwrap();
+        fs::remove_file(&json).unwrap();
+        profile["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|phase| phase["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let saved = |phases: Vec<String>| {
+        assert!(phases.contains(&"local_scan".to_string()), "{:?}", phases);
+        phases.contains(&"unchanged_state_save".to_string())
+    };
+
+    let before = snapshot_bytes(&case);
+    assert!(saved(phases()));
+    let refreshed = snapshot_bytes(&case);
+    // Each side received one file, so both snapshots had something to verify.
+    for (before, refreshed) in before.iter().zip(&refreshed) {
+        assert_ne!(before, refreshed);
+    }
+    assert_eq!(paired_headers(&case)[0].generation, 1);
+
+    assert!(!saved(phases()));
+    assert_eq!(snapshot_bytes(&case), refreshed);
+    let human = case.sync_with_args(&["--profile-performance"]);
+    assert!(combined_output(&human).contains("Performance profile:"));
+}
+
+#[test]
+fn unchanged_sync_saves_neither_snapshot_unless_both_can_be_saved() {
+    for migrate in [true, false] {
+        for read_only_local in [true, false] {
+            let case = if migrate {
+                legacy_case()
+            } else {
+                let case = SyncCase::new_with_rules("+.\n");
+                write(&case.local.join("a.txt"), "from local");
+                write(&case.remote.join("b.txt"), "from remote");
+                let_files_settle();
+                assert_success(case.sync());
+                let_files_settle();
+                case
+            };
+            let [local, remote] = states(&case);
+            let state = if read_only_local { local } else { remote };
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o400)).unwrap();
+            let before = snapshot_bytes(&case);
+
+            assert_refused(case.sync(), "is not writable");
+            assert_eq!(snapshot_bytes(&case), before);
+
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_success(case.sync());
+            assert_ne!(snapshot_bytes(&case), before);
+        }
+    }
+}
+
+/// Both sides synchronized by a release that only recorded whole-second mtimes and
+/// Adler-32 checksums.
+fn legacy_case() -> SyncCase {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), "initial");
+    assert_success(case.sync());
+    let checksum = adler32::adler32(&b"initial"[..]).unwrap();
+    for (state, root) in states(&case).iter().zip([&case.local, &case.remote]) {
+        write_legacy_file_state(state, root, "a.txt", checksum);
+    }
+    case
+}
+
+#[test]
+fn migration_keeps_hidden_edits_that_the_peer_deleted_or_modified() {
+    for edit_local in [true, false] {
+        for delete in [true, false] {
+            let case = legacy_case();
+            let (edited, peer) = if edit_local {
+                (&case.local, &case.remote)
+            } else {
+                (&case.remote, &case.local)
+            };
+            overwrite_keeping_mtime(&edited.join("a.txt"), "updated");
+            if delete {
+                fs::remove_file(peer.join("a.txt")).unwrap();
+            } else {
+                write(&peer.join("a.txt"), "changed by the peer");
+            }
+
+            // The conflict, and not the deletion guard, has to protect the edit.
+            let output = case.sync_with_args(&["--allow-bulk-delete"]);
+
+            assert_refused(output, "1 conflicts found");
+            assert_eq!(read(&edited.join("a.txt")), "updated");
+            assert_eq!(peer.join("a.txt").exists(), !delete);
+            for state in states(&case) {
+                assert!(!fs::read(state).unwrap().starts_with(b"DUETSNP"));
+            }
+        }
+    }
+}
+
+#[test]
+fn migration_propagates_hidden_edits_that_do_not_conflict() {
+    for edit_local in [true, false] {
+        let case = legacy_case();
+        let edited = if edit_local {
+            &case.local
+        } else {
+            &case.remote
+        };
+        overwrite_keeping_mtime(&edited.join("a.txt"), "updated");
+
+        assert_success(case.sync());
+
+        assert_eq!(read(&case.local.join("a.txt")), "updated");
+        assert_eq!(read(&case.remote.join("a.txt")), "updated");
+        assert_eq!(paired_headers(&case)[0].generation, 1);
+    }
+}
+
+#[test]
+fn migration_without_changes_saves_both_snapshots() {
+    let case = legacy_case();
+
+    let output = case.sync();
+    assert!(combined_output(&output).contains("Migrating"));
+    assert_success(output);
+    assert_eq!(paired_headers(&case)[0].generation, 1);
+
+    let output = case.sync();
+    assert!(!combined_output(&output).contains("Migrating"));
+    assert_success(output);
+}
+
+#[test]
+fn symlinked_roots_synchronize_and_moving_one_needs_confirmation() {
+    for move_local in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n");
+        let temp = case.local.parent().unwrap();
+        for root in [&case.local, &case.remote] {
+            let target = root.with_extension("target");
+            fs::rename(root, &target).unwrap();
+            std::os::unix::fs::symlink(&target, root).unwrap();
+        }
+        write(&case.local.join("a.txt"), "from local");
+        write(&case.remote.join("b.txt"), "from remote");
+        assert_success(case.sync());
+        assert_eq!(read(&case.remote.join("a.txt")), "from local");
+        assert_eq!(read(&case.local.join("b.txt")), "from remote");
+
+        let (moved, side) = if move_local {
+            (&case.local, "local")
+        } else {
+            (&case.remote, "remote")
+        };
+        let old_root = moved.canonicalize().unwrap();
+        let new_root = temp.canonicalize().unwrap().join("moved");
+        fs::create_dir(&new_root).unwrap();
+        for file in ["a.txt", "b.txt"] {
+            let copy = new_root.join(file);
+            fs::copy(old_root.join(file), &copy).unwrap();
+            let metadata = fs::metadata(old_root.join(file)).unwrap();
+            filetime::set_file_mtime(
+                copy,
+                filetime::FileTime::from_last_modification_time(&metadata),
+            )
+            .unwrap();
+        }
+        fs::remove_file(moved).unwrap();
+        std::os::unix::fs::symlink(&new_root, moved).unwrap();
+
+        let output = case.sync();
+        let text = combined_output(&output);
+        for root in [&old_root, &new_root] {
+            assert!(text.contains(root.to_str().unwrap()), "{}", text);
+        }
+        assert_refused(output, &format!("the {} sync root changed", side));
+
+        // Accepting it once is enough, even if there is nothing to synchronize.
+        assert_success(case.sync_with_args(&["--allow-root-change"]));
+        let headers = paired_headers(&case);
+        assert_eq!(headers[0].generation, 1);
+        assert_eq!(
+            headers[usize::from(!move_local)].canonical_root,
+            Some(new_root)
+        );
+        assert_success(case.sync());
+    }
+}
+
+#[test]
+fn unattended_sync_refuses_to_empty_a_side() {
+    for empty_local in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n");
+        for file in ["a.txt", "b.txt"] {
+            write(&case.local.join(file), "contents");
+        }
+        assert_success(case.sync());
+        let (emptied, kept, side) = if empty_local {
+            (&case.local, &case.remote, "remote")
+        } else {
+            (&case.remote, &case.local, "local")
+        };
+        for file in ["a.txt", "b.txt"] {
+            fs::remove_file(emptied.join(file)).unwrap();
+        }
+        let before = snapshot_bytes(&case);
+
+        let reason = format!("delete everything it tracks on the {} side (2 files", side);
+        assert_refused(case.sync(), &reason);
+        assert!(kept.join("a.txt").exists() && kept.join("b.txt").exists());
+        assert_eq!(snapshot_bytes(&case), before);
+
+        // A dry run only mentions it.
+        let output = case.sync_with_args(&["--dry-run"]);
+        assert!(combined_output(&output).contains(&reason));
+        assert_success(output);
+
+        assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
+        assert_eq!(fs::read_dir(kept).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn yes_without_batch_refuses_to_empty_a_side() {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), "contents");
+    assert_success(case.run(&["-y"]));
+    fs::remove_file(case.local.join("a.txt")).unwrap();
+    let before = snapshot_bytes(&case);
+
+    assert_refused(
+        case.run(&["-y"]),
+        "delete everything it tracks on the remote side",
+    );
+    assert!(case.remote.join("a.txt").exists());
+    assert_eq!(snapshot_bytes(&case), before);
+
+    assert_success(case.run(&["-y", "--allow-bulk-delete"]));
+    assert!(!case.remote.join("a.txt").exists());
+}
+
+#[test]
+fn unattended_sync_refuses_to_empty_a_side_of_directories() {
+    for empty_local in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n");
+        fs::create_dir_all(case.local.join("tree/child")).unwrap();
+        assert_success(case.sync());
+        let (emptied, kept, side) = if empty_local {
+            (&case.local, &case.remote, "remote")
+        } else {
+            (&case.remote, &case.local, "local")
+        };
+        fs::remove_dir_all(emptied.join("tree")).unwrap();
+
+        let reason = format!("on the {} side (0 files, 2 directories)", side);
+        assert_refused(case.sync(), &reason);
+        assert!(kept.join("tree/child").is_dir());
+
+        assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
+        assert!(!kept.join("tree").exists());
+
+        // A snapshot without entries still needs its counterpart.
+        let state = if empty_local {
+            case.profile.with_extension("snp")
+        } else {
+            remote_state_file(&case)
+        };
+        fs::remove_file(state).unwrap();
+        fs::create_dir(emptied.join("new")).unwrap();
+        assert_refused(case.sync(), "has no saved snapshot");
+        assert!(!kept.join("new").exists());
+    }
+}
+
+/// Run a sync without `-b` in a terminal and answer its prompt with `y`.
+fn confirmed_sync(case: &SyncCase) -> (bool, String) {
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    let (mut terminal, slave) =
+        unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    let mut command = Command::new(duet_bin());
+    command
+        .arg("--profile-file")
+        .arg(&case.profile)
+        .env("NO_COLOR", "1")
+        .env("HOME", &case.home)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    let mut child = command.spawn().unwrap();
+    // Close this process's copies, so that reading ends when the child exits.
+    drop(command);
+
+    let (mut output, mut buffer, mut answered) = (Vec::new(), [0; 4096], false);
+    while let Ok(count @ 1..) = terminal.read(&mut buffer) {
+        output.extend_from_slice(&buffer[..count]);
+        if !answered && String::from_utf8_lossy(&output).contains("Do you want to continue?") {
+            terminal.write_all(b"y").unwrap();
+            answered = true;
+        }
+    }
+    let output = String::from_utf8_lossy(&output).into_owned();
+    assert!(answered, "{}", output);
+    (child.wait().unwrap().success(), output)
+}
+
+#[test]
+fn confirmed_sync_may_empty_a_side() {
+    let case = SyncCase::new_with_rules("+.\n");
+    write(&case.local.join("a.txt"), "contents");
+    assert_success(case.sync());
+    fs::remove_file(case.local.join("a.txt")).unwrap();
+
+    let (succeeded, output) = confirmed_sync(&case);
+    assert!(succeeded, "{}", output);
+    assert!(!case.remote.join("a.txt").exists());
+}
+
+#[test]
+fn unattended_sync_refuses_to_delete_half_of_many_files() {
+    let case = SyncCase::new_with_rules("+.\n");
+    let file = |index: usize| format!("{}.txt", index);
+    for index in 0..21 {
+        write(&case.local.join(file(index)), "contents");
+    }
+    assert_success(case.sync());
+
+    for index in 0..10 {
+        fs::remove_file(case.local.join(file(index))).unwrap();
+    }
+    assert_success(case.sync());
+    assert!(!case.remote.join(file(0)).exists());
+
+    for index in 10..20 {
+        fs::remove_file(case.local.join(file(index))).unwrap();
+    }
+    assert_refused(
+        case.sync(),
+        "delete 10 of 11 tracked files on the remote side",
+    );
+    assert!(case.remote.join(file(10)).exists());
+}
+
+#[test]
+fn missing_mountpoint_on_either_side_stops_the_sync() {
+    let case = SyncCase::new_with_rules("+.\n[mountpoint]\n# comment\ndata/.mounted\n");
+    write(&case.local.join("a.txt"), "from local");
+    assert_refused(case.sync(), "required mountpoint");
+
+    for root in [&case.local, &case.remote] {
+        assert_refused(case.sync(), root.join("data/.mounted").to_str().unwrap());
+        assert!(!case.remote.join("a.txt").exists());
+        fs::create_dir(root.join("data")).unwrap();
+        write(&root.join("data/.mounted"), "");
+        filetime::set_file_mtime(
+            root.join("data/.mounted"),
+            filetime::FileTime::from_unix_time(1_000_000_000, 0),
+        )
+        .unwrap();
+    }
+    assert_success(case.sync());
+    assert_eq!(read(&case.remote.join("a.txt")), "from local");
+}
+
+#[test]
+fn snapshots_that_do_not_belong_together_are_refused() {
+    for (index, side) in [(0, "local"), (1, "remote")] {
+        let case = SyncCase::new();
+        write(&case.local.join("a.txt"), "initial");
+        assert_success(case.sync());
+        let state = states(&case)[index].clone();
+        let outdated = fs::read(&state).unwrap();
+        write(&case.local.join("a.txt"), "second version");
+        assert_success(case.sync());
+        write(&case.local.join("a.txt"), "third version");
+
+        let current = fs::read(&state).unwrap();
+        fs::write(&state, outdated).unwrap();
+        assert_refused(case.sync(), "do not describe the same sync");
+
+        fs::remove_file(&state).unwrap();
+        assert_refused(
+            case.sync(),
+            &format!("the {} side has no saved snapshot", side),
+        );
+        assert_eq!(read(&case.remote.join("a.txt")), "second version");
+
+        fs::write(&state, current).unwrap();
+        assert_success(case.sync());
+        assert_eq!(read(&case.remote.join("a.txt")), "third version");
+    }
 }

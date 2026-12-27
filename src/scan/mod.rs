@@ -449,6 +449,17 @@ impl DirEntryWithMeta {
             && matches!((self.digest, other.digest), (Some(a), Some(b)) if a == b)
     }
 
+    /// Whether overwriting or deleting this entry loses nothing that `baseline` does
+    /// not record. Unlike `same`, the entries may come from different hosts.
+    pub(crate) fn matches_baseline(&self, baseline: &Self) -> bool {
+        self.is_dir == baseline.is_dir
+            && self.same_target(baseline)
+            && (self.is_symlink()
+                || crate::sync::synced_mode(self.mode) == crate::sync::synced_mode(baseline.mode))
+            && (!self.is_file()
+                || (self.size == baseline.size && self.same_content_hashes(baseline)))
+    }
+
     /// Whether hashed contents agree, using Adler-32 only if a digest is missing.
     pub(crate) fn same_content_hashes(&self, other: &Self) -> bool {
         match (self.digest, other.digest) {
@@ -511,7 +522,6 @@ impl DirEntryWithMeta {
         self.ino = identity.ino;
     }
 
-    #[cfg(test)]
     pub(crate) fn same_disk_identity(&self, other: &Self) -> bool {
         self.disk_identity() == other.disk_identity()
     }

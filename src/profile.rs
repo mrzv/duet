@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::{self, prelude::*, BufReader};
-use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,6 +7,7 @@ use shellexpand;
 
 use crate::scan::location::{Location, Locations};
 use crate::sync::StagingReserve;
+use crate::utils;
 
 pub type Ignore = Vec<String>;
 pub type Prune = Vec<String>;
@@ -19,6 +19,8 @@ pub struct Profile {
     pub locations: Locations,
     pub ignore: Ignore,
     pub prune: Prune,
+    /// Paths that must exist inside both sync roots before they are scanned.
+    pub mountpoints: Vec<PathBuf>,
     pub staging_reserve: Option<StagingReserve>,
 }
 
@@ -141,7 +143,8 @@ fn create_client_id(
         match link(&temp_path, path) {
             Err(e)
                 if lock.is_some()
-                    && (is_unsupported(&e) || e.kind() == io::ErrorKind::PermissionDenied) =>
+                    && (utils::is_unsupported(&e)
+                        || e.kind() == io::ErrorKind::PermissionDenied) =>
             {
                 // Some filesystems have no hard links.
                 std::fs::rename(&temp_path, path)
@@ -174,25 +177,14 @@ fn lock_client_id(dir: &Path, flock: impl Fn(&File) -> io::Result<()>) -> io::Re
         match flock(&lock) {
             Ok(()) => return Ok(Some(lock)),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if is_unsupported(&e) => return Ok(None),
+            Err(e) if utils::is_unsupported(&e) => return Ok(None),
             Err(e) => return Err(e),
         }
     }
 }
 
 fn flock_exclusive(file: &File) -> io::Result<()> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Whether the filesystem or kernel lacks the operation altogether.
-fn is_unsupported(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::Unsupported
-        || [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS]
-            .iter()
-            .any(|code| error.raw_os_error() == Some(*code))
+    utils::flock(file, libc::LOCK_EX)
 }
 
 fn write_new_file(path: &Path, contents: &str) -> Result<(), io::Error> {
@@ -217,11 +209,7 @@ fn generate_client_id() -> Result<String, io::Error> {
             bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
         }
     }
-    Ok(format_client_id(&bytes))
-}
-
-fn format_client_id(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+    Ok(utils::hex(&bytes))
 }
 
 pub fn remote_state_in(dir: &Path, id: &str) -> PathBuf {
@@ -303,6 +291,7 @@ pub fn parse_file(profile_location: &Path) -> Result<Profile, io::Error> {
         locations: vec![Location::Exclude(PathBuf::from("."))], // implicitly exclude .
         ignore: Vec::new(),
         prune: Vec::new(),
+        mountpoints: Vec::new(),
         staging_reserve: None,
     };
 
@@ -338,6 +327,10 @@ pub fn parse_file(profile_location: &Path) -> Result<Profile, io::Error> {
             section = ProfileSection::Prune;
             continue;
         }
+        if trimmed == "[mountpoint]" {
+            section = ProfileSection::Mountpoint;
+            continue;
+        }
         if trimmed == "[staging]" {
             section = ProfileSection::Staging;
             continue;
@@ -346,15 +339,18 @@ pub fn parse_file(profile_location: &Path) -> Result<Profile, io::Error> {
         match section {
             ProfileSection::Locations => {
                 if let Some(path) = trimmed.strip_prefix('+') {
-                    p.locations.push(Location::Include(location_path(path)?));
+                    p.locations
+                        .push(Location::Include(relative_path(path, "location rule")?));
                 } else if let Some(path) = trimmed.strip_prefix('-') {
-                    p.locations.push(Location::Exclude(location_path(path)?));
+                    p.locations
+                        .push(Location::Exclude(relative_path(path, "location rule")?));
                 } else {
                     return parse_error(&line);
                 }
             }
             ProfileSection::Ignore => p.ignore.push(line),
             ProfileSection::Prune => p.prune.push(line),
+            ProfileSection::Mountpoint => p.mountpoints.push(relative_path(trimmed, "mountpoint")?),
             ProfileSection::Staging => {
                 let Some((key, value)) = trimmed.split_once('=') else {
                     return parse_error(&line);
@@ -386,15 +382,16 @@ enum ProfileSection {
     Locations,
     Ignore,
     Prune,
+    Mountpoint,
     Staging,
 }
 
-fn location_path(path: &str) -> Result<PathBuf, io::Error> {
+fn relative_path(path: &str, kind: &str) -> Result<PathBuf, io::Error> {
     let path = PathBuf::from(path.trim());
     crate::sync::validate_scan_path(&path).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid location rule: {error}"),
+            format!("invalid {kind}: {error}"),
         )
     })?;
     Ok(path)
@@ -490,6 +487,24 @@ mod tests {
             writeln!(file, "{settings}").unwrap();
 
             assert!(parse_file(file.path()).is_err(), "accepted {:?}", settings);
+        }
+    }
+
+    #[test]
+    fn mountpoints_are_relative_paths_inside_the_root() {
+        let profile = parse_contents(
+            "/local\nremote /remote\n+.\n[mountpoint]\n# comment\n data/.mounted\nother\n",
+        )
+        .unwrap();
+        assert_eq!(
+            profile.mountpoints,
+            [PathBuf::from("data/.mounted"), PathBuf::from("other")]
+        );
+
+        for path in ["/absolute", "../outside"] {
+            let contents = format!("/local\nremote /remote\n[mountpoint]\n{path}\n");
+            let error = parse_contents(&contents).unwrap_err().to_string();
+            assert!(error.contains("invalid mountpoint"), "{}", error);
         }
     }
 
@@ -652,7 +667,7 @@ mod tests {
 
     #[test]
     fn formats_client_ids_as_safe_remote_state_ids() {
-        let id = format_client_id(&[0, 1, 2, 10, 15, 16, 254, 255]);
+        let id = utils::hex(&[0, 1, 2, 10, 15, 16, 254, 255]);
 
         assert_eq!(id, "0001020a0f10feff");
         validate_remote_state_id(&id).unwrap();
