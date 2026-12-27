@@ -12,6 +12,9 @@
 
 ### Changed
 
+- Directories replaced with regular files now use staged synchronization, so they respect `--staging-limit` and `--staging-reserve`, and an interruption before the commit leaves the directory untouched. Both sides need this version: with an older peer, such a sync is refused before anything changes.
+- Changing the mode or modification time of a hard-linked file now replaces only the synchronized name, instead of also changing its other names. The private copy this takes counts toward `--staging-limit` and `--staging-reserve`. Older peers still change all names of the hard-linked files they receive changes for.
+- Published files are synced to disk once more after receiving their final mode and modification time, before they become visible.
 - Snapshots now record sub-second mtime and ctime in a new V3 format, with a header holding an id shared by both replicas, a generation that counts committed saves, the resolved sync root, and the scan time. A sync is refused if the two snapshots do not belong together, or if only one side has one. V1 and V2 snapshots are still read and are rewritten as V3 by the next sync that saves state; older Duet releases cannot read V3.
 - Bumped the strong-digest and scan-exclude capabilities to `content-digest-blake2b256-v2` and `scan-excludes-v2`. Syncing with a 0.9.x peer falls back to legacy V1 snapshots with Adler-32 checksums, and `--exclude` requires both sides to be upgraded. Upgrade both sides together: a 0.9.x client can stop with an `unexpected signature` error, before changing any files, when its server is newer.
 - Lines starting with `#` in `[ignore]` and `[prune]` are now glob patterns rather than comments, so patterns such as `#*#` work.
@@ -30,6 +33,14 @@
 - Changed new staged recovery markers to a V3 same-inode journal with five preallocated fixed-size BLAKE2b-256 hash-chained phase slots, removing five full-marker replacements and parent-directory fsyncs per lifecycle while retaining V1/V2 recovery and fail-closed cleanup semantics; exact marker removal now quarantines before classification, cleanup, identity verification, and unlink, quarantine restoration syncs the parent, and identical V1/V3 creation retries repeat exact-content marker and parent durability barriers.
 
 ### Fixed
+- Fixed syncs that replace a file or symlink with a non-empty directory being refused, or inspecting paths behind the replaced symlink.
+- Fixed two hard links whose metadata changes in the same sync failing partway through.
+- Fixed removals and additions of files, directories, and symlinks in read-only (`0555`) directories being refused, and symlinks being recreated when only their modification time changes.
+- Fixed interrupted syncs leaving an empty staging directory and a recovery marker behind in a read-only sync root, and reporting the same cleanup failure twice.
+- Fixed symlink metadata updates failing when something reads the symlink at the same time, or truncating its access time to whole seconds.
+- Fixed resolved conflicts being refused when the other side had removed a directory above the kept entry, or replaced it with a file or symlink; those directories are now kept or restored too. Duet says so when this discards a replacement, and asks for confirmation before going on.
+- Fixed errors while listing a staging directory being mistaken for its end.
+- Fixed inverted ACL checks and undeletable `com.apple.provenance` attributes making private clones fail on macOS; an unusable clone now falls back to a full copy.
 - Fixed overlapping syncs and recoveries of one profile overwriting each other's snapshots; each side's state file is now locked before it is read, and a second run stops at once.
 - Fixed upgrades from V1 snapshots deleting or overwriting files whose contents had changed without a visible timestamp change; they are reported as conflicts. An upgrade that finds nothing to synchronize now saves the new snapshots instead of repeating on every run.
 - Fixed syncs into a symlinked sync root failing with `is not a directory`.

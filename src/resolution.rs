@@ -1,56 +1,124 @@
 use color_eyre::eyre::Result;
 use colored::*;
+use std::collections::HashSet;
+use std::path::Path;
 
 use crate::actions::{self, num_identical, num_unresolved_conflicts, Action, Actions};
-use crate::scan::Change;
+use crate::scan::{Change, DirEntryWithMeta};
 
 enum Resolution {
     Local,
     Remote,
 }
 
+/// The entry a side has now, given how it changed.
+fn current_entry(change: &Change) -> Option<&DirEntryWithMeta> {
+    match change {
+        Change::Added(entry) | Change::Modified(_, entry) => Some(entry),
+        Change::Removed(_) => None,
+    }
+}
+
+/// The change that makes the side holding `old` match the side holding `new`.
+fn change_between(
+    old: Option<&DirEntryWithMeta>,
+    new: Option<&DirEntryWithMeta>,
+) -> Option<Change> {
+    match (old, new) {
+        (Some(old), Some(new)) => Some(Change::Modified(old.clone(), new.clone())),
+        (Some(old), None) => Some(Change::Removed(old.clone())),
+        (None, Some(new)) => Some(Change::Added(new.clone())),
+        (None, None) => None,
+    }
+}
+
 fn resolve_action(action: &Action, resolution: Resolution) -> Action {
-    match action {
+    let (lc, rc) = match action {
         Action::Conflict(lc, rc)
         | Action::ResolvedLocal((lc, rc), _)
-        | Action::ResolvedRemote((lc, rc), _) => match resolution {
-            Resolution::Local => match (lc, rc) {
-                (Change::Added(ln), Change::Added(rn)) => Action::ResolvedLocal(
-                    (lc.clone(), rc.clone()),
-                    Change::Modified(ln.clone(), rn.clone()),
-                ),
-                (Change::Removed(_), Change::Modified(_, rn)) => {
-                    Action::ResolvedLocal((lc.clone(), rc.clone()), Change::Added(rn.clone()))
-                }
-                (Change::Modified(_lo, ln), Change::Modified(_ro, rn)) => Action::ResolvedLocal(
-                    (lc.clone(), rc.clone()),
-                    Change::Modified(ln.clone(), rn.clone()),
-                ),
-                (Change::Modified(_, ln), Change::Removed(_)) => {
-                    Action::ResolvedLocal((lc.clone(), rc.clone()), Change::Removed(ln.clone()))
-                }
-                _ => unreachable!(),
-            },
-            Resolution::Remote => match (lc, rc) {
-                (Change::Added(ln), Change::Added(rn)) => Action::ResolvedRemote(
-                    (lc.clone(), rc.clone()),
-                    Change::Modified(rn.clone(), ln.clone()),
-                ),
-                (Change::Modified(_, ln), Change::Removed(_rn)) => {
-                    Action::ResolvedRemote((lc.clone(), rc.clone()), Change::Added(ln.clone()))
-                }
-                (Change::Modified(_lo, ln), Change::Modified(_ro, rn)) => Action::ResolvedRemote(
-                    (lc.clone(), rc.clone()),
-                    Change::Modified(rn.clone(), ln.clone()),
-                ),
-                (Change::Removed(_ln), Change::Modified(_, rn)) => {
-                    Action::ResolvedRemote((lc.clone(), rc.clone()), Change::Removed(rn.clone()))
-                }
-                _ => unreachable!(),
-            },
-        },
-        _ => action.clone(),
+        | Action::ResolvedRemote((lc, rc), _) => (lc, rc),
+        Action::Local(_) | Action::Remote(_) | Action::Identical(_, _) => return action.clone(),
+    };
+    let (local, remote) = (current_entry(lc), current_entry(rc));
+    let conflict = (lc.clone(), rc.clone());
+    let resolved = match resolution {
+        Resolution::Local => {
+            change_between(local, remote).map(|change| Action::ResolvedLocal(conflict, change))
+        }
+        Resolution::Remote => {
+            change_between(remote, local).map(|change| Action::ResolvedRemote(conflict, change))
+        }
+    };
+    // Without an entry on either side, there is nothing left to do.
+    resolved.unwrap_or_else(|| Action::Identical(lc.clone(), rc.clone()))
+}
+
+/// Resolving a conflict in favor of an entry keeps or restores it on both sides, so
+/// the directories above it have to exist there too. Restore those that one side
+/// removed or replaced, instead of doing the same on the other side. Returns whether
+/// this discards a file or symlink that replaced a directory.
+pub fn keep_directories_of_resolved_entries(actions: &mut Actions) -> bool {
+    // The opposite of a change that leaves no directory where there is one now.
+    let restoration = |change: &Change| match change {
+        Change::Removed(old) if old.is_dir() => Some(Change::Added(old.clone())),
+        Change::Modified(old, new) if old.is_dir() && !new.is_dir() => {
+            Some(Change::Modified(new.clone(), old.clone()))
+        }
+        _ => None,
+    };
+    let mut discards = false;
+    let unresolved: HashSet<&Path> = actions
+        .iter()
+        .filter(|action| action.is_unresolved_conflict())
+        .map(|action| action.path().as_path())
+        .collect();
+    let mut needed = HashSet::new();
+    for action in actions.iter() {
+        if let Action::ResolvedLocal(_, change) | Action::ResolvedRemote(_, change) = action {
+            let above = change.path().ancestors().skip(1);
+            // Entries below an unresolved conflict are not synchronized.
+            if current_entry(change).is_some() && !above.clone().any(|p| unresolved.contains(p)) {
+                needed.extend(above.map(Path::to_path_buf));
+            }
+        }
     }
+    for action in actions {
+        if !needed.contains(action.path()) {
+            continue;
+        }
+        let restored =
+            match &*action {
+                Action::Local(change) => restoration(change).map(Action::Remote),
+                Action::Remote(change) => restoration(change).map(Action::Local),
+                Action::ResolvedLocal(conflict, change) => restoration(change)
+                    .map(|change| Action::ResolvedRemote(conflict.clone(), change)),
+                Action::ResolvedRemote(conflict, change) => restoration(change)
+                    .map(|change| Action::ResolvedLocal(conflict.clone(), change)),
+                Action::Conflict(_, _) | Action::Identical(_, _) => None,
+            };
+        let Some(restored) = restored else {
+            continue;
+        };
+        let replacement = match &restored {
+            Action::Local(Change::Modified(old, _))
+            | Action::Remote(Change::Modified(old, _))
+            | Action::ResolvedLocal(_, Change::Modified(old, _))
+            | Action::ResolvedRemote(_, Change::Modified(old, _)) => Some(old),
+            _ => None,
+        };
+        println!(
+            "Keeping directory {}{} because of a resolved conflict in it",
+            actions::show_path(action.path()),
+            match replacement {
+                Some(entry) if entry.is_symlink() => " and discarding the symlink that replaced it",
+                Some(_) => " and discarding the file that replaced it",
+                None => "",
+            }
+        );
+        discards |= replacement.is_some();
+        *action = restored;
+    }
+    discards
 }
 
 pub fn show_actions(actions: &Actions, verbose: bool) {
@@ -115,7 +183,7 @@ pub fn resolve_sequential(actions: &mut Actions, _verbose: bool) -> Result<AllRe
     if num_unresolved_conflicts(actions.iter()) > 0 {
         term.write_line("Resolve conflicts:")?;
 
-        for a in actions {
+        for a in actions.iter_mut() {
             if let Action::Conflict(_, _) = &a {
                 term.write_line(format!("{}", a).as_str())?;
                 term.write_line(actions::details(a).as_str())?;
@@ -150,8 +218,13 @@ pub fn resolve_sequential(actions: &mut Actions, _verbose: bool) -> Result<AllRe
                 }
             }
         }
+        keep_directories_of_resolved_entries(actions);
     }
+    confirm(&term)
+}
 
+/// Ask whether to apply the plan.
+pub fn confirm(term: &console::Term) -> Result<AllResolution> {
     term.write_str("Do you want to continue? [y/n] ")?;
     term.flush()?;
     loop {
@@ -304,18 +377,12 @@ pub fn resolve_interactive(actions: &mut Actions, verbose: bool) -> Result<AllRe
                 sel = (sel as u64 + 1).rem(actions.len() as u64) as usize;
             }
             InteractiveKey::Char('c') => {
-                if actions[sel].is_conflict() {
-                    if !actions[sel].is_unresolved_conflict() {
-                        match &actions[sel] {
-                            Action::ResolvedLocal((lc, rc), _)
-                            | Action::ResolvedRemote((lc, rc), _) => {
-                                *actions[sel] = Action::Conflict(lc.clone(), rc.clone());
-                            }
-                            _ => unreachable!(),
-                        }
-                        num_conflicts += 1;
-                        resort = by_size;
-                    }
+                if let Action::ResolvedLocal((lc, rc), _) | Action::ResolvedRemote((lc, rc), _) =
+                    &*actions[sel]
+                {
+                    *actions[sel] = Action::Conflict(lc.clone(), rc.clone());
+                    num_conflicts += 1;
+                    resort = by_size;
                 }
                 sel = (sel as u64 + 1).rem(actions.len() as u64) as usize;
             }
@@ -682,6 +749,191 @@ mod tests {
             }
             _ => panic!("expected remote resolution"),
         }
+    }
+
+    #[test]
+    fn resolving_any_pair_of_changes_reconciles_the_current_entries() {
+        let old = entry("file", 1);
+        let changes = |new: DirEntryWithMeta| {
+            [
+                (Change::Added(new.clone()), Some(new.checksum())),
+                (
+                    Change::Modified(old.clone(), new.clone()),
+                    Some(new.checksum()),
+                ),
+                (Change::Removed(old.clone()), None),
+            ]
+        };
+        let summary = |change: &Change| match change {
+            Change::Added(new) => (None, Some(new.checksum())),
+            Change::Modified(old, new) => (Some(old.checksum()), Some(new.checksum())),
+            Change::Removed(old) => (Some(old.checksum()), None),
+        };
+        for (local_change, local) in changes(entry("file", 2)) {
+            for (remote_change, remote) in changes(entry("file", 3)) {
+                let conflict = Action::Conflict(local_change.clone(), remote_change.clone());
+                for action in [
+                    resolve_action(&conflict, Resolution::Local),
+                    // Changing one's mind starts over from the conflict.
+                    resolve_action(
+                        &resolve_action(&conflict, Resolution::Remote),
+                        Resolution::Local,
+                    ),
+                ] {
+                    match action {
+                        Action::ResolvedLocal(_, change) => {
+                            // A removal names the entry that is there now.
+                            assert_eq!(summary(&change), (local, remote));
+                        }
+                        Action::Identical(_, _) | Action::Conflict(_, _) => {
+                            assert_eq!((local, remote), (None, None));
+                        }
+                        action => panic!("unexpected {}", action),
+                    }
+                }
+                match resolve_action(&conflict, Resolution::Remote) {
+                    Action::ResolvedRemote(_, change) => {
+                        assert_eq!(summary(&change), (remote, local));
+                    }
+                    Action::Identical(_, _) => assert_eq!((local, remote), (None, None)),
+                    action => panic!("unexpected {}", action),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_entries_keep_only_the_directories_above_them() {
+        let directory = |path: &str| Change::Removed(DirEntryWithMeta::test_dir(path.into()));
+        let conflict = |path: &str| {
+            Action::Conflict(
+                Change::Removed(entry(path, 1)),
+                Change::Modified(entry(path, 1), entry(path, 2)),
+            )
+        };
+        let plan = |child: Action| {
+            vec![
+                Action::Remote(directory("tree")),
+                Action::ResolvedRemote((directory("tree"), directory("tree")), {
+                    directory("tree/sub")
+                }),
+                child,
+                Action::Remote(directory("tree/sub2")),
+                Action::Remote(Change::Removed(entry("tree/x", 1))),
+            ]
+        };
+
+        let mut actions = plan(resolve_action(
+            &conflict("tree/sub/file"),
+            Resolution::Local,
+        ));
+        keep_directories_of_resolved_entries(&mut actions);
+        assert!(matches!(&actions[0], Action::Local(Change::Added(e)) if e.is_dir()));
+        assert!(matches!(&actions[1], Action::ResolvedLocal(_, Change::Added(e)) if e.is_dir()));
+        assert!(matches!(&actions[3], Action::Remote(Change::Removed(_))));
+        assert!(matches!(&actions[4], Action::Remote(Change::Removed(_))));
+
+        // Neither a removal nor an unresolved conflict restores anything.
+        for child in [
+            resolve_action(&conflict("tree/sub/file"), Resolution::Remote),
+            conflict("tree/sub/file"),
+        ] {
+            let mut actions = plan(child);
+            keep_directories_of_resolved_entries(&mut actions);
+            assert!(matches!(&actions[0], Action::Remote(Change::Removed(_))));
+            assert!(matches!(
+                &actions[1],
+                Action::ResolvedRemote(_, Change::Removed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn resolved_entries_undo_the_replacement_of_directories_above_them() {
+        let directory = DirEntryWithMeta::test_dir("tree".into());
+        let link = DirEntryWithMeta::test_symlink_with_mode_and_mtime(
+            "tree".into(),
+            "target".into(),
+            0o120777,
+            1,
+        );
+        for new in [entry("tree", 3), link] {
+            let is_new = |e: &DirEntryWithMeta| {
+                (e.is_file(), e.is_symlink()) == (new.is_file(), new.is_symlink())
+            };
+            let replacement = Change::Modified(directory.clone(), new.clone());
+            let restores = |change: &Change| matches!(change, Change::Modified(old, new) if is_new(old) && new.is_dir());
+            let conflict = (replacement.clone(), replacement.clone());
+            // The remote side replaced the directory, and the local one edited the file.
+            let child = Action::Conflict(
+                Change::Modified(entry("tree/file", 1), entry("tree/file", 2)),
+                Change::Removed(entry("tree/file", 1)),
+            );
+            let plans = [
+                Action::Local(replacement.clone()),
+                Action::ResolvedLocal(conflict, replacement.clone()),
+            ];
+            for tree in plans {
+                let mut actions = vec![tree, resolve_action(&child, Resolution::Remote)];
+                for reversed in [false, true] {
+                    let mut actions = if reversed {
+                        actions::reverse(&actions)
+                    } else {
+                        actions.clone()
+                    };
+                    assert!(keep_directories_of_resolved_entries(&mut actions));
+                    match (&actions[0], reversed) {
+                        (Action::Remote(change) | Action::ResolvedRemote(_, change), false)
+                        | (Action::Local(change) | Action::ResolvedLocal(_, change), true) => {
+                            assert!(restores(change));
+                        }
+                        (action, _) => panic!("unexpected {}", action),
+                    }
+                    assert!(!keep_directories_of_resolved_entries(&mut actions));
+                }
+
+                // Accepting the removal of the file accepts the replacement, too.
+                actions[1] = resolve_action(&child, Resolution::Local);
+                assert!(!keep_directories_of_resolved_entries(&mut actions));
+                assert!(matches!(
+                    &actions[0],
+                    Action::Local(_) | Action::ResolvedLocal(_, _)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_entries_below_unresolved_conflicts_restore_nothing() {
+        let directory = |path: &str| DirEntryWithMeta::test_dir(path.into());
+        let replacement = Change::Modified(directory("tree"), entry("tree", 3));
+        let removed = Change::Removed(directory("tree/sub"));
+        let edited = Change::Modified(directory("tree/sub"), directory("tree/sub"));
+        let plan = |below_unresolved: bool| {
+            let conflict = Action::Conflict(edited.clone(), removed.clone());
+            let child = Action::Conflict(
+                Change::Modified(entry("tree/sub/file", 1), entry("tree/sub/file", 2)),
+                Change::Removed(entry("tree/sub/file", 1)),
+            );
+            vec![
+                Action::Local(replacement.clone()),
+                if below_unresolved {
+                    conflict
+                } else {
+                    resolve_action(&conflict, Resolution::Remote)
+                },
+                resolve_action(&child, Resolution::Remote),
+            ]
+        };
+
+        let mut actions = plan(true);
+        assert!(!keep_directories_of_resolved_entries(&mut actions));
+        assert!(matches!(&actions[0], Action::Local(_)));
+        assert!(actions[1].is_unresolved_conflict());
+
+        let mut actions = plan(false);
+        assert!(keep_directories_of_resolved_entries(&mut actions));
+        assert!(matches!(&actions[0], Action::Remote(_)));
     }
 
     #[test]

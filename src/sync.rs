@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -118,6 +118,7 @@ pub struct StagingWave {
 #[allow(dead_code)]
 pub struct StagingWavePlan {
     pub waves: Vec<StagingWave>,
+    pub hard_linked: HardLinkedTargets,
     pub local_reconstructed_bytes: u64,
     pub remote_reconstructed_bytes: u64,
     pub local_staged_regular_outputs: usize,
@@ -139,9 +140,39 @@ struct StagingDependencyGroup {
     isolated: bool,
 }
 
-#[allow(dead_code)]
+/// Hard-linked files on each side whose metadata changes. A private copy replaces each
+/// of them, so they need staging space although their contents stay the same.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HardLinkedTargets {
+    pub local: HashSet<PathBuf>,
+    pub remote: HashSet<PathBuf>,
+}
+
+/// The regular files that `actions` only change the metadata of on the local side.
+pub fn file_metadata_targets(actions: &[Action]) -> Vec<PathBuf> {
+    actions
+        .iter()
+        .filter_map(applied_change)
+        .filter(|change| is_file_metadata_change(change))
+        .map(|change| change.path().clone())
+        .collect()
+}
+
+pub fn hard_linked_files(base: &Path, paths: Vec<PathBuf>) -> Result<HashSet<PathBuf>> {
+    let mut linked = HashSet::new();
+    for path in paths {
+        validate_canonical_entry_path(&path)
+            .wrap_err_with(|| format!("invalid metadata target path {}", path.display()))?;
+        if is_hard_linked_file(&safe_join(base, &path)?)? {
+            linked.insert(path);
+        }
+    }
+    Ok(linked)
+}
+
 pub fn plan_staging_waves(
     actions: &[Action],
+    hard_linked: HardLinkedTargets,
     local_budget: StagingBudget,
     remote_budget: StagingBudget,
 ) -> Result<StagingWavePlan> {
@@ -161,12 +192,6 @@ pub fn plan_staging_waves(
                 action.path().display()
             ));
         }
-        if action_has_directory_to_file_change(action) {
-            return Err(eyre!(
-                "staging wave planner does not support directory-to-file replacement {}",
-                action.path().display()
-            ));
-        }
     }
 
     let mut groups = Vec::new();
@@ -182,6 +207,7 @@ pub fn plan_staging_waves(
             actions,
             start,
             end,
+            &hard_linked,
             local_budget,
             remote_budget,
         )?);
@@ -190,6 +216,7 @@ pub fn plan_staging_waves(
 
     let mut plan = StagingWavePlan {
         waves: Vec::new(),
+        hard_linked,
         local_reconstructed_bytes: 0,
         remote_reconstructed_bytes: 0,
         local_staged_regular_outputs: 0,
@@ -285,22 +312,11 @@ fn action_has_directory_change(action: &Action) -> bool {
     }
 }
 
-fn action_has_directory_to_file_change(action: &Action) -> bool {
-    let is_replacement = |change: &Change| matches!(change, Change::Modified(old, new) if old.is_dir() && new.is_file());
-    match action {
-        Action::Identical(left, right) => is_replacement(left) || is_replacement(right),
-        Action::ResolvedLocal((left, right), resolved)
-        | Action::ResolvedRemote((left, right), resolved) => {
-            is_replacement(left) || is_replacement(right) || is_replacement(resolved)
-        }
-        _ => is_replacement(action_change(action)),
-    }
-}
-
 fn staging_dependency_group(
     actions: &[Action],
     start: usize,
     end: usize,
+    hard_linked: &HardLinkedTargets,
     local_budget: StagingBudget,
     remote_budget: StagingBudget,
 ) -> Result<StagingDependencyGroup> {
@@ -325,13 +341,24 @@ fn staging_dependency_group(
             Action::Identical(_, _) => (None, action_change(action)),
             Action::Conflict(_, _) => unreachable!("unresolved conflicts were rejected"),
         };
+        let Some(local) = local else {
+            continue;
+        };
+        let targets = if local {
+            &hard_linked.local
+        } else {
+            &hard_linked.remote
+        };
+        let copied = is_file_metadata_change(change) && targets.contains(change.path());
         let detail_kind = apply_detail_kind_for_change(change);
-        if local.is_none() || detail_kind.is_none() {
+        if detail_kind.is_none() && !copied {
             continue;
         }
+        // The private copy of a hard-linked file starts as a clone, too.
+        let cow_candidate = copied || detail_kind == Some(ApplyDetailKind::Diff);
         // Diff staging is planned pessimistically at the full reconstructed logical size.
         let size = change_output_entry(change)?.size();
-        if local == Some(true) {
+        if local {
             group.local_reconstructed_bytes = checked_staging_add(
                 group.local_reconstructed_bytes,
                 size,
@@ -341,7 +368,7 @@ fn staging_dependency_group(
                 .local_staged_regular_outputs
                 .checked_add(1)
                 .ok_or_else(|| eyre!("staging wave local group output count overflow"))?;
-            if detail_kind == Some(ApplyDetailKind::Diff) {
+            if cow_candidate {
                 group.local_cow_candidate_outputs += 1;
             }
         } else {
@@ -354,7 +381,7 @@ fn staging_dependency_group(
                 .remote_staged_regular_outputs
                 .checked_add(1)
                 .ok_or_else(|| eyre!("staging wave remote group output count overflow"))?;
-            if detail_kind == Some(ApplyDetailKind::Diff) {
+            if cow_candidate {
                 group.remote_cow_candidate_outputs += 1;
             }
         }
@@ -1079,21 +1106,6 @@ pub fn validate_actions(actions: &[Action]) -> Result<()> {
 fn validate_staged_structure(actions: &[Action], all_old: &[Entry]) -> Result<()> {
     let mut previous_path: Option<&Path> = None;
     for action in actions {
-        let effective_change = match action {
-            Action::Local(change)
-            | Action::Remote(change)
-            | Action::ResolvedLocal((_, _), change)
-            | Action::ResolvedRemote((_, _), change) => Some(change),
-            Action::Conflict(_, _) | Action::Identical(_, _) => None,
-        };
-        if let Some(Change::Modified(old, new)) = effective_change {
-            if old.is_dir() && new.is_file() {
-                return Err(eyre!(
-                    "staged apply does not support replacing directory {} with a regular file",
-                    old.path().display()
-                ));
-            }
-        }
         let changes: Vec<&Change> = match action {
             Action::Local(change) | Action::Remote(change) => vec![change],
             Action::Conflict(left, right) | Action::Identical(left, right) => vec![left, right],
@@ -1136,12 +1148,56 @@ fn validate_staged_structure(actions: &[Action], all_old: &[Entry]) -> Result<()
             }
         }
     }
+    validate_replaced_descendants(actions)?;
     for entries in all_old.windows(2) {
         if entries[0].path() >= entries[1].path() {
             return Err(eyre!(
                 "old manifest entries must be in strictly increasing path order: {} then {}",
                 entries[0].path().display(),
                 entries[1].path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Nothing exists yet below a file or symlink that a directory replaces, so entries
+/// there can only be added. Looking for any other entry could follow the symlink, which
+/// is why this has to be checked before the filesystem is.
+fn validate_replaced_descendants(actions: &[Action]) -> Result<()> {
+    let local = replaced_destination_paths(actions);
+    let remote = directories_replacing_others(actions.iter().filter_map(remote_change));
+    if local.is_empty() && remote.is_empty() {
+        return Ok(());
+    }
+    for action in actions {
+        let below_local = is_below_any(action.path(), &local);
+        let below_remote = is_below_any(action.path(), &remote);
+        let compatible = match action {
+            Action::Local(change)
+            | Action::ResolvedLocal(_, change)
+            | Action::Remote(change)
+            | Action::ResolvedRemote(_, change) => {
+                let (below_destination, below_source) =
+                    if matches!(action, Action::Local(_) | Action::ResolvedLocal(_, _)) {
+                        (below_local, below_remote)
+                    } else {
+                        (below_remote, below_local)
+                    };
+                (!below_destination || matches!(change, Change::Added(_)))
+                    && (!below_source || matches!(change, Change::Removed(_)))
+            }
+            Action::Identical(left, right) => {
+                !(below_local || below_remote)
+                    || matches!((left, right), (Change::Removed(_), Change::Removed(_)))
+            }
+            // Unresolved conflicts are not applied.
+            Action::Conflict(_, _) => true,
+        };
+        if !compatible {
+            return Err(eyre!(
+                "{} cannot exist below a path that is not a directory yet",
+                action.path().display()
             ));
         }
     }
@@ -1380,18 +1436,22 @@ fn action_detail_bytes(action: &Action) -> u64 {
     }
 }
 
-pub fn can_stream_details(actions: &[Action]) -> bool {
-    actions.iter().all(|action| {
+/// Whether either side has to replace a directory with a regular file.
+pub fn replaces_directory_with_file(actions: &[Action]) -> bool {
+    actions.iter().any(|action| {
         let change = match action {
             Action::Local(change)
             | Action::Remote(change)
             | Action::ResolvedLocal((_, _), change)
             | Action::ResolvedRemote((_, _), change) => change,
-            Action::Conflict(_, _) | Action::Identical(_, _) => return true,
+            Action::Conflict(_, _) | Action::Identical(_, _) => return false,
         };
-
-        !matches!(change, Change::Modified(old, new) if old.is_dir() && new.is_file())
+        is_directory_to_file(change)
     })
+}
+
+fn is_directory_to_file(change: &Change) -> bool {
+    matches!(change, Change::Modified(old, new) if old.is_dir() && new.is_file())
 }
 
 #[allow(dead_code)]
@@ -1424,17 +1484,24 @@ fn preflight_commit_plan(
     }
     preflight_removed_directories(base, &plan.removed_destination_paths, &plan.removal_policy)?;
 
+    let mut replaced_hard_links = Vec::new();
     for target in &plan.metadata_targets {
-        let target_path = safe_join(base, target)?;
-        fs::symlink_metadata(&target_path).wrap_err_with(|| {
+        let target_path = safe_join(base, &target.path)?;
+        let metadata = fs::symlink_metadata(&target_path).wrap_err_with(|| {
             format!(
                 "unable to preflight destination metadata for {}",
                 target_path.display()
             )
         })?;
+        if target.metadata_only && !metadata.is_dir() && metadata.nlink() > 1 {
+            replaced_hard_links.push(ParentMutation {
+                path: target.path.clone(),
+                allow_missing_parent: false,
+            });
+        }
     }
 
-    for mutation in &plan.parent_mutations {
+    for mutation in plan.parent_mutations.iter().chain(&replaced_hard_links) {
         let target = &mutation.path;
         let Some(parent) = target.parent() else {
             continue;
@@ -1444,6 +1511,11 @@ fn preflight_commit_plan(
         } else {
             safe_join(base, parent)?
         };
+        if is_below_any(target, &plan.replaced_destination_paths) {
+            // The parent is created after a file or symlink above it is removed.
+            // Until then it cannot be inspected without following that symlink.
+            continue;
+        }
         if !parent_path.try_exists().wrap_err_with(|| {
             format!(
                 "unable to preflight destination parent {}",
@@ -1474,13 +1546,12 @@ fn preflight_commit_plan(
                 parent_path.display()
             ));
         }
-        if owner_write_execute(meta.permissions().mode()) {
+        if directory_is_writable(&parent_path, &meta) {
             continue;
         }
 
-        if !mutation.allow_writable_guard
-            || plan.readonly_directory_metadata_changes.contains(parent)
-        {
+        // Only its owner can make a directory writable for the duration of a change.
+        if !is_owned(&meta) || plan.readonly_directory_metadata_changes.contains(parent) {
             return Err(eyre!(
                 "destination parent {} is not writable",
                 parent_path.display()
@@ -3799,11 +3870,13 @@ fn cleanup_staged_precommit_stage(marker: &V2ApplyAttemptMarker) -> Result<()> {
         unlinkat(stage.as_raw_fd(), &name_c, 0)?;
     }
     stage.sync_all()?;
+    let parent_guard = WritableDirGuard::from_retained(parent_path, &parent)?;
     match unlinkat(parent.as_raw_fd(), &stage_name, libc::AT_REMOVEDIR) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    restore_parent_guard(parent_guard)?;
     sync_retained_directory(
         &parent_path,
         &parent,
@@ -3812,32 +3885,82 @@ fn cleanup_staged_precommit_stage(marker: &V2ApplyAttemptMarker) -> Result<()> {
     )
 }
 
-fn directory_entry_names(directory: &fs::File) -> Result<Vec<String>> {
-    let duplicated = unsafe { libc::dup(directory.as_raw_fd()) };
-    if duplicated < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let stream = unsafe { libc::fdopendir(duplicated) };
-    if stream.is_null() {
-        unsafe { libc::close(duplicated) };
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut names = Vec::new();
-    loop {
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            break;
+struct DirectoryStream(*mut libc::DIR);
+
+impl DirectoryStream {
+    fn new(directory: &fs::File) -> io::Result<Self> {
+        let duplicated = directory.try_clone()?;
+        let stream = unsafe { libc::fdopendir(duplicated.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
         }
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+        // The stream closes the descriptor from now on.
+        let _ = duplicated.into_raw_fd();
+        // The duplicate shares its offset with a handle that may have been read.
+        unsafe { libc::rewinddir(stream) };
+        Ok(Self(stream))
+    }
+
+    fn next_name(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let entry = checked_readdir(|| unsafe { libc::readdir(self.0) })?;
+        Ok(entry.map(|entry| {
+            unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }
+                .to_bytes()
+                .to_vec()
+        }))
+    }
+}
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// `readdir` returns NULL both at the end and on failure, and only sets `errno`
+/// for the latter.
+fn checked_readdir(
+    readdir: impl FnOnce() -> *mut libc::dirent,
+) -> io::Result<Option<*mut libc::dirent>> {
+    unsafe { *errno_location() = 0 };
+    let entry = readdir();
+    if !entry.is_null() {
+        return Ok(Some(entry));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(0) | None => Ok(None),
+        Some(_) => Err(error),
+    }
+}
+
+fn errno_location() -> *mut libc::c_int {
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    use libc::__errno as location;
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    use libc::__errno_location as location;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    use libc::__error as location;
+    unsafe { location() }
+}
+
+fn directory_entry_names(directory: &fs::File) -> Result<Vec<String>> {
+    let mut stream = DirectoryStream::new(directory)?;
+    let mut names = Vec::new();
+    while let Some(name) = stream.next_name()? {
+        if name == b"." || name == b".." {
             continue;
         }
-        let name = std::str::from_utf8(name.to_bytes())
-            .map_err(|_| eyre!("staging directory contains a non-UTF-8 entry"))?;
-        names.push(name.to_string());
-    }
-    if unsafe { libc::closedir(stream) } != 0 {
-        return Err(io::Error::last_os_error().into());
+        names.push(
+            String::from_utf8(name)
+                .map_err(|_| eyre!("staging directory contains a non-UTF-8 entry"))?,
+        );
     }
     Ok(names)
 }
@@ -3891,6 +4014,8 @@ struct MutationDurabilityToken {
     identity: DirectoryIdentity,
     directory: fs::File,
     name: std::ffi::CString,
+    // Keeps a read-only parent writable until the mutation is armed.
+    parent_guard: Option<WritableDirGuard>,
 }
 
 struct DirectoryRetirementToken {
@@ -3899,6 +4024,18 @@ struct DirectoryRetirementToken {
     directory: fs::File,
     #[cfg(target_vendor = "apple")]
     retained_path: Vec<u8>,
+}
+
+fn mutation_name(mutated_path: &Path) -> Result<std::ffi::CString> {
+    path_component_cstring(
+        mutated_path.file_name().ok_or_else(|| {
+            eyre!(
+                "mutation path {} has no final component",
+                mutated_path.display()
+            )
+        })?,
+        "mutation path component",
+    )
 }
 
 impl MutationDurabilityLedger {
@@ -3918,24 +4055,42 @@ impl MutationDurabilityLedger {
         }
     }
 
+    /// Prepare to add, remove, or rename `mutated_path`, making its parent
+    /// writable until the token is armed or dropped.
     fn prepare_parent(&mut self, mutated_path: &Path) -> Result<MutationDurabilityToken> {
         let parent = output_parent(mutated_path);
-        let name = path_component_cstring(
-            mutated_path.file_name().ok_or_else(|| {
-                eyre!(
-                    "mutation path {} has no final component",
-                    mutated_path.display()
-                )
-            })?,
-            "mutation path component",
+        let (directory, parent_guard) = WritableDirGuard::new(parent).wrap_err_with(|| {
+            format!(
+                "unable to open mutation parent directory {}",
+                parent.display()
+            )
+        })?;
+        let mut token = self.prepare_retained(
+            parent,
+            directory,
+            mutation_name(mutated_path)?,
+            mutated_path.to_path_buf(),
         )?;
+        token.parent_guard = parent_guard;
+        Ok(token)
+    }
+
+    /// Prepare to change only the metadata of `mutated_path`, which its parent
+    /// need not be writable for.
+    fn prepare_metadata_parent(&mut self, mutated_path: &Path) -> Result<MutationDurabilityToken> {
+        let parent = output_parent(mutated_path);
         let directory = open_directory_for_access(parent).wrap_err_with(|| {
             format!(
                 "unable to open mutation parent directory {}",
                 parent.display()
             )
         })?;
-        self.prepare_retained(parent, directory, name, mutated_path.to_path_buf())
+        self.prepare_retained(
+            parent,
+            directory,
+            mutation_name(mutated_path)?,
+            mutated_path.to_path_buf(),
+        )
     }
 
     fn prepare_retained(
@@ -3966,6 +4121,7 @@ impl MutationDurabilityLedger {
             identity,
             directory,
             name,
+            parent_guard: None,
         })
     }
 
@@ -3978,7 +4134,7 @@ impl MutationDurabilityLedger {
         )?;
         verify_path_identity(&token.path, &token.directory, "mutation parent directory")?;
         self.dirty.insert(token.path, token.identity);
-        Ok(())
+        restore_parent_guard(token.parent_guard)
     }
 
     fn before_namespace_mutation(&self, _path: &Path) -> Result<()> {
@@ -4058,32 +4214,18 @@ impl MutationDurabilityLedger {
                 token.mutation_path.display()
             ));
         }
-        let mtime_sec = libc::time_t::try_from(requested_mtime).map_err(|_| {
-            eyre!(
-                "symlink mtime {} is out of range for {}",
-                requested_mtime,
-                token.mutation_path.display()
-            )
-        })?;
-        let times = [
-            stat_atime_timespec(&before),
-            libc::timespec {
-                tv_sec: mtime_sec,
-                tv_nsec: 0,
-            },
-        ];
+        if before.st_nlink > 1 {
+            return Err(new_hard_link_error(&token.mutation_path));
+        }
         self.before_namespace_mutation(&token.mutation_path)?;
         // A concurrent final-component replacement may receive this update, but
         // the exact post-stat below rejects it before the ledger can be armed.
-        let update = cvt(unsafe {
-            libc::utimensat(
-                token.directory.as_raw_fd(),
-                token.name.as_ptr(),
-                times.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        })
-        .wrap_err_with(|| format!("failed to set time for {}", token.mutation_path.display()));
+        let update = set_symlink_mtime_at(
+            token.directory.as_raw_fd(),
+            &token.name,
+            requested_mtime,
+            &token.mutation_path,
+        );
         let restore = self.after_namespace_mutation(&token.mutation_path);
         update?;
         restore?;
@@ -4105,19 +4247,16 @@ impl MutationDurabilityLedger {
                     token.mutation_path.display()
                 )
             })?;
-        let after_atime = stat_atime_timespec(&after);
         let after_mtime = stat_mtime_timespec(&after);
         if after.st_mode & libc::S_IFMT != libc::S_IFLNK
             || after.st_mode & libc::S_IFMT != before.st_mode & libc::S_IFMT
             || after.st_dev != before.st_dev
             || after.st_ino != before.st_ino
-            || after_atime.tv_sec != times[0].tv_sec
-            || after_atime.tv_nsec != times[0].tv_nsec
-            || after_mtime.tv_sec != times[1].tv_sec
-            || after_mtime.tv_nsec != times[1].tv_nsec
+            || i64::from(after_mtime.tv_sec) != requested_mtime
+            || after_mtime.tv_nsec != 0
         {
             return Err(eyre!(
-                "symlink metadata target {} changed identity or did not preserve exact timestamps",
+                "symlink metadata target {} changed identity or did not keep the requested mtime",
                 token.mutation_path.display()
             ));
         }
@@ -4131,9 +4270,11 @@ impl MutationDurabilityLedger {
 
     fn mkdir_private_staged_with_creation_mode(
         &mut self,
-        token: MutationDurabilityToken,
+        mut token: MutationDurabilityToken,
         creation_mode: u32,
     ) -> Result<fs::File> {
+        // The new directory is still inspected through its parent after arming.
+        let parent_guard = token.parent_guard.take();
         self.before_namespace_mutation(&token.mutation_path)?;
         cvt(unsafe {
             libc::mkdirat(
@@ -4213,6 +4354,7 @@ impl MutationDurabilityLedger {
                 path.display()
             ));
         }
+        restore_parent_guard(parent_guard)?;
         Ok(directory)
     }
 
@@ -4658,6 +4800,11 @@ fn complete_apply_phase(
     // caller saves state; until these barriers complete, the durable apply marker
     // remains authoritative.
     let metadata_synced_directories = metadata_synced_directories(base, actions);
+    // Whatever replaced a removed directory must not be looked through.
+    let removed_directories: HashSet<PathBuf> = removed_destination_paths(actions)
+        .into_iter()
+        .map(|path| base.join(path))
+        .collect();
     let mut candidates = HashSet::new();
     let mut has_local_actions = false;
     for change in actions.iter().filter_map(applied_change) {
@@ -4670,7 +4817,10 @@ fn complete_apply_phase(
             if path == base {
                 break;
             }
-            if !already_synced.contains(&path) && !metadata_synced_directories.contains(&path) {
+            if !already_synced.contains(&path)
+                && !metadata_synced_directories.contains(&path)
+                && !removed_directories.contains(&path)
+            {
                 candidates.insert(path.clone());
             }
             if path == base || !path.pop() {
@@ -4894,7 +5044,7 @@ fn preflight_existing_writable_directory(path: &Path, description: &str) -> Resu
             path.display()
         ));
     }
-    if !owner_write_execute(meta.permissions().mode()) {
+    if !directory_is_writable(path, &meta) {
         return Err(eyre!("{} {} is not writable", description, path.display()));
     }
     Ok(())
@@ -4906,6 +5056,20 @@ fn owner_writable(mode: u32) -> bool {
 
 fn owner_write_execute(mode: u32) -> bool {
     mode & 0o300 == 0o300
+}
+
+fn is_owned(metadata: &fs::Metadata) -> bool {
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+/// Whether entries can be changed in a directory without changing its mode first.
+fn directory_is_writable(path: &Path, metadata: &fs::Metadata) -> bool {
+    if is_owned(metadata) {
+        return owner_write_execute(metadata.permissions().mode());
+    }
+    // Groups, ACLs, and privileges decide about the directories of other users.
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
 }
 
 fn readonly_directory_metadata_changes(actions: &[Action]) -> HashSet<PathBuf> {
@@ -4929,28 +5093,51 @@ fn readonly_directory_metadata_changes(actions: &[Action]) -> HashSet<PathBuf> {
 fn planned_destination_directories(actions: &[Action]) -> HashSet<PathBuf> {
     actions
         .iter()
-        .filter_map(|action| match action {
-            Action::Local(Change::Added(entry))
-            | Action::ResolvedLocal((_, _), Change::Added(entry))
-                if entry.is_dir() =>
-            {
-                Some(entry.path().clone())
-            }
-            Action::Local(Change::Modified(old, new))
-            | Action::ResolvedLocal((_, _), Change::Modified(old, new))
-                if !old.is_dir() && new.is_dir() =>
-            {
-                Some(new.path().clone())
-            }
+        .filter_map(|action| match applied_change(action) {
+            Some(Change::Added(entry)) if entry.is_dir() => Some(entry.path().clone()),
             _ => None,
         })
         .collect()
 }
 
+/// Local files and symlinks that are replaced with directories.
+fn replaced_destination_paths(actions: &[Action]) -> HashSet<PathBuf> {
+    directories_replacing_others(actions.iter().filter_map(applied_change))
+}
+
+fn directories_replacing_others<'a>(changes: impl Iterator<Item = &'a Change>) -> HashSet<PathBuf> {
+    changes
+        .filter_map(|change| match change {
+            Change::Modified(old, new) if !old.is_dir() && new.is_dir() => Some(new.path().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn remote_change(action: &Action) -> Option<&Change> {
+    match action {
+        Action::Remote(change) | Action::ResolvedRemote(_, change) => Some(change),
+        _ => None,
+    }
+}
+
+fn is_below_any(path: &Path, directories: &HashSet<PathBuf>) -> bool {
+    !directories.is_empty()
+        && path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| directories.contains(ancestor))
+}
+
 struct ParentMutation {
     path: PathBuf,
-    allow_writable_guard: bool,
     allow_missing_parent: bool,
+}
+
+struct MetadataTarget {
+    path: PathBuf,
+    /// Whether the entry is updated in place, unless it has other hard links.
+    metadata_only: bool,
 }
 
 struct SourceRead {
@@ -4963,7 +5150,8 @@ struct CommitPlan {
     removed_destination_paths: HashSet<PathBuf>,
     readonly_directory_metadata_changes: HashSet<PathBuf>,
     planned_destination_directories: HashSet<PathBuf>,
-    metadata_targets: Vec<PathBuf>,
+    replaced_destination_paths: HashSet<PathBuf>,
+    metadata_targets: Vec<MetadataTarget>,
     parent_mutations: Vec<ParentMutation>,
     source_reads: Vec<SourceRead>,
 }
@@ -5005,6 +5193,7 @@ impl CommitPlan {
             removed_destination_paths: removed_destination_paths(actions),
             readonly_directory_metadata_changes: readonly_directory_metadata_changes(actions),
             planned_destination_directories: planned_destination_directories(actions),
+            replaced_destination_paths: replaced_destination_paths(actions),
             metadata_targets: apply_metadata_targets(actions),
             parent_mutations: apply_parent_mutations(actions),
             source_reads,
@@ -5019,19 +5208,16 @@ fn apply_parent_mutations(actions: &[Action]) -> Vec<ParentMutation> {
             Action::Local(change) | Action::ResolvedLocal((_, _), change) => match change {
                 Change::Removed(e) => mutations.push(ParentMutation {
                     path: e.path().clone(),
-                    allow_writable_guard: false,
                     allow_missing_parent: false,
                 }),
                 Change::Added(e) => mutations.push(ParentMutation {
                     path: e.path().clone(),
-                    allow_writable_guard: e.is_file(),
                     allow_missing_parent: true,
                 }),
                 Change::Modified(old, new) if old.is_file() && new.is_file() => {
                     if !old.same_contents(new) {
                         mutations.push(ParentMutation {
                             path: new.path().clone(),
-                            allow_writable_guard: true,
                             allow_missing_parent: false,
                         });
                     }
@@ -5041,14 +5227,12 @@ fn apply_parent_mutations(actions: &[Action]) -> Vec<ParentMutation> {
                     if !old.same_target(new) {
                         mutations.push(ParentMutation {
                             path: new.path().clone(),
-                            allow_writable_guard: false,
                             allow_missing_parent: false,
                         });
                     }
                 }
                 Change::Modified(_, new) => mutations.push(ParentMutation {
                     path: new.path().clone(),
-                    allow_writable_guard: new.is_file(),
                     allow_missing_parent: false,
                 }),
             },
@@ -5555,7 +5739,7 @@ fn preflight_prune_unlink_parent(path: &Path) -> Result<()> {
             parent.display()
         )
     })?;
-    if !owner_write_execute(meta.permissions().mode()) {
+    if !directory_is_writable(parent, &meta) {
         return Err(eyre!(
             "ignored prune parent {} is not writable",
             parent.display()
@@ -5578,7 +5762,7 @@ fn preflight_prunable_ignored_dir(
             path.display()
         ));
     }
-    if !owner_write_execute(meta.permissions().mode()) {
+    if !directory_is_writable(path, &meta) {
         return Err(eyre!(
             "ignored directory {} is not writable for pruning",
             path.display()
@@ -5797,20 +5981,18 @@ fn remove_quarantined_ignored_path(
     Ok(())
 }
 
-fn apply_metadata_targets(actions: &[Action]) -> Vec<PathBuf> {
-    let mut targets = Vec::new();
-    for action in actions {
-        match action {
-            Action::Local(Change::Modified(_, new))
-            | Action::ResolvedLocal((_, _), Change::Modified(_, new)) => {
-                targets.push(new.path().clone())
-            }
-            Action::Local(Change::Removed(e))
-            | Action::ResolvedLocal((_, _), Change::Removed(e)) => targets.push(e.path().clone()),
-            _ => {}
-        }
-    }
-    targets
+fn apply_metadata_targets(actions: &[Action]) -> Vec<MetadataTarget> {
+    actions
+        .iter()
+        .filter_map(applied_change)
+        .filter(|change| !matches!(change, Change::Added(_)))
+        .map(|change| MetadataTarget {
+            path: change.path().clone(),
+            metadata_only: is_file_metadata_change(change)
+                || matches!(change, Change::Modified(old, new)
+                    if old.is_symlink() && new.is_symlink() && old.same_target(new)),
+        })
+        .collect()
 }
 
 fn preflight_source_reads_from_plan(base: &Path, source_reads: &[SourceRead]) -> Result<()> {
@@ -6391,17 +6573,7 @@ impl StagingState {
             })();
             match setup {
                 Ok(file) => return Ok(CloneOutput::Cloned(path, name, file)),
-                Err(error) => {
-                    if let Err(cleanup_error) = unlinkat(self.directory.as_raw_fd(), &name, 0) {
-                        return Err(error).wrap_err_with(|| {
-                            format!(
-                                "failed to initialize cloned file {}; additionally failed to remove it: {}",
-                                path.display(), cleanup_error
-                            )
-                        });
-                    }
-                    return Err(error);
-                }
+                Err(error) => return self.discard_unusable_clone(&name, &path, error),
             }
         }
 
@@ -6426,24 +6598,41 @@ impl StagingState {
                 })?;
                 Ok(CloneOutput::Unsupported)
             }
-            Err(error) => {
-                if let Err(cleanup_error) = unlinkat(self.directory.as_raw_fd(), &name, 0) {
-                    return Err(error).wrap_err_with(|| {
-                        format!(
-                            "failed to clone temporary file {}; additionally failed to remove it: {}",
-                            path.display(), cleanup_error
-                        )
-                    });
-                }
-                Err(error)
-                    .wrap_err_with(|| format!("failed to clone temporary file {}", path.display()))
-            }
+            Err(error) => self.discard_unusable_clone(&name, &path, error.into()),
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn clone_output(&self, _source: &fs::File) -> Result<CloneOutput> {
         Ok(CloneOutput::Unsupported)
+    }
+
+    /// A clone is only an optimization, so callers can copy instead, provided
+    /// that nothing unrecorded stays behind in the staging directory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn discard_unusable_clone(
+        &self,
+        name: &std::ffi::CStr,
+        path: &Path,
+        error: color_eyre::eyre::Report,
+    ) -> Result<CloneOutput> {
+        match unlinkat(self.directory.as_raw_fd(), name, 0) {
+            Ok(()) => {
+                log::debug!(
+                    "copying instead of cloning, because the clone {} is unusable: {:#}",
+                    path.display(),
+                    error
+                );
+                Ok(CloneOutput::Unsupported)
+            }
+            Err(cleanup_error) => Err(error).wrap_err_with(|| {
+                format!(
+                    "failed to initialize cloned file {}; additionally failed to remove it: {}",
+                    path.display(),
+                    cleanup_error
+                )
+            }),
+        }
     }
 }
 
@@ -6487,7 +6676,7 @@ fn normalize_macos_cloned_file(file: &fs::File, path: &Path) -> Result<()> {
     let retained_xattrs = macos_xattr_names(file, path)?.collect::<Vec<_>>();
     if retained_xattrs
         .iter()
-        .any(|name| name.as_slice() != b"com.apple.provenance")
+        .any(|name| is_removable_clone_xattr(name))
     {
         return Err(eyre!(
             "cloned output {} retained extended attributes {:?}",
@@ -6542,7 +6731,7 @@ fn macos_xattr_names(file: &fs::File, path: &Path) -> Result<std::vec::IntoIter<
 
 #[cfg(target_os = "macos")]
 fn remove_macos_xattrs(file: &fs::File, path: &Path) -> Result<()> {
-    for name in macos_xattr_names(file, path)? {
+    for name in macos_xattr_names(file, path)?.filter(|name| is_removable_clone_xattr(name)) {
         let name = std::ffi::CString::new(name)
             .map_err(|_| eyre!("cloned file attribute name contains an interior NUL byte"))?;
         cvt(unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr(), 0) }).wrap_err_with(
@@ -6586,18 +6775,31 @@ fn macos_acl_is_empty(file: &fs::File, path: &Path) -> Result<bool> {
     }
     let mut entry = std::ptr::null_mut();
     let get_result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    // Releasing the ACL can overwrite errno.
+    let get_error = io::Error::last_os_error();
     let free_result = cvt(unsafe { acl_free(acl) })
         .wrap_err_with(|| format!("failed to release cloned file ACL {}", path.display()));
-    let empty = match get_result {
-        0 => true,
-        1 => false,
-        _ => {
-            return Err(io::Error::last_os_error())
-                .wrap_err_with(|| format!("failed to read cloned file ACL {}", path.display()));
-        }
-    };
+    let empty = darwin_acl_is_empty(get_result, get_error)
+        .wrap_err_with(|| format!("failed to read cloned file ACL {}", path.display()))?;
     free_result?;
     Ok(empty)
+}
+
+/// Interpret Darwin's `acl_get_entry`, which unlike POSIX.1e drafts returns 0 when
+/// it finds an entry, and fails with `EINVAL` when there is none.
+#[cfg(any(target_os = "macos", test))]
+fn darwin_acl_is_empty(result: libc::c_int, error: io::Error) -> io::Result<bool> {
+    match result {
+        0 => Ok(false),
+        -1 if error.raw_os_error() == Some(libc::EINVAL) => Ok(true),
+        _ => Err(error),
+    }
+}
+
+/// The system attaches `com.apple.provenance` itself and refuses to remove it.
+#[cfg(any(target_os = "macos", test))]
+fn is_removable_clone_xattr(name: &[u8]) -> bool {
+    name != b"com.apple.provenance"
 }
 
 struct StagingArea {
@@ -6786,6 +6988,13 @@ impl Drop for StagingArea {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Destination, mode, mtime, and whether the output was still staged.
+    static PUBLICATION_SYNCS: std::cell::RefCell<Vec<(PathBuf, u32, i64, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct TempOutput {
     final_path: PathBuf,
     parent_path: PathBuf,
@@ -6814,7 +7023,14 @@ fn output_parent(path: &Path) -> &Path {
 impl TempOutput {
     fn new(final_path: PathBuf, staging: Arc<StagingState>) -> Result<Self> {
         let created = staging.create_output()?;
-        Self::from_created(final_path, staging, created)
+        Self::from_created(final_path, staging, created, false)
+    }
+
+    /// Create an output whose parent directory only comes into existence when a
+    /// file or symlink above it is replaced, just before publication.
+    fn new_below_replacement(final_path: PathBuf, staging: Arc<StagingState>) -> Result<Self> {
+        let created = staging.create_output()?;
+        Self::from_created(final_path, staging, created, true)
     }
 
     fn clone_from(
@@ -6831,13 +7047,14 @@ impl TempOutput {
             CloneOutput::Cloned(path, name, file) => (path, name, file),
             CloneOutput::Unsupported => return Ok(None),
         };
-        Self::from_created(final_path, staging, created).map(Some)
+        Self::from_created(final_path, staging, created, false).map(Some)
     }
 
     fn from_created(
         final_path: PathBuf,
         staging: Arc<StagingState>,
         (temp_path, output_name, file): (PathBuf, std::ffi::CString, fs::File),
+        below_replacement: bool,
     ) -> Result<Self> {
         let cleanup_staging = Arc::clone(&staging);
         let cleanup_name = output_name.clone();
@@ -6859,7 +7076,12 @@ impl TempOutput {
             cleanup_identity = Some(identity);
             let parent = output_parent(&final_path);
             let parent_path = parent.to_path_buf();
-            let parent_identity = match fs::symlink_metadata(parent) {
+            let parent_metadata = if below_replacement {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                fs::symlink_metadata(parent)
+            };
+            let parent_identity = match parent_metadata {
                 Ok(metadata) if metadata.is_dir() => Some(DirectoryIdentity {
                     dev: metadata.dev(),
                     ino: metadata.ino(),
@@ -6923,45 +7145,7 @@ impl TempOutput {
             .file
             .as_ref()
             .ok_or_else(|| eyre!("temporary output is closed"))?;
-        let meta = file.metadata().wrap_err_with(|| {
-            format!(
-                "failed to read temporary file metadata {}",
-                self.temp_path.display()
-            )
-        })?;
-        filetime::set_file_handle_times(
-            file,
-            Some(filetime::FileTime::from_unix_time(meta.atime(), 0)),
-            Some(filetime::FileTime::from_unix_time(entry.mtime(), 0)),
-        )
-        .wrap_err_with(|| {
-            format!(
-                "failed to set temporary file time {}",
-                self.temp_path.display()
-            )
-        })?;
-        file.set_permissions(fs::Permissions::from_mode(synced_mode(entry.mode())))
-            .wrap_err_with(|| {
-                format!(
-                    "failed to set temporary file permissions {}",
-                    self.temp_path.display()
-                )
-            })?;
-
-        let final_meta = file.metadata().wrap_err_with(|| {
-            format!(
-                "failed to verify temporary file metadata {}",
-                self.temp_path.display()
-            )
-        })?;
-        if synced_mode(final_meta.mode()) != synced_mode(entry.mode())
-            || final_meta.mtime() != entry.mtime()
-        {
-            return Err(eyre!(
-                "temporary file {} metadata did not match the requested mode and mtime",
-                self.temp_path.display()
-            ));
-        }
+        let final_meta = set_final_metadata(file, &self.temp_path, entry)?;
 
         let mut final_entry = entry.clone();
         final_entry.set_disk_identity(&final_meta);
@@ -7097,6 +7281,9 @@ impl TempOutput {
     ) -> Result<Entry> {
         self.reopen_and_verify_contents(&final_entry, "staged output")?;
         let final_entry = self.prepare_metadata(&final_entry)?;
+        // The output was sealed with a private mode, so its final metadata still
+        // has to become durable before a name can refer to it.
+        self.sync_all()?;
         self.prepare_publication_parent()?;
         verify_current_matches_entry(&self.final_path, expected, "rename target")?;
         self.with_publication_parent(|parent_directory| {
@@ -7153,6 +7340,9 @@ impl TempOutput {
     ) -> Result<Entry> {
         self.reopen_and_verify_contents(&final_entry, "staged output")?;
         let final_entry = self.prepare_metadata(&final_entry)?;
+        // The output was sealed with a private mode, so its final metadata still
+        // has to become durable before a name can refer to it.
+        self.sync_all()?;
         self.prepare_publication_parent()?;
         self.with_publication_parent(|parent_directory| {
             let token = durability
@@ -7309,18 +7499,14 @@ impl TempOutput {
         if self.file.is_some() {
             return self.verify_contents(entry, description);
         }
-        let mut file = openat_file(
-            self.staging.directory.as_raw_fd(),
-            &self.output_name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
-        )
-        .wrap_err_with(|| {
-            format!(
-                "failed to reopen temporary file {}",
-                self.temp_path.display()
-            )
-        })?;
+        let mut file =
+            open_without_atime_updates(self.staging.directory.as_raw_fd(), &self.output_name)
+                .wrap_err_with(|| {
+                    format!(
+                        "failed to reopen temporary file {}",
+                        self.temp_path.display()
+                    )
+                })?;
         let metadata = file.metadata().wrap_err_with(|| {
             format!(
                 "failed to inspect reopened temporary file {}",
@@ -7341,8 +7527,22 @@ impl TempOutput {
         Ok(())
     }
 
-    #[cfg(test)]
     fn sync_all(&self) -> Result<()> {
+        #[cfg(test)]
+        PUBLICATION_SYNCS.with(|syncs| {
+            let metadata = self.file.as_ref().unwrap().metadata().unwrap();
+            syncs.borrow_mut().push((
+                self.final_path.clone(),
+                metadata.mode() & 0o7777,
+                metadata.mtime(),
+                self.verify_at_identity(
+                    &self.staging.directory,
+                    &self.output_name,
+                    &self.temp_path,
+                )
+                .is_ok(),
+            ));
+        });
         self.file
             .as_ref()
             .ok_or_else(|| eyre!("temporary output is closed"))?
@@ -7383,6 +7583,65 @@ impl TempOutput {
             (Ok(_), Err(error)) => Err(error),
         }
     }
+}
+
+/// Open a file so that hashing it does not modify its inode, which would then have to
+/// be written once more when it is synced.
+fn open_without_atime_updates(directory: RawFd, name: &std::ffi::CStr) -> io::Result<fs::File> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    match openat_file(directory, name, flags | libc::O_NOATIME, 0) {
+        // Some filesystems report a different owner, or do not support the flag.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::EINVAL | libc::EOPNOTSUPP)
+            ) => {}
+        result => return result,
+    }
+    openat_file(directory, name, flags, 0)
+}
+
+/// Give a staged output the mode and mtime it is published with.
+fn set_final_metadata(file: &fs::File, path: &Path, entry: &Entry) -> Result<fs::Metadata> {
+    let meta = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to read temporary file metadata {}", path.display()))?;
+    // Leaving finished metadata alone keeps an output durable that already is.
+    if meta.mode() & 0o7777 == synced_mode(entry.mode())
+        && (meta.mtime(), meta.mtime_nsec()) == (entry.mtime(), 0)
+    {
+        return Ok(meta);
+    }
+    filetime::set_file_handle_times(
+        file,
+        Some(filetime::FileTime::from_unix_time(meta.atime(), 0)),
+        Some(filetime::FileTime::from_unix_time(entry.mtime(), 0)),
+    )
+    .wrap_err_with(|| format!("failed to set temporary file time {}", path.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(synced_mode(entry.mode())))
+        .wrap_err_with(|| {
+            format!(
+                "failed to set temporary file permissions {}",
+                path.display()
+            )
+        })?;
+
+    let final_meta = file.metadata().wrap_err_with(|| {
+        format!(
+            "failed to verify temporary file metadata {}",
+            path.display()
+        )
+    })?;
+    if synced_mode(final_meta.mode()) != synced_mode(entry.mode())
+        || final_meta.mtime() != entry.mtime()
+    {
+        return Err(eyre!(
+            "temporary file {} metadata did not match the requested mode and mtime",
+            path.display()
+        ));
+    }
+    Ok(final_meta)
 }
 
 fn restore_parent_guard(parent_guard: Option<WritableDirGuard>) -> Result<()> {
@@ -7944,13 +8203,6 @@ fn fstatat_nofollow(directory: RawFd, name: &std::ffi::CStr) -> io::Result<libc:
     Ok(unsafe { stat.assume_init() })
 }
 
-fn stat_atime_timespec(stat: &libc::stat) -> libc::timespec {
-    libc::timespec {
-        tv_sec: stat.st_atime,
-        tv_nsec: stat.st_atime_nsec,
-    }
-}
-
 fn stat_mtime_timespec(stat: &libc::stat) -> libc::timespec {
     libc::timespec {
         tv_sec: stat.st_mtime,
@@ -8245,7 +8497,7 @@ impl WritableDirGuard {
             }
         }
         let original_mode = path_meta.permissions().mode();
-        if owner_write_execute(original_mode) {
+        if directory_is_writable(path, &path_meta) {
             let directory = open_directory_for_access(path)?;
             verify_path_identity(path, &directory, "output parent directory")?;
             if let Some(expected) = expected {
@@ -8325,7 +8577,7 @@ impl WritableDirGuard {
             )
         })?;
         let original_mode = metadata.permissions().mode() & 0o7777;
-        if owner_write_execute(original_mode) {
+        if directory_is_writable(path, &metadata) {
             return Ok(None);
         }
         let guard_directory = directory.try_clone().wrap_err_with(|| {
@@ -8793,6 +9045,13 @@ impl ApplyRecorder {
     }
 }
 
+/// Run `mutation`, which adds or removes `path`, with its parent made writable.
+fn with_writable_parent(path: &Path, mutation: impl FnOnce() -> io::Result<()>) -> Result<()> {
+    let (_, parent_guard) = WritableDirGuard::new(output_parent(path))?;
+    mutation()?;
+    restore_parent_guard(parent_guard)
+}
+
 fn ensure_parent_directory(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         let mut missing = Vec::new();
@@ -8858,9 +9117,7 @@ fn create_private_directory_staged(
 }
 
 fn create_private_directory(path: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
+    with_writable_parent(path, || fs::DirBuilder::new().mode(0o700).create(path))
         .wrap_err_with(|| format!("failed to create directory {}", path.display()))?;
     normalize_private_directory(path)
 }
@@ -8901,7 +9158,7 @@ fn update_meta_staged(
     ledger: &mut MutationDurabilityLedger,
 ) -> Result<Entry> {
     if entry.is_symlink() {
-        let token = ledger.prepare_parent(path)?;
+        let token = ledger.prepare_metadata_parent(path)?;
         let updated = ledger.symlink_times_staged(token, entry.mtime())?;
         let mut result = entry.clone();
         result.set_disk_identity(&updated);
@@ -9164,7 +9421,10 @@ pub struct DetailApplier {
     // Drop pending outputs before removing their shared staging directory.
     staging: Option<StagingArea>,
     staging_space_monitor: Option<StagingSpaceMonitor>,
+    /// The hard-linked files that the staging waves have space for, if known.
+    planned_hard_links: Option<HashSet<PathBuf>>,
     failed: Option<String>,
+    replaced_destination_paths: HashSet<PathBuf>,
 }
 
 pub struct PreparedApply {
@@ -9378,6 +9638,7 @@ impl DetailApplier {
         scan_policy: Option<ScanPolicy>,
         apply_options: ApplyOptions,
         staging_policy: StagingPolicy,
+        planned_hard_links: Option<HashSet<PathBuf>>,
     ) -> Self {
         let mut applier = Self::new_with_attempt_and_policy(
             base.clone(),
@@ -9393,6 +9654,7 @@ impl DetailApplier {
             policy: staging_policy,
             state: Arc::new(Mutex::new(StagingSpaceMonitorState::default())),
         });
+        applier.planned_hard_links = planned_hard_links;
         applier
     }
 
@@ -9409,6 +9671,7 @@ impl DetailApplier {
         let mut local_results = Vec::with_capacity(actions.len());
         local_results.resize_with(actions.len(), || None);
         DetailApplier {
+            replaced_destination_paths: replaced_destination_paths(&actions),
             base,
             actions,
             all_old,
@@ -9422,6 +9685,7 @@ impl DetailApplier {
             state: None,
             staging: None,
             staging_space_monitor: None,
+            planned_hard_links: None,
             output_batch: FilePublicationBatch::new(),
             prepared_outputs,
             preparing_marker: None,
@@ -9663,7 +9927,46 @@ impl DetailApplier {
                     self.action_index
                 ));
             }
+            self.prepare_unshared_metadata_output(self.action_index)?;
             self.action_index += 1;
+        }
+        Ok(())
+    }
+
+    /// Changing the metadata of a hard-linked file in place would also change its
+    /// other names, which may be excluded from this sync or have changes of their
+    /// own. Stage a private copy to replace just the one name instead.
+    fn prepare_unshared_metadata_output(&mut self, action_index: usize) -> Result<()> {
+        let (old, new) = match applied_change(&self.actions[action_index]) {
+            Some(change @ Change::Modified(old, new)) if is_file_metadata_change(change) => {
+                (old.clone(), new.clone())
+            }
+            _ => return Ok(()),
+        };
+        let filename = safe_join(&self.base, new.path())?;
+        if !is_hard_linked_file(&filename)? {
+            return Ok(());
+        }
+        if self
+            .planned_hard_links
+            .as_ref()
+            .is_some_and(|planned| !planned.contains(new.path()))
+        {
+            return Err(eyre!(
+                "{} gained another hard link after staging space was planned; rerun the sync",
+                filename.display()
+            ));
+        }
+        self.flush_before_output(new.size())?;
+        let mut source = open_metadata_source(&filename)?;
+        let (mut output, clone_backed) = self.new_diff_output(filename.clone(), &source)?;
+        let monitor = self.staging_space_monitor.as_ref();
+        copy_unshared_output(&mut source, &mut output, clone_backed, &new, |bytes| {
+            monitor.map_or(Ok(()), |monitor| monitor.check(&filename, bytes))
+        })?;
+        let prepared = output.prepare(&new, OutputPublication::Replace { expected: old })?;
+        if self.output_batch.push(action_index, prepared) {
+            self.seal_outputs()?;
         }
         Ok(())
     }
@@ -9767,15 +10070,20 @@ impl DetailApplier {
                             return Err(eyre!("missing file detail for {}", e2.path().display()));
                         }
                         verify_current_matches_entry(&filename, e1, "replace target")?;
-                        let token = durability.prepare_parent(&filename)?;
-                        durability.unlink_staged(token, 0)?;
-                        self.recorder
-                            .record_committed_step("remove-symlink", e1.path())?;
-                        if let Some(p) = e2.target() {
+                        let update_in_place = can_update_symlink_in_place(&filename, e1, e2)?;
+                        if !update_in_place {
                             let token = durability.prepare_parent(&filename)?;
-                            durability.symlink_staged(token, p)?;
+                            durability.unlink_staged(token, 0)?;
                             self.recorder
-                                .record_committed_step("create-symlink", e2.path())?;
+                                .record_committed_step("remove-symlink", e1.path())?;
+                        }
+                        if let Some(p) = e2.target() {
+                            if !update_in_place {
+                                let token = durability.prepare_parent(&filename)?;
+                                durability.symlink_staged(token, p)?;
+                                self.recorder
+                                    .record_committed_step("create-symlink", e2.path())?;
+                            }
                             let result = update_meta_staged(&filename, e2, durability)?;
                             assign_local_result(
                                 &self.actions,
@@ -9792,9 +10100,7 @@ impl DetailApplier {
                         }
                     } else if e1.is_dir() {
                         if e2.is_file() {
-                            return Err(eyre!(
-                                "streaming directory-to-file changes is not supported"
-                            ));
+                            return Err(eyre!("missing file detail for {}", e2.path().display()));
                         }
                     } else {
                         return Err(eyre!("unsupported old entry for {}", e1.path().display()));
@@ -9885,13 +10191,19 @@ impl DetailApplier {
             monitor.check(&final_path, 0)?;
         }
         self.ensure_staging()?;
-        let output = TempOutput::new(
-            final_path,
-            self.staging
-                .as_ref()
-                .expect("staging area is initialized")
-                .shared(),
-        )?;
+        let staging = self
+            .staging
+            .as_ref()
+            .expect("staging area is initialized")
+            .shared();
+        let below_replacement = final_path
+            .strip_prefix(&self.base)
+            .is_ok_and(|path| is_below_any(path, &self.replaced_destination_paths));
+        let output = if below_replacement {
+            TempOutput::new_below_replacement(final_path, staging)?
+        } else {
+            TempOutput::new(final_path, staging)?
+        };
         self.record_new_output(&output)?;
         Ok(output)
     }
@@ -10032,17 +10344,17 @@ impl DetailApplier {
         plan: &CommitPlan,
         durability: &mut MutationDurabilityLedger,
     ) -> Result<()> {
-        for (action_index, action) in self.actions.iter().enumerate().rev() {
-            match action {
+        for action_index in (0..self.actions.len()).rev() {
+            match &self.actions[action_index] {
                 Action::Local(change) | Action::ResolvedLocal((_, _), change) => {
                     if !change.is_dir() {
                         continue;
                     }
                     // Retire old directories only after every descendant has
-                    // been processed, before publishing a replacement symlink.
+                    // been processed, before publishing a replacement.
                     let removed_directory = match change {
                         Change::Removed(e) => Some(e),
-                        Change::Modified(old, new) if old.is_dir() && new.is_symlink() => Some(old),
+                        Change::Modified(old, new) if old.is_dir() && !new.is_dir() => Some(old),
                         _ => None,
                     };
                     if let Some(e) = removed_directory {
@@ -10067,6 +10379,11 @@ impl DetailApplier {
                         self.recorder
                             .record_committed_step("remove-dir", e.path())?;
                     }
+                    if is_directory_to_file(change) {
+                        // This also records the action.
+                        self.publish_prepared_output(action_index, durability)?;
+                        continue;
+                    }
                     match change {
                         Change::Removed(_) => {}
                         Change::Added(e) => {
@@ -10085,7 +10402,7 @@ impl DetailApplier {
                             let dirname = safe_join(&self.base, e2.path())?;
                             if e1.is_dir() && !e2.is_dir() {
                                 let target = e2.target().as_ref().ok_or_else(|| {
-                                    eyre!("streaming directory-to-file changes is not supported")
+                                    eyre!("unsupported new entry for {}", e2.path().display())
                                 })?;
                                 let token = durability.prepare_parent(&dirname)?;
                                 durability.symlink_staged(token, target)?;
@@ -10106,7 +10423,8 @@ impl DetailApplier {
                                 .record_committed_step("update-metadata", e2.path())?;
                         }
                     }
-                    self.recorder.record_committed_action(action)?;
+                    self.recorder
+                        .record_committed_action(&self.actions[action_index])?;
                 }
                 _ => {}
             }
@@ -10241,6 +10559,32 @@ impl PreparedOutputValidator for FilePreparedOutputValidator {
     }
 }
 
+/// Makes final metadata durable for many outputs at once, because publication syncs
+/// them one by one. That later sync then has nothing left to write.
+struct FinalMetadataSyncer;
+
+impl PreparedOutputValidator for FinalMetadataSyncer {
+    fn validate(
+        &self,
+        _action_index: usize,
+        output: &PreparedOutput,
+    ) -> Result<StagedOutputFingerprint> {
+        let entry = &output.final_entry;
+        let (file, mut metadata) = output.output.reopen_prepared(entry)?;
+        // Publication has to be able to open the output for reading once more.
+        if entry.mode() & 0o400 != 0 {
+            metadata = set_final_metadata(&file, &output.output.temp_path, entry)?;
+            file.sync_all().wrap_err_with(|| {
+                format!(
+                    "failed to sync temporary file {}",
+                    output.output.temp_path.display()
+                )
+            })?;
+        }
+        Ok(StagedOutputFingerprint::from_metadata(&metadata))
+    }
+}
+
 fn validation_worker_limit() -> usize {
     let available = thread::available_parallelism()
         .map(usize::from)
@@ -10275,6 +10619,11 @@ fn validation_worker_limit_from(
         .min(MAX_VALIDATION_WORKERS)
         .min(fd_limit.max(1))
         .max(1)
+}
+
+/// Every worker keeps the output it syncs open.
+fn final_metadata_worker_limit(sync_workers: usize, fd_limit: usize) -> usize {
+    sync_workers.min(fd_limit).max(1)
 }
 
 fn validation_fd_limit() -> usize {
@@ -10432,13 +10781,19 @@ impl PreparedApply {
     }
 
     fn validate_commit_targets_and_capacity(&self) -> Result<()> {
-        for action in &self.inner.actions {
-            let change = match action {
-                Action::Local(change) | Action::ResolvedLocal((_, _), change) => change,
-                _ => continue,
+        for (action, output) in self.inner.actions.iter().zip(&self.inner.prepared_outputs) {
+            let Some(change) = applied_change(action) else {
+                continue;
             };
             let path = safe_join(&self.inner.base, change.path())?;
+            if is_file_metadata_change(change) && output.is_none() {
+                refuse_new_hard_link(&path)?;
+            }
             match change {
+                // Nothing can exist below a file. Looking below a symlink would
+                // leave the sync root. The replaced object itself is verified.
+                Change::Added(entry)
+                    if is_below_any(entry.path(), &self.plan.replaced_destination_paths) => {}
                 Change::Added(_) => match path.symlink_metadata() {
                     Ok(_) => {
                         return Err(eyre!(
@@ -10517,6 +10872,17 @@ impl PreparedApply {
         profile.revalidation_us = duration_us(started.elapsed());
 
         let started = Instant::now();
+        validate_prepared_outputs(
+            &self.inner.prepared_outputs,
+            final_metadata_worker_limit(
+                self.inner.output_batch.config.workers,
+                validation_fd_limit(),
+            ),
+            &FinalMetadataSyncer,
+        )?;
+        let final_metadata_us = duration_us(started.elapsed());
+
+        let started = Instant::now();
         if let (Some(state_path), Some(attempt_id)) = (
             self.inner.attempt_state.as_deref(),
             self.inner.attempt_id.as_deref(),
@@ -10540,7 +10906,9 @@ impl PreparedApply {
         let started = Instant::now();
         self.inner.action_index = 0;
         for action_index in 0..self.inner.actions.len() {
-            if self.inner.prepared_outputs[action_index].is_some() {
+            if applied_change(&self.inner.actions[action_index]).is_some_and(is_directory_to_file) {
+                // The directory still has contents. The second pass replaces it.
+            } else if self.inner.prepared_outputs[action_index].is_some() {
                 self.inner
                     .publish_prepared_output(action_index, &mut durability)?;
             } else {
@@ -10549,7 +10917,8 @@ impl PreparedApply {
             }
             self.inner.action_index = action_index + 1;
         }
-        profile.forward_apply_publication_us = duration_us(started.elapsed());
+        profile.forward_apply_publication_us =
+            final_metadata_us.saturating_add(duration_us(started.elapsed()));
 
         let started = Instant::now();
         self.inner
@@ -10676,12 +11045,99 @@ fn change_output_entry(change: &Change) -> Result<&Entry> {
     Ok(entry)
 }
 
+/// The entry that a published file atomically replaces. A directory cannot be
+/// replaced that way; it is removed first.
 fn replacement_old_entry(action: &Action) -> Option<&Entry> {
-    match action {
-        Action::Local(Change::Modified(e, _))
-        | Action::ResolvedLocal((_, _), Change::Modified(e, _)) => Some(e),
+    match applied_change(action) {
+        Some(Change::Modified(old, _)) if !old.is_dir() => Some(old),
         _ => None,
     }
+}
+
+fn is_file_metadata_change(change: &Change) -> bool {
+    matches!(change, Change::Modified(old, new)
+        if old.is_file() && new.is_file() && old.same_contents(new))
+}
+
+fn is_hard_linked_file(path: &Path) -> Result<bool> {
+    let metadata = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
+    Ok(metadata.is_file() && metadata.nlink() > 1)
+}
+
+fn refuse_new_hard_link(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
+    refuse_hard_link(&metadata, path)
+}
+
+fn refuse_hard_link(metadata: &fs::Metadata, path: &Path) -> Result<()> {
+    if !metadata.is_dir() && metadata.nlink() > 1 {
+        return Err(new_hard_link_error(path));
+    }
+    Ok(())
+}
+
+fn new_hard_link_error(path: &Path) -> color_eyre::eyre::Report {
+    eyre!(
+        "metadata target {} gained another hard link during the sync",
+        path.display()
+    )
+}
+
+/// Whether only the metadata of a symlink changes. Other names of a hard-linked
+/// symlink must keep theirs, so it has to be recreated.
+fn can_update_symlink_in_place(path: &Path, old: &Entry, new: &Entry) -> Result<bool> {
+    if !new.is_symlink() || !old.same_target(new) {
+        return Ok(false);
+    }
+    let metadata = fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
+    Ok(metadata.nlink() == 1)
+}
+
+fn open_metadata_source(path: &Path) -> Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .wrap_err_with(|| format!("failed to open hard-linked file {}", path.display()))
+}
+
+/// Fill `output` with the contents of `source`, unless it already is a clone, and
+/// check that they are the ones `entry` describes.
+fn copy_unshared_output(
+    source: &mut fs::File,
+    output: &mut TempOutput,
+    clone_backed: bool,
+    entry: &Entry,
+    mut reserve: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let mut verifier = StreamedOutputVerifier::new(entry);
+    let file = output
+        .file
+        .as_mut()
+        .ok_or_else(|| eyre!("temporary output is closed"))?;
+    if clone_backed {
+        file.seek(SeekFrom::Start(0))?;
+        hash_file_range(file, &mut verifier, u64::MAX)?;
+    } else {
+        let mut remaining = entry.size();
+        while remaining > 0 {
+            let chunk = remaining.min(COPY_BUFFER_BYTES as u64);
+            reserve(chunk)?;
+            if copy_and_hash(source, file, &mut verifier, chunk)? < chunk {
+                break;
+            }
+            remaining -= chunk;
+        }
+    }
+    verifier.verify(entry).wrap_err_with(|| {
+        format!(
+            "failed to copy hard-linked file {}",
+            output.final_path.display()
+        )
+    })
 }
 
 fn next_detail<'a, I>(details_iter: &mut I, path: &Path) -> Result<&'a ChangeDetails>
@@ -10893,9 +11349,10 @@ fn apply_detailed_changes_with_output_batch(
                         log::debug!("Removing {:?}", filename);
                         if !e.is_dir() {
                             verify_current_matches_entry(&filename, e, "remove target")?;
-                            fs::remove_file(&filename).wrap_err_with(|| {
-                                format!("failed to remove file {}", filename.display())
-                            })?;
+                            with_writable_parent(&filename, || fs::remove_file(&filename))
+                                .wrap_err_with(|| {
+                                    format!("failed to remove file {}", filename.display())
+                                })?;
                             record_committed_step(attempt_state, "remove-file", e.path())?;
                         } // else: removing directory;
                           //   must happen after all the files have been removed, which will happen
@@ -10906,7 +11363,10 @@ fn apply_detailed_changes_with_output_batch(
                         let filename = safe_join(base, e.path())?;
                         ensure_parent_directory(&filename)?;
                         if let Some(p) = e.target() {
-                            std::os::unix::fs::symlink(p, &filename).wrap_err_with(|| {
+                            with_writable_parent(&filename, || {
+                                std::os::unix::fs::symlink(p, &filename)
+                            })
+                            .wrap_err_with(|| {
                                 format!(
                                     "failed to create symlink {} -> {}",
                                     filename.display(),
@@ -10983,10 +11443,43 @@ fn apply_detailed_changes_with_output_batch(
                                         ))
                                         }
                                     }
+                                } else if is_hard_linked_file(&filename)? {
+                                    if output_batch.should_flush_before(e2.size()) {
+                                        output_batch.flush(
+                                            actions,
+                                            &mut recorder,
+                                            &mut new_entries,
+                                        )?;
+                                    }
+                                    let mut source = open_metadata_source(&filename)?;
+                                    let mut output = fallback_output(
+                                        &mut staging,
+                                        filename.clone(),
+                                        &mut recorder,
+                                    )?;
+                                    copy_unshared_output(
+                                        &mut source,
+                                        &mut output,
+                                        false,
+                                        e2,
+                                        |_| Ok(()),
+                                    )?;
+                                    let prepared = output.prepare(
+                                        e2,
+                                        OutputPublication::Replace {
+                                            expected: e1.clone(),
+                                        },
+                                    )?;
+                                    queued_file_output = true;
+                                    if output_batch.push(action_index, prepared) {
+                                        output_batch.flush(
+                                            actions,
+                                            &mut recorder,
+                                            &mut new_entries,
+                                        )?;
+                                    }
                                 } else {
                                     verify_current_matches_entry(&filename, e1, "metadata target")?;
-                                }
-                                if e1.same_contents(e2) {
                                     new_entries.push(update_meta(&filename, e2)?);
                                 }
                                 if !queued_file_output {
@@ -11000,20 +11493,22 @@ fn apply_detailed_changes_with_output_batch(
                                 // e2 not a file
                                 // remove the file
                                 verify_current_matches_entry(&filename, e1, "replace target")?;
-                                fs::remove_file(&filename).wrap_err_with(|| {
-                                    format!("failed to remove file {}", filename.display())
-                                })?;
+                                with_writable_parent(&filename, || fs::remove_file(&filename))
+                                    .wrap_err_with(|| {
+                                        format!("failed to remove file {}", filename.display())
+                                    })?;
                                 record_committed_step(attempt_state, "remove-file", e1.path())?;
                                 if let Some(p) = e2.target() {
-                                    std::os::unix::fs::symlink(p, &filename).wrap_err_with(
-                                        || {
-                                            format!(
-                                                "failed to create symlink {} -> {}",
-                                                filename.display(),
-                                                p.display()
-                                            )
-                                        },
-                                    )?;
+                                    with_writable_parent(&filename, || {
+                                        std::os::unix::fs::symlink(p, &filename)
+                                    })
+                                    .wrap_err_with(|| {
+                                        format!(
+                                            "failed to create symlink {} -> {}",
+                                            filename.display(),
+                                            p.display()
+                                        )
+                                    })?;
                                     record_committed_step(
                                         attempt_state,
                                         "create-symlink",
@@ -11036,12 +11531,15 @@ fn apply_detailed_changes_with_output_batch(
                                 }
                             }
                         } else if e1.is_symlink() {
-                            // remove the symlink
                             verify_current_matches_entry(&filename, e1, "replace target")?;
-                            fs::remove_file(&filename).wrap_err_with(|| {
-                                format!("failed to remove file {}", filename.display())
-                            })?;
-                            record_committed_step(attempt_state, "remove-symlink", e1.path())?;
+                            let update_in_place = can_update_symlink_in_place(&filename, e1, e2)?;
+                            if !update_in_place {
+                                with_writable_parent(&filename, || fs::remove_file(&filename))
+                                    .wrap_err_with(|| {
+                                        format!("failed to remove file {}", filename.display())
+                                    })?;
+                                record_committed_step(attempt_state, "remove-symlink", e1.path())?;
+                            }
                             if e2.is_file() {
                                 let detail = next_detail(&mut details_iter, e2.path())?;
                                 if output_batch.should_flush_before(e2.size()) {
@@ -11061,14 +11559,23 @@ fn apply_detailed_changes_with_output_batch(
                                     output_batch.flush(actions, &mut recorder, &mut new_entries)?;
                                 }
                             } else if let Some(p) = e2.target() {
-                                std::os::unix::fs::symlink(p, &filename).wrap_err_with(|| {
-                                    format!(
-                                        "failed to create symlink {} -> {}",
-                                        filename.display(),
-                                        p.display()
-                                    )
-                                })?;
-                                record_committed_step(attempt_state, "create-symlink", e2.path())?;
+                                if !update_in_place {
+                                    with_writable_parent(&filename, || {
+                                        std::os::unix::fs::symlink(p, &filename)
+                                    })
+                                    .wrap_err_with(|| {
+                                        format!(
+                                            "failed to create symlink {} -> {}",
+                                            filename.display(),
+                                            p.display()
+                                        )
+                                    })?;
+                                    record_committed_step(
+                                        attempt_state,
+                                        "create-symlink",
+                                        e2.path(),
+                                    )?;
+                                }
                                 new_entries.push(update_meta(&filename, e2)?);
                                 record_committed_step(attempt_state, "update-metadata", e2.path())?;
                             } else if e2.is_dir() {
@@ -11141,9 +11648,9 @@ fn apply_detailed_changes_with_output_batch(
                             attempt_state,
                             None,
                         )?;
-                        fs::remove_dir(&dirname).wrap_err_with(|| {
-                            format!("failed to remove directory {}", dirname.display())
-                        })?;
+                        with_writable_parent(&dirname, || fs::remove_dir(&dirname)).wrap_err_with(
+                            || format!("failed to remove directory {}", dirname.display()),
+                        )?;
                         record_committed_step(attempt_state, "remove-dir", e.path())?;
                     }
                     Change::Added(e) => {
@@ -11164,12 +11671,16 @@ fn apply_detailed_changes_with_output_batch(
                                 attempt_state,
                                 None,
                             )?;
-                            fs::remove_dir(&dirname).wrap_err_with(|| {
-                                format!("failed to remove directory {}", dirname.display())
-                            })?;
+                            with_writable_parent(&dirname, || fs::remove_dir(&dirname))
+                                .wrap_err_with(|| {
+                                    format!("failed to remove directory {}", dirname.display())
+                                })?;
                             record_committed_step(attempt_state, "remove-dir", e1.path())?;
                             if let Some(p) = e2.target() {
-                                std::os::unix::fs::symlink(p, &dirname).wrap_err_with(|| {
+                                with_writable_parent(&dirname, || {
+                                    std::os::unix::fs::symlink(p, &dirname)
+                                })
+                                .wrap_err_with(|| {
                                     format!(
                                         "failed to create symlink {} -> {}",
                                         dirname.display(),
@@ -11550,6 +12061,42 @@ fn update_file_with_diff(
     Ok(())
 }
 
+/// Set only the modification time of the symlink `name` in `directory`.
+fn set_symlink_mtime_at(
+    directory: RawFd,
+    name: &std::ffi::CStr,
+    mtime: i64,
+    path: &Path,
+) -> Result<()> {
+    let mtime = libc::time_t::try_from(mtime).map_err(|_| {
+        eyre!(
+            "symlink mtime {} is out of range for {}",
+            mtime,
+            path.display()
+        )
+    })?;
+    let times = [
+        // Merely reading the target can change atime, so never write it back.
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: mtime,
+            tv_nsec: 0,
+        },
+    ];
+    cvt(unsafe {
+        libc::utimensat(
+            directory,
+            name.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })
+    .wrap_err_with(|| format!("failed to set time for {}", path.display()))
+}
+
 fn update_meta(path: &PathBuf, e: &Entry) -> Result<Entry> {
     update_meta_with_hook(path, e, || Ok(()))
 }
@@ -11559,15 +12106,11 @@ fn update_meta_with_hook(
     e: &Entry,
     after_update: impl FnOnce() -> Result<()>,
 ) -> Result<Entry> {
-    let meta = fs::symlink_metadata(path)
-        .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
     if e.is_symlink() {
-        filetime::set_symlink_file_times(
-            path,
-            filetime::FileTime::from_unix_time(meta.atime(), 0),
-            filetime::FileTime::from_unix_time(e.mtime(), 0),
-        )
-        .wrap_err_with(|| format!("failed to set time for {}", path.display()))?;
+        refuse_new_hard_link(path)?;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| eyre!("path {} contains a NUL byte", path.display()))?;
+        set_symlink_mtime_at(libc::AT_FDCWD, &name, e.mtime(), path)?;
     } else {
         let desired_mode = synced_mode(e.mode());
         let file = match open_metadata_target(path, e.is_dir()) {
@@ -11576,6 +12119,7 @@ fn update_meta_with_hook(
                 if error.kind() == io::ErrorKind::PermissionDenied
                     && desired_mode & if e.is_dir() { 0o400 } else { 0o600 } != 0 =>
             {
+                refuse_new_hard_link(path)?;
                 fs::set_permissions(path, fs::Permissions::from_mode(desired_mode)).wrap_err_with(
                     || format!("failed to set permissions for {}", path.display()),
                 )?;
@@ -11589,11 +12133,16 @@ fn update_meta_with_hook(
                 });
             }
         };
+        // Another name may have been added while the caller checked the contents.
+        let metadata = file
+            .metadata()
+            .wrap_err_with(|| format!("failed to read metadata for {}", path.display()))?;
+        refuse_hard_link(&metadata, path)?;
         file.set_permissions(fs::Permissions::from_mode(desired_mode))
             .wrap_err_with(|| format!("failed to set permissions for {}", path.display()))?;
         filetime::set_file_handle_times(
             &file,
-            Some(filetime::FileTime::from_unix_time(meta.atime(), 0)),
+            None,
             Some(filetime::FileTime::from_unix_time(e.mtime(), 0)),
         )
         .wrap_err_with(|| format!("failed to set time for {}", path.display()))?;
@@ -11879,6 +12428,20 @@ mod tests {
         ))
     }
 
+    /// Plan without any hard-linked files.
+    fn plan_staging_waves(
+        actions: &[Action],
+        local_budget: StagingBudget,
+        remote_budget: StagingBudget,
+    ) -> Result<StagingWavePlan> {
+        super::plan_staging_waves(
+            actions,
+            HardLinkedTargets::default(),
+            local_budget,
+            remote_budget,
+        )
+    }
+
     fn removed_file(path: &str, size: u64) -> Action {
         Action::Local(Change::Removed(Entry::test_file_with_size(
             PathBuf::from(path),
@@ -12161,12 +12724,11 @@ mod tests {
                 Entry::test_file(PathBuf::from("a"), 2),
             ),
         );
-        assert!(plan_staging_waves(
-            &[replacement],
-            staging_budget(10, 10),
-            staging_budget(10, 10),
-        )
-        .is_err());
+        let actions = vec![replacement, removed_file("a/child", 0), local_file("z", 2)];
+        let plan =
+            plan_staging_waves(&actions, staging_budget(1, 10), staging_budget(1, 10)).unwrap();
+        assert_eq!(plan.waves[0].action_indices, vec![0, 1]);
+        assert_eq!(plan.local_staged_regular_outputs, 1);
     }
 
     #[test]
@@ -12286,12 +12848,44 @@ mod tests {
             ),
             Change::Added(Entry::test_file(PathBuf::from("a"), 2)),
         );
-        assert!(plan_staging_waves(
+        let plan = plan_staging_waves(
             &[directory_to_file],
             staging_budget(10, 10),
             staging_budget(10, 10),
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(plan.remote_staged_regular_outputs, 1);
+    }
+
+    #[test]
+    fn staging_waves_group_directory_to_file_replacements_with_descendants() {
+        let replaced = || {
+            Change::Modified(
+                Entry::test_dir(PathBuf::from("a")),
+                Entry::test_file_with_size(PathBuf::from("a"), 11, 8),
+            )
+        };
+        let removed = || Change::Removed(Entry::test_file(PathBuf::from("a/child"), 1));
+        for (replacement, child, outputs) in [
+            (Action::Local(replaced()), Action::Local(removed()), 1),
+            (
+                Action::Identical(replaced(), replaced()),
+                Action::Identical(removed(), removed()),
+                0,
+            ),
+        ] {
+            let actions = vec![replacement, child, local_file("b", 1)];
+            let plan =
+                plan_staging_waves(&actions, staging_budget(1, 20), staging_budget(1, 20)).unwrap();
+            let group = plan
+                .waves
+                .iter()
+                .find(|wave| wave.action_indices.contains(&0))
+                .unwrap();
+            assert!(group.action_indices.contains(&1));
+            assert_eq!(plan.local_staged_regular_outputs, outputs + 1);
+            assert_eq!(group.local_exceeds_budget, outputs == 1);
+        }
     }
 
     #[test]
@@ -12723,11 +13317,7 @@ mod tests {
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
         let entry = Entry::test_symlink(PathBuf::from("link"), PathBuf::from("elsewhere"));
         let error = update_meta_staged(&link, &entry, &mut ledger).unwrap_err();
-        assert!(
-            error.to_string().contains("exact timestamps"),
-            "{:#}",
-            error
-        );
+        assert!(error.to_string().contains("requested mtime"), "{:#}", error);
     }
 
     /// Record an entry in a snapshot saved long after it was applied, then scan.
@@ -13254,7 +13844,7 @@ mod tests {
             let saved = saved.clone();
             let replacement = replacement.clone();
             Arc::new(move |mutation_path| {
-                if mutation_path == path && calls.fetch_add(1, AtomicOrdering::SeqCst) == 2 {
+                if mutation_path == path && calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
                     fs::rename(&path, &saved)?;
                     fs::rename(&replacement, &path)?;
                 }
@@ -13266,7 +13856,7 @@ mod tests {
         let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
 
         assert!(error.to_string().contains("changed identity"));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(
             parse_staged_apply_attempt(&marker).unwrap().phase,
             ApplyAttemptPhase::Committing
@@ -13278,7 +13868,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_symlink_metadata_preserves_nonzero_atime_nanoseconds() {
+    fn symlink_metadata_preserves_nonzero_atime_nanoseconds() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("parent");
         fs::create_dir(&parent).unwrap();
@@ -13300,16 +13890,88 @@ mod tests {
             0o120777,
             888,
         );
+        let check = || {
+            let after = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(after.atime(), before.atime());
+            assert_eq!(after.atime_nsec(), before.atime_nsec());
+            assert_eq!(after.mtime(), 888);
+            assert_eq!(after.mtime_nsec(), 0);
+        };
+
+        update_meta(&path, &entry).unwrap();
+        check();
+        filetime::set_symlink_file_times(
+            &path,
+            filetime::FileTime::from_unix_time(777, 123_456_789),
+            filetime::FileTime::from_unix_time(111, 0),
+        )
+        .unwrap();
         let mut ledger = MutationDurabilityLedger::new();
+        update_meta_staged(&path, &entry, &mut ledger).unwrap();
+        check();
+        assert!(ledger.dirty.contains_key(&parent));
+    }
+
+    #[test]
+    fn staged_symlink_metadata_tolerates_a_concurrent_read_of_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link");
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        let entry = Entry::test_symlink_with_mode_and_mtime(
+            PathBuf::from("link"),
+            PathBuf::from("target"),
+            0o120777,
+            888,
+        );
+        let mut ledger = MutationDurabilityLedger::new();
+        // Stand in for the atime update that reading the target may cause.
+        ledger.after_namespace_mutation_hook = Some(Arc::new(|path| {
+            filetime::set_symlink_file_times(
+                path,
+                filetime::FileTime::from_unix_time(999, 5),
+                filetime::FileTime::from_unix_time(888, 0),
+            )?;
+            Ok(())
+        }));
 
         update_meta_staged(&path, &entry, &mut ledger).unwrap();
 
-        let after = fs::symlink_metadata(&path).unwrap();
-        assert_eq!(after.atime(), before.atime());
-        assert_eq!(after.atime_nsec(), before.atime_nsec());
-        assert_eq!(after.mtime(), 888);
-        assert_eq!(after.mtime_nsec(), 0);
-        assert!(ledger.dirty.contains_key(&parent));
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mtime(), 888);
+    }
+
+    #[test]
+    fn staged_namespace_mutations_restore_read_only_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("removed"), b"x").unwrap();
+        let mut ledger = MutationDurabilityLedger::new();
+        for mode_bits in [0o555, 0o500, 0o400, 0o000] {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode_bits)).unwrap();
+
+            let name = parent.join(format!("directory-{mode_bits:o}"));
+            if mode_bits & 0o100 == 0 && !cfg!(any(target_os = "linux", target_os = "android")) {
+                // O_SEARCH cannot open such a parent, and there is no safe way around it.
+                assert!(create_private_directory_staged(&name, &mut ledger).is_err());
+                assert_eq!(mode(&parent), mode_bits);
+                continue;
+            }
+            create_private_directory_staged(&name, &mut ledger).unwrap();
+            assert_eq!(mode(&parent), mode_bits);
+            let token = ledger.prepare_parent(&name).unwrap();
+            ledger.unlink_staged(token, libc::AT_REMOVEDIR).unwrap();
+            assert_eq!(mode(&parent), mode_bits);
+            let token = ledger.prepare_parent(&name).unwrap();
+            ledger.symlink_staged(token, Path::new("target")).unwrap();
+            assert_eq!(mode(&parent), mode_bits);
+
+            // Failures have to restore the mode, too.
+            let token = ledger.prepare_parent(&parent.join("missing")).unwrap();
+            assert!(ledger.unlink_staged(token, 0).is_err());
+            assert_eq!(mode(&parent), mode_bits);
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        ledger.sync_remaining().unwrap();
     }
 
     #[test]
@@ -14209,6 +14871,14 @@ mod tests {
         assert_eq!(validation_worker_limit_from(Some("1000"), 100, 3), 3);
         assert_eq!(validation_worker_limit_from(Some("1000"), 100, 100), 16);
         assert_eq!(validation_worker_limit_from(Some("2"), 0, 0), 1);
+    }
+
+    #[test]
+    fn final_metadata_workers_respect_the_descriptor_limit() {
+        assert_eq!(final_metadata_worker_limit(8, 960), 8);
+        assert_eq!(final_metadata_worker_limit(64, 5), 5);
+        assert_eq!(final_metadata_worker_limit(8, 0), 1);
+        assert_eq!(final_metadata_worker_limit(0, 8), 1);
     }
 
     #[test]
@@ -15474,6 +16144,7 @@ mod tests {
             dir.path().join("out.txt"),
             shared,
             (output_path.clone(), output_name, file),
+            false,
         ) {
             Ok(_) => panic!("substituted temporary output unexpectedly initialized"),
             Err(error) => error,
@@ -16997,13 +17668,31 @@ mod tests {
     }
 
     #[test]
-    fn can_stream_details_accepts_directory_metadata_changes() {
-        let actions = vec![Action::Local(Change::Modified(
-            Entry::test_dir(PathBuf::from("path")),
-            Entry::test_dir(PathBuf::from("path")),
-        ))];
-
-        assert!(can_stream_details(&actions));
+    fn only_effective_directory_to_file_changes_count_as_replacements() {
+        let directory = Entry::test_dir(PathBuf::from("path"));
+        let file = Entry::test_file(PathBuf::from("path"), 1);
+        let replaced = Change::Modified(directory.clone(), file.clone());
+        let conflict = (replaced.clone(), Change::Removed(directory.clone()));
+        for (action, expected) in [
+            (Action::Local(replaced.clone()), true),
+            (Action::Remote(replaced.clone()), true),
+            (
+                Action::ResolvedLocal(conflict.clone(), replaced.clone()),
+                true,
+            ),
+            (Action::Identical(replaced.clone(), replaced.clone()), false),
+            (
+                Action::ResolvedRemote(conflict, Change::Added(file.clone())),
+                false,
+            ),
+            (
+                Action::Local(Change::Modified(directory.clone(), directory.clone())),
+                false,
+            ),
+            (Action::Local(Change::Modified(file, directory)), false),
+        ] {
+            assert_eq!(replaces_directory_with_file(&[action]), expected);
+        }
     }
 
     #[test]
@@ -19496,6 +20185,7 @@ mod tests {
             None,
             ApplyOptions::default(),
             StagingPolicy::default(),
+            None,
         );
         assert!(negotiated.staging_space_monitor.is_some());
     }
@@ -19523,6 +20213,7 @@ mod tests {
                 limit_bytes: None,
                 reserve: StagingReserve::Bytes(0),
             },
+            None,
         );
         stream_file(&mut applier, 0, b"contents").unwrap();
         let mut prepared = applier.finish_preparation().unwrap();
@@ -19580,6 +20271,666 @@ mod tests {
         assert!(!stage.exists());
         assert!(!apply_attempt_path(&state).unwrap().exists());
         assert!(!base.join("file.txt").exists());
+    }
+
+    #[test]
+    fn staged_abort_cleans_up_below_a_read_only_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let state = dir.path().join("profile.snp");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        let entry = test_file_entry("file.txt", b"contents");
+        let actions = vec![Action::Local(Change::Added(entry))];
+        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        let mut applier = DetailApplier::new_staged_with_attempt_and_policy(
+            base.clone(),
+            actions,
+            Vec::new(),
+            state.clone(),
+            "attempt-1".to_string(),
+            None,
+            ApplyOptions::default(),
+        );
+        stream_file(&mut applier, 0, b"contents").unwrap();
+        applier.finish_preparation().unwrap().abort().unwrap();
+
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        assert_eq!(mode(&base), 0o555);
+        assert!(!apply_attempt_path(&state).unwrap().exists());
+    }
+
+    fn metadata_change(base: &Path, path: &str, contents: &[u8], mode: u32) -> Change {
+        let old = synced_existing_file_entry(base, path, contents);
+        let mut new = old.clone();
+        new.set_mode(libc::S_IFREG as u32 | mode);
+        Change::Modified(old, new)
+    }
+
+    #[test]
+    fn staged_commit_refuses_hard_links_made_after_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let actions = vec![Action::Local(metadata_change(base, "file", b"x", 0o600))];
+        let original = mode(&base.join("file"));
+        let mut prepared =
+            DetailApplier::new_with_attempt(base.to_path_buf(), actions, Vec::new(), None)
+                .finish_preparation()
+                .unwrap();
+        assert!(prepared.inner.prepared_outputs[0].is_none());
+        prepared.validate_commit_receipted().unwrap();
+        fs::hard_link(base.join("file"), base.join("alias")).unwrap();
+
+        let error = prepared.commit().unwrap_err();
+
+        assert!(error.to_string().contains("another hard link"), "{}", error);
+        assert_eq!(mode(&base.join("alias")), original);
+    }
+
+    #[test]
+    fn metadata_updates_refuse_hard_links_made_during_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let removed = synced_existing_file_entry(base, "earlier", b"x");
+        let change = metadata_change(base, "file", b"x", 0o600);
+        let new = change_output_entry(&change).unwrap().clone();
+        let original = mode(&base.join("file"));
+        let actions = vec![
+            Action::Local(Change::Removed(removed)),
+            Action::Local(change),
+        ];
+        let mut prepared =
+            DetailApplier::new_with_attempt(base.to_path_buf(), actions, Vec::new(), None)
+                .finish_preparation()
+                .unwrap();
+        let (file, alias) = (base.join("file"), base.join("alias"));
+        prepared.after_namespace_mutation_hook = Some(Arc::new({
+            let (file, alias) = (file.clone(), alias.clone());
+            move |path| {
+                if path.ends_with("earlier") {
+                    fs::hard_link(&file, &alias)?;
+                }
+                Ok(())
+            }
+        }));
+
+        let error = prepared.commit().unwrap_err();
+
+        assert!(error.to_string().contains("another hard link"), "{}", error);
+        assert_eq!(mode(&alias), original);
+        // The fallback applies share the last check, after they read the contents.
+        let error = update_meta(&file, &new).unwrap_err();
+        assert!(error.to_string().contains("another hard link"), "{}", error);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(update_meta(&file, &new).is_err());
+        assert_eq!(mode(&alias), 0o000);
+    }
+
+    #[test]
+    fn preflight_checks_the_parents_of_hard_links_that_are_replaced() {
+        let link = |mtime| {
+            Entry::test_symlink_with_mode_and_mtime(
+                PathBuf::from("dir/entry"),
+                PathBuf::from("target"),
+                0o120777,
+                mtime,
+            )
+        };
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let parent = base.join("dir");
+            fs::create_dir_all(&parent).unwrap();
+            let change = if symlink {
+                std::os::unix::fs::symlink("target", parent.join("entry")).unwrap();
+                let old = update_meta(&parent.join("entry"), &link(111)).unwrap();
+                Change::Modified(old, link(222))
+            } else {
+                metadata_change(&base, "dir/entry", b"x", 0o600)
+            };
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+            // The other side is to take over that this directory is read-only.
+            let old = Entry::test_dir(PathBuf::from("dir"));
+            let mut new = old.clone();
+            new.set_mode(libc::S_IFDIR as u32 | 0o555);
+            let actions = vec![
+                Action::Remote(Change::Modified(old, new)),
+                Action::Local(change),
+            ];
+
+            preflight_apply(&base, &actions).unwrap();
+            fs::hard_link(parent.join("entry"), base.join("alias")).unwrap();
+            let error = preflight_apply(&base, &actions).unwrap_err();
+
+            assert!(error.to_string().contains("is not writable"), "{}", error);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_refuses_hard_links_that_no_wave_has_space_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let state = dir.path().join("profile.snp");
+        fs::create_dir(&base).unwrap();
+        let actions = vec![Action::Local(metadata_change(&base, "file", b"x", 0o600))];
+        fs::hard_link(base.join("file"), base.join("alias")).unwrap();
+        for (planned, refused) in [
+            (Some(HashSet::new()), true),
+            (Some(HashSet::from([PathBuf::from("file")])), false),
+            // Peers that do not plan for hard links still get them isolated.
+            (None, false),
+        ] {
+            start_staged_apply_attempt("local", &state, &base, &actions, "attempt").unwrap();
+            let prepared = DetailApplier::new_capacity_aware_staged_with_attempt_and_policy(
+                base.clone(),
+                actions.clone(),
+                Vec::new(),
+                state.clone(),
+                "attempt".to_string(),
+                None,
+                ApplyOptions::default(),
+                StagingPolicy {
+                    limit_bytes: None,
+                    reserve: StagingReserve::Bytes(0),
+                },
+                planned,
+            )
+            .finish_preparation();
+            assert_eq!(prepared.is_err(), refused);
+            match prepared {
+                Ok(prepared) => prepared.abort().unwrap(),
+                Err(error) => {
+                    assert!(error.to_string().contains("staging space"), "{}", error);
+                    // Nothing was staged.
+                    assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+                    abort_staged_apply_attempt(&state, "attempt").unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_respects_the_owner_of_a_parent() {
+        let parent = |path: &str| {
+            let path = fs::canonicalize(path).unwrap();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            // Without another user's directory, or as root, there is nothing to test.
+            let usable = !is_owned(&metadata) && unsafe { libc::geteuid() } != 0;
+            usable.then_some((path, metadata))
+        };
+        let preflight = |base: &PathBuf| {
+            let entry = test_file_entry("duet-preflight-test-entry", b"x");
+            preflight_apply(base, &vec![Action::Local(Change::Added(entry))])
+        };
+        // At least /usr usually is writable for its owner, but not for others.
+        for path in ["/", "/usr"] {
+            let Some((path, _)) = parent(path) else {
+                continue;
+            };
+            let error = preflight(&path).unwrap_err();
+            assert!(error.to_string().contains("not writable"), "{}", error);
+            assert!(preflight_existing_writable_directory(&path, "directory").is_err());
+        }
+        if let Some((path, _)) = parent("/tmp") {
+            preflight(&path).unwrap();
+            preflight_existing_writable_directory(&path, "directory").unwrap();
+            let (_, guard) = WritableDirGuard::new(&path).unwrap();
+            assert!(guard.is_none());
+        }
+    }
+
+    #[test]
+    fn staging_waves_count_private_copies_of_hard_linked_files() {
+        let metadata_only = |path: &str| {
+            let old = Entry::test_file_with_size(PathBuf::from(path), 6, 1);
+            let mut new = old.clone();
+            new.set_mode(libc::S_IFREG as u32 | 0o600);
+            Change::Modified(old, new)
+        };
+        let actions = vec![
+            Action::Local(metadata_only("a")),
+            Action::Local(metadata_only("b")),
+            Action::Remote(metadata_only("c")),
+            Action::Remote(metadata_only("d")),
+            Action::Local(metadata_only("e")),
+        ];
+        assert_eq!(
+            file_metadata_targets(&actions),
+            ["a", "b", "e"].map(PathBuf::from)
+        );
+        let linked = |local: &[&str], remote: &[&str]| HardLinkedTargets {
+            local: local.iter().map(PathBuf::from).collect(),
+            remote: remote.iter().map(PathBuf::from).collect(),
+        };
+        let budget = staging_budget(10, 20);
+        let plan = |linked| super::plan_staging_waves(&actions, linked, budget, budget).unwrap();
+
+        let unlinked = plan(linked(&[], &[]));
+        assert_eq!(unlinked.waves.len(), 1);
+        assert_eq!(unlinked.local_staged_regular_outputs, 0);
+
+        // Each side only counts its own files.
+        let one = plan(linked(&["a", "c"], &["d", "e"]));
+        assert_eq!(one.waves.len(), 1);
+        assert_eq!(
+            (
+                one.local_reconstructed_bytes,
+                one.remote_reconstructed_bytes
+            ),
+            (6, 6)
+        );
+        assert_eq!(
+            (
+                one.local_staged_regular_outputs,
+                one.remote_staged_regular_outputs
+            ),
+            (1, 1)
+        );
+        let two = plan(linked(&["a", "b"], &[]));
+        assert_eq!(two.waves.len(), 2);
+        assert_eq!(two.local_reconstructed_bytes, 12);
+
+        // A copy that does not fit has to be a clone.
+        let linked = linked(&["a"], &[]);
+        let small = |cow_clone_supported| StagingBudget {
+            cow_clone_supported,
+            ..staging_budget(5, 5)
+        };
+        assert!(
+            super::plan_staging_waves(&actions, linked.clone(), small(false), small(false))
+                .is_err()
+        );
+        let plan = super::plan_staging_waves(&actions, linked, small(true), small(true)).unwrap();
+        assert!(plan.waves[0].local_requires_cow_capacity);
+    }
+
+    #[test]
+    fn hard_linked_metadata_changes_verify_the_copied_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let actions = vec![Action::Local(metadata_change(base, "file", b"old", 0o600))];
+        fs::hard_link(base.join("file"), base.join("alias")).unwrap();
+        fs::write(base.join("alias"), b"new").unwrap();
+
+        let error = DetailApplier::new_with_attempt(base.to_path_buf(), actions, Vec::new(), None)
+            .finish_preparation()
+            .err()
+            .unwrap();
+
+        assert!(format!("{error:#}").contains("mismatch"), "{:#}", error);
+        assert_eq!(fs::read_dir(base).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn metadata_changes_isolate_hard_linked_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::os::unix::fs::symlink("target", base.join("link")).unwrap();
+        let link = |mtime| {
+            Entry::test_symlink_with_mode_and_mtime(
+                PathBuf::from("link"),
+                PathBuf::from("target"),
+                0o120777,
+                mtime,
+            )
+        };
+        let old = update_meta(&base.join("link"), &link(111)).unwrap();
+        fs::hard_link(base.join("link"), base.join("alias")).unwrap();
+        for error in [
+            update_meta(&base.join("link"), &link(333)).unwrap_err(),
+            update_meta_staged(
+                &base.join("link"),
+                &link(333),
+                &mut MutationDurabilityLedger::new(),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("another hard link"), "{}", error);
+        }
+        let actions = vec![Action::Local(Change::Modified(old, link(222)))];
+
+        DetailApplier::new_with_attempt(base.to_path_buf(), actions, Vec::new(), None)
+            .finish()
+            .unwrap();
+
+        let mtime = |name: &str| fs::symlink_metadata(base.join(name)).unwrap().mtime();
+        assert_eq!((mtime("link"), mtime("alias")), (222, 111));
+    }
+
+    #[test]
+    fn fallback_changes_metadata_and_removes_entries_like_staged_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        fs::create_dir_all(base.join("dir/removed-dir")).unwrap();
+        let link = |mtime| {
+            Entry::test_symlink_with_mode_and_mtime(
+                PathBuf::from("dir/link"),
+                PathBuf::from("target"),
+                0o120777,
+                mtime,
+            )
+        };
+        std::os::unix::fs::symlink("target", base.join("dir/link")).unwrap();
+        let old_link = update_meta(&base.join("dir/link"), &link(111)).unwrap();
+        let link_inode = fs::symlink_metadata(base.join("dir/link")).unwrap().ino();
+        let file = metadata_change(&base, "dir/file", b"contents", 0o600);
+        let alias = metadata_change(&base, "dir/file-alias", b"contents", 0o640);
+        fs::remove_file(base.join("dir/file-alias")).unwrap();
+        fs::hard_link(base.join("dir/file"), base.join("dir/file-alias")).unwrap();
+        fs::hard_link(base.join("dir/file"), base.join("excluded")).unwrap();
+        let excluded = fs::metadata(base.join("excluded")).unwrap();
+        let removed = synced_existing_file_entry(&base, "dir/removed", b"x");
+        let removed_dir = synced_existing_dir_entry(&base, "dir/removed-dir");
+        let mut new_link = link(333);
+        new_link = Entry::test_symlink_with_mode_and_mtime(
+            PathBuf::from("dir/new-link"),
+            PathBuf::from("target"),
+            new_link.mode(),
+            333,
+        );
+        let actions = vec![
+            Action::Local(file),
+            Action::Local(alias),
+            Action::Local(Change::Modified(old_link, link(222))),
+            Action::Local(Change::Added(Entry::test_dir(PathBuf::from("dir/new-dir")))),
+            Action::Local(Change::Added(new_link)),
+            Action::Local(Change::Removed(removed)),
+            Action::Local(Change::Removed(removed_dir)),
+        ];
+        fs::set_permissions(base.join("dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        preflight_apply(&base, &actions).unwrap();
+
+        apply_detailed_changes(&base, &actions, &Vec::new(), &mut Vec::new(), None).unwrap();
+
+        assert_eq!(mode(&base.join("dir")), 0o555);
+        fs::set_permissions(base.join("dir"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&base.join("dir/file")), 0o600);
+        assert_eq!(mode(&base.join("dir/file-alias")), 0o640);
+        let after = fs::metadata(base.join("excluded")).unwrap();
+        assert_eq!(
+            (after.mode(), after.ino(), after.nlink()),
+            (excluded.mode(), excluded.ino(), 1)
+        );
+        let updated = fs::symlink_metadata(base.join("dir/link")).unwrap();
+        assert_eq!((updated.mtime(), updated.ino()), (222, link_inode));
+        assert!(base.join("dir/new-dir").is_dir());
+        assert!(base.join("dir/new-link").symlink_metadata().is_ok());
+        assert!(!base.join("dir/removed").exists());
+        assert!(!base.join("dir/removed-dir").exists());
+    }
+
+    #[test]
+    fn fallback_replaces_nested_directories_with_files_and_symlinks() {
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(outside.join("sub")).unwrap();
+            fs::create_dir_all(base.join("item/sub")).unwrap();
+            let file = synced_existing_file_entry(&base, "item/sub/file", b"old");
+            let sub = synced_existing_dir_entry(&base, "item/sub");
+            let item = synced_existing_dir_entry(&base, "item");
+            let (new, details) = if symlink {
+                let link = Entry::test_symlink(PathBuf::from("item"), outside.clone());
+                (link, Vec::new())
+            } else {
+                let contents = ChangeDetails::Contents(b"new".to_vec());
+                (test_file_entry("item", b"new"), vec![contents])
+            };
+            let actions = vec![
+                Action::Local(Change::Modified(item, new)),
+                Action::Local(Change::Removed(sub)),
+                Action::Local(Change::Removed(file)),
+            ];
+            preflight_apply(&base, &actions).unwrap();
+
+            let mut entries = Vec::new();
+            apply_detailed_changes(&base, &actions, &details, &mut entries, None).unwrap();
+
+            assert_eq!(entries.len(), 1);
+            if symlink {
+                assert_eq!(fs::read_link(base.join("item")).unwrap(), outside);
+            } else {
+                assert_eq!(fs::read(base.join("item")).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_never_looks_below_a_symlink_that_becomes_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::create_dir(&base).unwrap();
+        fs::write(outside.join("sub/file"), b"x").unwrap();
+        fs::write(outside.join("sub/untracked"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("item")).unwrap();
+        let replacement = Change::Modified(
+            Entry::test_symlink_with_mode_and_mtime(
+                PathBuf::from("item"),
+                outside.clone(),
+                0o120777,
+                1,
+            ),
+            Entry::test_dir(PathBuf::from("item")),
+        );
+        let file = test_file_entry("item/sub/file", b"x");
+        let edited = test_file_entry("item/sub/file", b"changed");
+        let sub = Entry::test_dir(PathBuf::from("item/sub"));
+        let conflict = |change: &Change| (change.clone(), change.clone());
+        let actions = |below: Action| vec![Action::Local(replacement.clone()), below];
+        let added = Change::Added(file.clone());
+        let removed = Change::Removed(file.clone());
+
+        for below in [
+            Action::Local(added.clone()),
+            Action::ResolvedLocal(conflict(&removed), added.clone()),
+            // The directory stays on the other side, but this entry in it does not.
+            Action::Remote(removed.clone()),
+            Action::Identical(removed.clone(), removed.clone()),
+        ] {
+            preflight_apply(&base, &actions(below)).unwrap();
+        }
+        for below in [
+            Action::Local(Change::Removed(sub)),
+            Action::Local(removed.clone()),
+            Action::ResolvedLocal(conflict(&added), removed),
+            Action::Local(Change::Modified(file.clone(), file.clone())),
+            Action::Local(Change::Modified(file.clone(), edited.clone())),
+            Action::Remote(added.clone()),
+            Action::Remote(Change::Modified(file, edited)),
+            Action::Identical(added.clone(), added),
+        ] {
+            let actions = actions(below);
+            for actions in [crate::actions::reverse(&actions), actions] {
+                let options = ApplyOptions::default();
+                for error in [
+                    preflight_apply(&base, &actions).unwrap_err(),
+                    preflight_apply_report(&base, &actions, None, options).unwrap_err(),
+                ] {
+                    assert!(error.to_string().contains("cannot exist"), "{}", error);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn publication_syncs_final_metadata_before_naming_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let added = test_file_entry_with_mode("added", b"added", 0o640);
+        let old = synced_existing_file_entry(base, "replaced", b"old");
+        let new = test_file_entry_with_mode("replaced", b"new", 0o400);
+        let staging = StagingArea::new(base).unwrap();
+        PUBLICATION_SYNCS.with(|syncs| syncs.borrow_mut().clear());
+        for (entry, contents, expected) in
+            [(&added, &b"added"[..], None), (&new, b"new", Some(&old))]
+        {
+            let mut output = TempOutput::new(base.join(entry.path()), staging.shared()).unwrap();
+            output.file.as_mut().unwrap().write_all(contents).unwrap();
+            let prepared = output
+                .prepare(
+                    entry,
+                    OutputPublication::NoReplace {
+                        description: "target".to_string(),
+                    },
+                )
+                .unwrap();
+            match expected {
+                None => prepared.output.publish_without_replacing(
+                    prepared.final_entry,
+                    "target",
+                    None,
+                    |_| Ok(()),
+                ),
+                Some(expected) => {
+                    prepared
+                        .output
+                        .publish_replacing(prepared.final_entry, expected, None, |_| Ok(()))
+                }
+            }
+            .unwrap();
+        }
+
+        PUBLICATION_SYNCS.with(|syncs| {
+            assert_eq!(
+                *syncs.borrow(),
+                [
+                    (base.join("added"), 0o640, added.mtime(), true),
+                    (base.join("replaced"), 0o400, new.mtime(), true),
+                ]
+            );
+        });
+        staging.finish(&HashSet::new()).unwrap();
+    }
+
+    #[test]
+    fn final_metadata_is_synced_ahead_of_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        // The second one can only be opened for reading while its mode is private.
+        let modes = [0o440, 0o200];
+        let actions: Vec<Action> = ["a", "b"]
+            .iter()
+            .zip(modes)
+            .map(|(path, mode)| {
+                Action::Local(Change::Added(test_file_entry_with_mode(path, b"x", mode)))
+            })
+            .collect();
+        let mut applier =
+            DetailApplier::new_with_attempt(base.to_path_buf(), actions, Vec::new(), None);
+        for action_index in 0..2 {
+            stream_file(&mut applier, action_index, b"x").unwrap();
+        }
+        let prepared = applier.finish_preparation().unwrap();
+        let outputs = &prepared.inner.prepared_outputs;
+        let staged = |index: usize| {
+            let output = outputs[index].as_ref().unwrap();
+            StagedOutputFingerprint::from_metadata(&fs::metadata(&output.output.temp_path).unwrap())
+        };
+        assert_eq!([staged(0).mode & 0o777, staged(1).mode & 0o777], [0o600; 2]);
+
+        let synced = validate_prepared_outputs(outputs, 2, &FinalMetadataSyncer).unwrap();
+
+        assert_eq!(
+            [staged(0).mode & 0o777, staged(1).mode & 0o777],
+            [0o440, 0o600]
+        );
+        assert_eq!([synced[0], synced[1]], [Some(staged(0)), Some(staged(1))]);
+        // Hashing a finished output and setting its metadata again changes nothing.
+        let output = outputs[0].as_ref().unwrap();
+        let atime = || fs::metadata(&output.output.temp_path).unwrap().atime_nsec();
+        let before = atime();
+        let mut file = open_without_atime_updates(
+            output.output.staging.directory.as_raw_fd(),
+            &output.output.output_name,
+        )
+        .unwrap();
+        content_digest_reader(&mut file).unwrap();
+        set_final_metadata(&file, &output.output.temp_path, &output.final_entry).unwrap();
+        assert_eq!(synced[0], Some(staged(0)));
+        if cfg!(target_os = "linux") {
+            assert_eq!(atime(), before);
+        }
+
+        prepared.commit().unwrap();
+        assert_eq!([mode(&base.join("a")), mode(&base.join("b"))], modes);
+    }
+
+    #[test]
+    fn directory_listing_distinguishes_errors_from_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let directory = fs::File::open(dir.path()).unwrap();
+        // Repeated listings share one offset, and must not see an empty directory.
+        for _ in 0..2 {
+            let mut names = directory_entry_names(&directory).unwrap();
+            names.sort();
+            assert_eq!(names, ["a", "b"]);
+        }
+
+        let null = std::ptr::null_mut::<libc::dirent>();
+        let failing = checked_readdir(|| {
+            unsafe { *errno_location() = libc::EIO };
+            null
+        });
+        assert_eq!(failing.unwrap_err().raw_os_error(), Some(libc::EIO));
+        // An older error is not a failure of this call.
+        unsafe { *errno_location() = libc::EIO };
+        assert!(checked_readdir(|| null).unwrap().is_none());
+
+        fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"\xff")), b"").unwrap();
+        let error = directory_entry_names(&directory).unwrap_err();
+        assert!(error.to_string().contains("non-UTF-8"), "{}", error);
+    }
+
+    #[test]
+    fn darwin_acl_results_are_not_inverted() {
+        let error = |code| io::Error::from_raw_os_error(code);
+        assert!(!darwin_acl_is_empty(0, error(0)).unwrap());
+        // errno is only meaningful after a failure.
+        assert!(!darwin_acl_is_empty(0, error(libc::EINVAL)).unwrap());
+        assert!(darwin_acl_is_empty(-1, error(libc::EINVAL)).unwrap());
+        assert_eq!(
+            darwin_acl_is_empty(-1, error(libc::ENOMEM))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn provenance_is_the_only_clone_attribute_that_may_remain() {
+        assert!(!is_removable_clone_xattr(b"com.apple.provenance"));
+        for name in [&b"com.apple.quarantine"[..], b"com.apple.provenance2", b""] {
+            assert!(is_removable_clone_xattr(name));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn unusable_clones_fall_back_to_copies_only_once_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = StagingArea::new(dir.path()).unwrap();
+        let shared = staging.shared();
+        let (path, name, _file) = shared.create_output().unwrap();
+
+        let outcome = shared.discard_unusable_clone(&name, &path, eyre!("normalization failed"));
+        assert!(matches!(outcome, Ok(CloneOutput::Unsupported)));
+        assert!(!path.exists());
+
+        let error = shared
+            .discard_unusable_clone(&name, &path, eyre!("normalization failed"))
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains("normalization failed"), "{}", error);
+        assert!(error.contains("additionally failed to remove"), "{}", error);
+        staging.finish(&HashSet::new()).unwrap();
     }
 
     #[test]

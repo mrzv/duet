@@ -738,26 +738,24 @@ fn dry_run_reports_ignored_directory_removal_blockers() {
 
 #[test]
 fn dry_run_validates_remote_apply_preflight() {
-    let case = SyncCase::new();
-    write(&case.local.join("a.txt"), "from local");
+    let case = SyncCase::new_with_rules("+.\n\n[prune]\ncache\n");
+    fs::create_dir(case.local.join("dir")).unwrap();
+    write(&case.local.join("dir/a.txt"), "from local");
+    write(&case.local.join("keep.txt"), "from local");
     assert_success(case.sync());
 
-    fs::remove_file(case.local.join("a.txt")).unwrap();
-    let mut permissions = fs::metadata(&case.remote).unwrap().permissions();
-    permissions.set_mode(0o555);
-    fs::set_permissions(&case.remote, permissions).unwrap();
-
+    fs::remove_dir_all(case.local.join("dir")).unwrap();
+    let cache = case.remote.join("dir/cache");
+    fs::create_dir(&cache).unwrap();
+    chmod(&cache, 0o555);
     let output = case.sync_with_args(&["--dry-run"]);
-
-    let mut permissions = fs::metadata(&case.remote).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&case.remote, permissions).unwrap();
+    chmod(&cache, 0o755);
 
     let output_text = combined_output(&output);
     assert!(!output.status.success(), "{}", output_text);
-    assert!(output_text.contains("preflight apply"), "{}", output_text);
-    assert!(output_text.contains("not writable"), "{}", output_text);
-    assert!(case.remote.join("a.txt").exists());
+    let reason = "not writable for pruning";
+    assert!(output_text.contains(reason), "{}", output_text);
+    assert!(case.remote.join("dir/a.txt").exists());
 }
 
 #[test]
@@ -1439,6 +1437,11 @@ fn unattended_sync_refuses_to_empty_a_side_of_directories() {
 
 /// Run a sync without `-b` in a terminal and answer its prompt with `y`.
 fn confirmed_sync(case: &SyncCase) -> (bool, String) {
+    interactive_sync(case, &[], &[("Do you want to continue?", b"y")])
+}
+
+/// Run a sync on a terminal, sending each answer once its prompt appears.
+fn interactive_sync(case: &SyncCase, args: &[&str], answers: &[(&str, &[u8])]) -> (bool, String) {
     let (mut master, mut slave) = (0, 0);
     let opened = unsafe {
         libc::openpty(
@@ -1456,6 +1459,7 @@ fn confirmed_sync(case: &SyncCase) -> (bool, String) {
     command
         .arg("--profile-file")
         .arg(&case.profile)
+        .args(args)
         .env("NO_COLOR", "1")
         .env("HOME", &case.home)
         .stdin(slave.try_clone().unwrap())
@@ -1465,16 +1469,22 @@ fn confirmed_sync(case: &SyncCase) -> (bool, String) {
     // Close this process's copies, so that reading ends when the child exits.
     drop(command);
 
-    let (mut output, mut buffer, mut answered) = (Vec::new(), [0; 4096], false);
+    let (mut output, mut buffer) = (Vec::new(), [0; 4096]);
+    let (mut answers, mut searched) = (answers.iter().peekable(), 0);
     while let Ok(count @ 1..) = terminal.read(&mut buffer) {
         output.extend_from_slice(&buffer[..count]);
-        if !answered && String::from_utf8_lossy(&output).contains("Do you want to continue?") {
-            terminal.write_all(b"y").unwrap();
-            answered = true;
+        while let Some((prompt, answer)) = answers.peek() {
+            let text = String::from_utf8_lossy(&output[searched..]).into_owned();
+            if !text.contains(prompt) {
+                break;
+            }
+            searched = output.len();
+            terminal.write_all(answer).unwrap();
+            answers.next();
         }
     }
     let output = String::from_utf8_lossy(&output).into_owned();
-    assert!(answered, "{}", output);
+    assert!(answers.peek().is_none(), "{}", output);
     (child.wait().unwrap().success(), output)
 }
 
@@ -1562,5 +1572,487 @@ fn snapshots_that_do_not_belong_together_are_refused() {
         fs::write(&state, current).unwrap();
         assert_success(case.sync());
         assert_eq!(read(&case.remote.join("a.txt")), "third version");
+    }
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+/// The type, mode, and contents of everything below `root`.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    fn visit(
+        root: &Path,
+        directory: &Path,
+        tree: &mut std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>,
+    ) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let contents = if metadata.is_dir() {
+                visit(root, &path, tree);
+                Vec::new()
+            } else if metadata.is_file() {
+                fs::read(&path).unwrap()
+            } else {
+                let target = fs::read_link(&path).unwrap();
+                target.to_str().unwrap().as_bytes().to_vec()
+            };
+            tree.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (metadata.mode(), contents),
+            );
+        }
+    }
+    let mut result = Default::default();
+    visit(root, root, &mut result);
+    result
+}
+
+fn assert_in_sync(case: &SyncCase) {
+    assert_eq!(tree(&case.local), tree(&case.remote));
+    let output = case.sync();
+    let text = combined_output(&output);
+    assert_success(output);
+    assert!(text.contains("No changes detected"), "{}", text);
+}
+
+fn source_and_destination(case: &SyncCase, local_source: bool) -> (PathBuf, PathBuf) {
+    if local_source {
+        (case.local.clone(), case.remote.clone())
+    } else {
+        (case.remote.clone(), case.local.clone())
+    }
+}
+
+#[test]
+fn files_and_symlinks_become_nonempty_directories() {
+    for local_source in [true, false] {
+        for symlink in [true, false] {
+            let case = SyncCase::new_with_rules("+.\n");
+            let (source, _) = source_and_destination(&case, local_source);
+            // Every path below the new directory also exists below the old target.
+            let outside = case._temp.path().join("outside");
+            fs::create_dir_all(outside.join("sub/deeper")).unwrap();
+            for name in ["a.txt", "sub/b.txt", "sub/deeper/c.txt"] {
+                write(&outside.join(name), "outside of both roots");
+            }
+            let untouched = tree(&outside);
+            let item = source.join("item");
+            if symlink {
+                std::os::unix::fs::symlink(&outside, &item).unwrap();
+            } else {
+                write(&item, "a file");
+            }
+            write(
+                &source.join("item.txt"),
+                "sorts between item and item/a.txt",
+            );
+            assert_success(case.sync());
+
+            fs::remove_file(&item).unwrap();
+            fs::create_dir_all(item.join("sub/deeper")).unwrap();
+            fs::create_dir(item.join("empty")).unwrap();
+            write(&item.join("a.txt"), "a");
+            write(&item.join("sub/b.txt"), "b");
+            write(&item.join("sub/deeper/c.txt"), "c");
+            std::os::unix::fs::symlink("../a.txt", item.join("sub/link")).unwrap();
+            chmod(&item.join("sub/deeper"), 0o555);
+            let output = case.sync_with_args(&["--staging-limit", "4KiB"]);
+
+            assert_success(output);
+            assert_in_sync(&case);
+            assert_eq!(tree(&outside), untouched);
+            for root in [&case.local, &case.remote] {
+                chmod(&root.join("item/sub/deeper"), 0o755);
+            }
+        }
+    }
+}
+
+/// A synchronized directory that `source` has since replaced with a file.
+fn directory_to_file_case(rules: &str, local_source: bool, nested: bool) -> SyncCase {
+    let case = SyncCase::new_with_rules(rules);
+    let (source, _) = source_and_destination(&case, local_source);
+    let item = source.join("item");
+    fs::create_dir(&item).unwrap();
+    write(&item.join("top.txt"), "top");
+    if nested {
+        fs::create_dir_all(item.join("sub/deeper")).unwrap();
+        fs::create_dir(item.join("empty")).unwrap();
+        write(&item.join("sub/deeper/leaf.txt"), "leaf");
+        std::os::unix::fs::symlink("top.txt", item.join("link")).unwrap();
+    }
+    write(
+        &source.join("item.txt"),
+        "sorts between item and item/top.txt",
+    );
+    assert_success(case.sync());
+
+    fs::remove_dir_all(&item).unwrap();
+    write_bytes(&item, &patterned_bytes(200_000));
+    chmod(&item, 0o640);
+    case
+}
+
+#[test]
+fn directories_become_files() {
+    for local_source in [true, false] {
+        for nested in [true, false] {
+            for limit in [&[][..], &["--staging-limit", "4KiB"]] {
+                let case = directory_to_file_case("+.\n", local_source, nested);
+                let (_, destination) = source_and_destination(&case, local_source);
+                write(&case.local.join("other-local.txt"), "from local");
+                write(&case.remote.join("other-remote.txt"), "from remote");
+
+                assert_success(case.sync_with_args(&[limit, &["--allow-bulk-delete"]].concat()));
+
+                assert_eq!(
+                    fs::read(destination.join("item")).unwrap(),
+                    patterned_bytes(200_000)
+                );
+                assert_eq!(mode(&destination.join("item")), 0o640);
+                assert_in_sync(&case);
+            }
+        }
+    }
+}
+
+#[test]
+fn directories_become_files_only_after_removal_blockers_are_pruned() {
+    for local_source in [true, false] {
+        for (section, args) in [("ignore", &["--prune-ignored"][..]), ("prune", &[])] {
+            let rules = format!("+.\n\n[{section}]\ncache\n");
+            let case = directory_to_file_case(&rules, local_source, true);
+            let (_, destination) = source_and_destination(&case, local_source);
+            let cache = destination.join("item/sub/cache");
+            fs::create_dir(&cache).unwrap();
+            write(&cache.join("cached.txt"), "cached");
+            let extra = destination.join("item/sub/extra.txt");
+            write(&extra, "not synchronized yet");
+
+            let sync =
+                |args: &[&str]| case.sync_with_args(&[args, &["--allow-bulk-delete"]].concat());
+            // A file that only one side has must block even a permitted prune.
+            let before = (tree(&destination), snapshot_bytes(&case));
+            assert!(!sync(args).status.success());
+            assert_eq!((tree(&destination), snapshot_bytes(&case)), before);
+            fs::remove_file(&extra).unwrap();
+
+            if !args.is_empty() {
+                let before = (tree(&destination), snapshot_bytes(&case));
+                assert_refused(sync(&[]), "--prune-ignored");
+                assert_eq!((tree(&destination), snapshot_bytes(&case)), before);
+            }
+            assert_success(sync(args));
+            assert_in_sync(&case);
+        }
+    }
+}
+
+#[test]
+fn identical_directory_to_file_replacements_need_no_changes() {
+    let case = directory_to_file_case("+.\n", true, true);
+    let item = case.remote.join("item");
+    fs::remove_dir_all(&item).unwrap();
+    assert!(Command::new("cp")
+        .arg("-p")
+        .arg(case.local.join("item"))
+        .arg(&item)
+        .status()
+        .unwrap()
+        .success());
+    write(&case.local.join("other.txt"), "unrelated");
+
+    assert_success(case.sync_with_args(&["--staging-limit", "4KiB", "--allow-bulk-delete"]));
+    assert_in_sync(&case);
+}
+
+/// `x` and `y` are one file in `linked`, but separate files on the other side.
+fn hard_link_case(local_linked: bool) -> (SyncCase, PathBuf, PathBuf) {
+    let case = SyncCase::new_with_rules("+.\n");
+    let (linked, other) = source_and_destination(&case, local_linked);
+    write_bytes(&linked.join("x"), &patterned_bytes(200_000));
+    chmod(&linked.join("x"), 0o644);
+    fs::hard_link(linked.join("x"), linked.join("y")).unwrap();
+    assert_success(case.sync());
+    let inode = |root: &Path, name: &str| fs::metadata(root.join(name)).unwrap().ino();
+    assert_eq!(inode(&linked, "x"), inode(&linked, "y"));
+    assert_ne!(inode(&other, "x"), inode(&other, "y"));
+    (case, linked, other)
+}
+
+#[test]
+fn metadata_changes_do_not_reach_other_hard_links() {
+    for local_linked in [true, false] {
+        let (case, linked, other) = hard_link_case(local_linked);
+        chmod(&other.join("x"), 0o600);
+        filetime::set_file_mtime(
+            other.join("x"),
+            filetime::FileTime::from_unix_time(1_000_000_000, 0),
+        )
+        .unwrap();
+        let y = fs::metadata(linked.join("y")).unwrap();
+
+        assert_success(case.sync_with_args(&["--exclude", "y"]));
+
+        assert_eq!(mode(&linked.join("x")), 0o600);
+        assert_eq!(
+            fs::metadata(linked.join("x")).unwrap().mtime(),
+            1_000_000_000
+        );
+        assert_eq!(
+            fs::read(linked.join("x")).unwrap(),
+            patterned_bytes(200_000)
+        );
+        let after = fs::metadata(linked.join("y")).unwrap();
+        assert_eq!((after.mode(), after.mtime()), (y.mode(), y.mtime()));
+        assert_eq!((after.ino(), after.nlink()), (y.ino(), 1));
+
+        assert_success(case.sync());
+        assert_eq!(mode(&other.join("y")), 0o644);
+        assert_in_sync(&case);
+    }
+}
+
+#[test]
+fn hard_links_can_change_metadata_together() {
+    for local_linked in [true, false] {
+        for modes in [[0o600, 0o600], [0o600, 0o640]] {
+            let (case, linked, other) = hard_link_case(local_linked);
+            for (name, mode) in ["x", "y"].iter().zip(modes) {
+                chmod(&other.join(name), mode);
+            }
+
+            assert_success(case.sync());
+
+            assert_eq!([mode(&linked.join("x")), mode(&linked.join("y"))], modes);
+            assert_in_sync(&case);
+        }
+    }
+}
+
+#[test]
+fn hard_link_copies_respect_the_staging_limit() {
+    for local_linked in [true, false] {
+        let (case, linked, other) = hard_link_case(local_linked);
+        for name in ["x", "y"] {
+            chmod(&other.join(name), 0o600);
+        }
+
+        // Either copy fits, but not both at once.
+        let limit = ["--staging-limit", "300KiB"];
+        let output = case.sync_with_args(&[&limit[..], &["--dry-run"]].concat());
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_success(output);
+        assert!(stdout.contains("Staging: 2 wave(s)"), "{}", stdout);
+        assert_eq!(mode(&linked.join("x")), 0o644);
+
+        assert_success(case.sync_with_args(&limit));
+        assert_eq!(mode(&linked.join("x")), 0o600);
+        assert_in_sync(&case);
+    }
+}
+
+#[test]
+fn read_only_directories_stay_read_only_while_their_entries_change() {
+    for local_source in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n");
+        let (source, destination) = source_and_destination(&case, local_source);
+        let directories = |root: &Path| [root.join("dir/sub"), root.join("dir")];
+        let edit = |edit: &dyn Fn(&Path)| {
+            for directory in directories(&source).iter().rev() {
+                chmod(directory, 0o755);
+            }
+            edit(&source.join("dir"));
+            for directory in directories(&source) {
+                chmod(&directory, 0o555);
+            }
+            assert_success(case.sync());
+            for directory in directories(&destination) {
+                assert_eq!(mode(&directory), 0o555);
+            }
+            assert_in_sync(&case);
+        };
+        fs::create_dir_all(source.join("dir/sub/old/empty")).unwrap();
+        for name in ["sub/a.txt", "sub/b.txt", "c.txt", "sub/old/d.txt"] {
+            write(&source.join("dir").join(name), name);
+        }
+        std::os::unix::fs::symlink("a.txt", source.join("dir/sub/link")).unwrap();
+        edit(&|_| {});
+
+        // Removals of a file, a symlink's metadata change, and a whole directory.
+        let inode = |root: &Path| {
+            fs::symlink_metadata(root.join("dir/sub/link"))
+                .unwrap()
+                .ino()
+        };
+        let link = inode(&destination);
+        edit(&|dir| {
+            fs::remove_file(dir.join("sub/a.txt")).unwrap();
+            fs::remove_dir_all(dir.join("sub/old")).unwrap();
+            filetime::set_symlink_file_times(
+                dir.join("sub/link"),
+                filetime::FileTime::from_unix_time(1_000_000_000, 0),
+                filetime::FileTime::from_unix_time(1_000_000_000, 0),
+            )
+            .unwrap();
+        });
+        assert_eq!(inode(&destination), link);
+        let metadata = fs::symlink_metadata(destination.join("dir/sub/link")).unwrap();
+        assert_eq!(metadata.mtime(), 1_000_000_000);
+
+        // Additions and replacements of every type.
+        edit(&|dir| {
+            fs::create_dir_all(dir.join("sub/new/nested")).unwrap();
+            write(&dir.join("sub/new/nested/e.txt"), "e");
+            std::os::unix::fs::symlink("new", dir.join("sub/new-link")).unwrap();
+            fs::remove_file(dir.join("sub/b.txt")).unwrap();
+            fs::create_dir(dir.join("sub/b.txt")).unwrap();
+            write(&dir.join("sub/b.txt/f.txt"), "f");
+        });
+        edit(&|dir| {
+            fs::remove_dir_all(dir.join("sub/new")).unwrap();
+            write(&dir.join("sub/new"), "now a file");
+            fs::remove_dir_all(dir.join("sub/b.txt")).unwrap();
+            std::os::unix::fs::symlink("new", dir.join("sub/b.txt")).unwrap();
+        });
+
+        for root in [&source, &destination] {
+            for directory in directories(root).iter().rev() {
+                chmod(directory, 0o755);
+            }
+        }
+    }
+}
+
+#[test]
+fn restoring_a_conflicting_entry_keeps_the_directories_above_it() {
+    for interactive in [false, true] {
+        for (local_removed, restore) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let case = SyncCase::new_with_rules("+.\n");
+            let (removed, edited) = source_and_destination(&case, local_removed);
+            fs::create_dir_all(edited.join("tree/sub/deeper")).unwrap();
+            fs::create_dir(edited.join("tree/unrelated")).unwrap();
+            chmod(&edited.join("tree/sub"), 0o750);
+            write(&edited.join("tree/sub/deeper/file.txt"), "initial");
+            write(&edited.join("tree/sub/other.txt"), "other");
+            assert_success(case.sync());
+
+            fs::remove_dir_all(removed.join("tree")).unwrap();
+            write(&edited.join("tree/sub/deeper/file.txt"), "edited");
+            // Update the side that removed the file, or remove it from the other one.
+            let answer = if local_removed == restore { b"l" } else { b"r" };
+            let resolve: (&str, &[u8]) = ("c = keep conflict", answer);
+            let (succeeded, output) = if interactive {
+                let select: (&str, &[u8]) = ("next/previous conflict", b"\t");
+                let confirm: (&str, &[u8]) = ("y/g = proceed", b"y");
+                interactive_sync(&case, &["--interactive"], &[select, resolve, confirm])
+            } else {
+                let confirm: (&str, &[u8]) = ("Do you want to continue?", b"y");
+                interactive_sync(&case, &[], &[resolve, confirm])
+            };
+
+            assert!(succeeded, "{}", output);
+            assert_eq!(
+                output.contains("Keeping directory tree/sub"),
+                restore,
+                "{}",
+                output
+            );
+            assert_eq!(removed.join("tree").exists(), restore);
+            if restore {
+                assert_eq!(read(&removed.join("tree/sub/deeper/file.txt")), "edited");
+                assert_eq!(mode(&removed.join("tree/sub")), 0o750);
+                assert!(!edited.join("tree/unrelated").exists());
+                assert!(!edited.join("tree/sub/other.txt").exists());
+            }
+            assert_in_sync(&case);
+        }
+    }
+}
+
+#[test]
+fn restoring_a_conflicting_entry_undoes_the_replacement_of_its_directory() {
+    for symlink in [false, true] {
+        for local_replaced in [true, false] {
+            for (interactive, answer) in [
+                (false, "restore"),
+                (false, "decline"),
+                (false, "replace"),
+                (true, "restore"),
+                (true, "decline"),
+                (true, "force"),
+                (true, "decline force"),
+                (true, "replace"),
+            ] {
+                let case = SyncCase::new_with_rules("+.\n");
+                let (replaced, edited) = source_and_destination(&case, local_replaced);
+                fs::create_dir_all(edited.join("tree/sub")).unwrap();
+                chmod(&edited.join("tree"), 0o750);
+                write(&edited.join("tree/sub/file.txt"), "initial");
+                write(&edited.join("tree/other.txt"), "other");
+                assert_success(case.sync());
+
+                fs::remove_dir_all(replaced.join("tree")).unwrap();
+                if symlink {
+                    std::os::unix::fs::symlink("elsewhere", replaced.join("tree")).unwrap();
+                } else {
+                    write(&replaced.join("tree"), "a file");
+                }
+                write(&edited.join("tree/sub/file.txt"), "edited");
+                let before = (tree(&case.local), tree(&case.remote));
+                let restore = answer != "replace";
+                // Update the side with the replacement, or the one with the directory.
+                let key: &[u8] = if local_replaced == restore {
+                    b"l"
+                } else {
+                    b"r"
+                };
+                let resolve: (&str, &[u8]) = ("c = keep conflict", key);
+                let declines = answer.starts_with("decline");
+                let last: &[u8] = if declines { b"n" } else { b"y" };
+                let confirm = ("Do you want to continue?", last);
+                let select: (&str, &[u8]) = ("next/previous conflict", b"\t");
+                let accept: &[u8] = if answer.ends_with("force") {
+                    b"f"
+                } else {
+                    b"y"
+                };
+                let proceed = ("y/g = proceed", accept);
+                let (succeeded, output) = if !interactive {
+                    interactive_sync(&case, &[], &[resolve, confirm])
+                } else if restore {
+                    // The plan changed after it was accepted, so it is confirmed again.
+                    let answers = [select, resolve, proceed, confirm];
+                    interactive_sync(&case, &["--interactive"], &answers)
+                } else {
+                    interactive_sync(&case, &["--interactive"], &[select, resolve, proceed])
+                };
+
+                let notice = format!(
+                    "Keeping directory tree and discarding the {} that replaced it",
+                    if symlink { "symlink" } else { "file" }
+                );
+                assert_eq!(output.contains(&notice), restore, "{}", output);
+                if declines {
+                    assert_eq!((tree(&case.local), tree(&case.remote)), before);
+                    continue;
+                }
+                assert!(succeeded, "{}", output);
+                assert_eq!(replaced.join("tree/sub/file.txt").exists(), restore);
+                if restore {
+                    assert_eq!(read(&replaced.join("tree/sub/file.txt")), "edited");
+                    assert_eq!(mode(&replaced.join("tree")), 0o750);
+                    assert!(!edited.join("tree/other.txt").exists());
+                }
+                assert_in_sync(&case);
+            }
+        }
     }
 }

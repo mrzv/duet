@@ -629,6 +629,7 @@ pub async fn sync(
     }
 
     let preflight_start = Instant::now();
+    require_directory_replacement_support(&remote_info, &actions)?;
     let remote_actions: Actions = reverse(&actions);
     apply_options = resolve_removal_blockers(
         &remote,
@@ -648,25 +649,12 @@ pub async fn sync(
         apply_options,
     )?;
     let can_stream_details =
-        has_remote_capability(&remote_info, rpc::CAPABILITY_STREAMED_DETAIL_BATCHES)
-            && sync_ops::can_stream_details(&actions)
-            && sync_ops::can_stream_details(&remote_actions);
+        has_remote_capability(&remote_info, rpc::CAPABILITY_STREAMED_DETAIL_BATCHES);
     let mut apply_strategy = select_apply_strategy(
         &remote_info,
         can_stream_details,
         staging_policy_source,
     )?;
-    if apply_strategy == ApplyStrategy::StagedStream
-        && actions_have_directory_to_file_change(actions.as_ref())
-    {
-        if let Some(configured_by) = staging_policy_source.configured_by() {
-            return Err(eyre!(
-                "{configured_by} cannot currently be enforced for directory-to-file replacements"
-            ));
-        }
-        log::debug!("using legacy stream for a directory-to-file replacement");
-        apply_strategy = ApplyStrategy::LegacyStream;
-    }
     if !can_stream_details {
         preflight_non_streamed_detail_size(actions.as_ref(), &remote_actions)?;
     }
@@ -701,7 +689,15 @@ pub async fn sync(
             &remote_info,
             rpc::CAPABILITY_STAGING_INODE_CAPACITY,
         );
-        match sync_ops::plan_staging_waves(actions.as_ref(), local_budget, remote_budget) {
+        let hard_linked =
+            find_hard_linked_targets(&remote, &remote_info, &local_base, &actions, &remote_actions)
+                .await?;
+        match sync_ops::plan_staging_waves(
+            actions.as_ref(),
+            hard_linked,
+            local_budget,
+            remote_budget,
+        ) {
             Ok(plan) => {
                 for (wave_index, wave) in plan.waves.iter().enumerate() {
                     validate_wave_capacity(
@@ -952,7 +948,7 @@ pub async fn sync(
                 has_remote_capability(&remote_info, rpc::CAPABILITY_FILE_BYTE_CHUNKS),
                 remote_uses_staged_marker_profile(&remote_info),
                 Some(&wave_attempt_id),
-                Some(options.staging_policy),
+                Some((options.staging_policy, &plan.hard_linked.local)),
                 Some(&interrupt),
                 StreamProgressMode::Staged {
                     wave_number: wave_index + 1,
@@ -1741,6 +1737,12 @@ fn remote_stream_performance_enabled(profiling_enabled: bool, info: &rpc::Server
     profiling_enabled && has_remote_capability(info, rpc::CAPABILITY_STREAM_PERFORMANCE)
 }
 
+fn supports_capacity_aware_staging(info: &rpc::ServerInfo) -> bool {
+    has_remote_capability(info, rpc::CAPABILITY_STAGED_APPLY)
+        && has_remote_capability(info, rpc::CAPABILITY_STAGING_CAPACITY)
+        && has_remote_capability(info, rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT)
+}
+
 fn select_apply_strategy(
     info: &rpc::ServerInfo,
     can_stream_details: bool,
@@ -1754,10 +1756,7 @@ fn select_apply_strategy(
         }
         return Ok(ApplyStrategy::LegacyNonStream);
     }
-    if has_remote_capability(info, rpc::CAPABILITY_STAGED_APPLY)
-        && has_remote_capability(info, rpc::CAPABILITY_STAGING_CAPACITY)
-        && has_remote_capability(info, rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT)
-    {
+    if supports_capacity_aware_staging(info) {
         return Ok(ApplyStrategy::StagedStream);
     }
     if let Some(configured_by) = staging_policy_source.configured_by() {
@@ -1899,22 +1898,6 @@ fn validate_wave_side_capacity(
         ));
     }
     Ok(())
-}
-
-fn actions_have_directory_to_file_change(actions: &[Action]) -> bool {
-    fn replacement(change: &Change) -> bool {
-        matches!(change, Change::Modified(old, new) if old.is_dir() && new.is_file())
-    }
-    actions.iter().any(|action| match action {
-        Action::Local(change) | Action::Remote(change) => replacement(change),
-        Action::Identical(left, right) | Action::Conflict(left, right) => {
-            replacement(left) || replacement(right)
-        }
-        Action::ResolvedLocal((left, right), resolved)
-        | Action::ResolvedRemote((left, right), resolved) => {
-            replacement(left) || replacement(right) || replacement(resolved)
-        }
-    })
 }
 
 fn validate_prepared_report(
@@ -2302,8 +2285,8 @@ struct StreamDetailedChangesResult {
 
 enum StreamDetailedChangesRun {
     Complete(StreamDetailedChangesResult),
+    /// The caller still has to abort a staged attempt on both sides.
     Interrupted,
-    InterruptedCleaned,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2495,7 +2478,7 @@ async fn stream_detailed_changes<R>(
     file_byte_chunks: bool,
     staged_marker_profile: bool,
     staged_attempt_id: Option<&str>,
-    staging_policy: Option<sync_ops::StagingPolicy>,
+    staging: Option<(sync_ops::StagingPolicy, &HashSet<PathBuf>)>,
     interrupt: Option<&InterruptState>,
     progress_mode: StreamProgressMode,
 ) -> Result<StreamDetailedChangesRun>
@@ -2551,7 +2534,7 @@ where
         file_byte_chunks,
         staged_marker_profile,
         staged_attempt_id,
-        staging_policy,
+        staging,
         staged_remote_apply_stream,
         interrupt,
         progress_mode,
@@ -2579,9 +2562,6 @@ where
             } else {
                 Ok(StreamDetailedChangesRun::Interrupted)
             }
-        }
-        Ok(StreamDetailedChangesRun::InterruptedCleaned) => {
-            Ok(StreamDetailedChangesRun::Interrupted)
         }
         Err(primary) => {
             if let Some(attempt_id) = staged_attempt_id {
@@ -2618,7 +2598,7 @@ async fn stream_detailed_changes_started<R>(
     file_byte_chunks: bool,
     staged_marker_profile: bool,
     staged_attempt_id: Option<&str>,
-    staging_policy: Option<sync_ops::StagingPolicy>,
+    staging: Option<(sync_ops::StagingPolicy, &HashSet<PathBuf>)>,
     staged_remote_apply_stream: Option<sync_ops::ApplyStreamId>,
     interrupt: Option<&InterruptState>,
     progress_mode: StreamProgressMode,
@@ -2640,6 +2620,8 @@ where
         tuning.detail_chunk_bytes(),
     );
     let mut local_applier = if let Some(attempt_id) = staged_attempt_id {
+        let (staging_policy, planned_hard_links) =
+            staging.expect("staged apply must provide its staging plan");
         sync_ops::DetailApplier::new_capacity_aware_staged_with_attempt_and_policy(
             local_base.clone(),
             actions.clone(),
@@ -2648,7 +2630,8 @@ where
             attempt_id.to_string(),
             scan_policy,
             apply_options,
-            staging_policy.expect("staged apply must provide a staging policy"),
+            staging_policy,
+            Some(planned_hard_links.clone()),
         )
     } else {
         sync_ops::DetailApplier::new_with_attempt_and_policy(
@@ -2794,19 +2777,7 @@ where
             .finish_preparation_profiled()
             .wrap_err("Couldn't finish local staged preparation")?;
         if interrupt.is_some_and(InterruptState::is_cancel_requested) {
-            let local_cleanup = prepared.abort().err();
-            let remote_cleanup = remote
-                .abort_staged_apply(attempt_id.to_string())
-                .await
-                .err();
-            if local_cleanup.is_some() || remote_cleanup.is_some() {
-                return Err(add_staged_cleanup_context(
-                    eyre!("sync interrupted while finishing staged preparation"),
-                    local_cleanup,
-                    remote_cleanup,
-                ));
-            }
-            return Ok(StreamDetailedChangesRun::InterruptedCleaned);
+            return Ok(StreamDetailedChangesRun::Interrupted);
         }
         let local_report = prepared.report();
         local_apply_duration += start.elapsed();
@@ -3220,6 +3191,42 @@ fn require_remote_capability(info: &rpc::ServerInfo, capability: &str) -> Result
     ))
 }
 
+/// Peers without hard-link isolation change such files in place, which needs no space.
+async fn find_hard_linked_targets<R>(
+    remote: &R,
+    remote_info: &rpc::ServerInfo,
+    local_base: &Path,
+    actions: &Actions,
+    remote_actions: &Actions,
+) -> Result<sync_ops::HardLinkedTargets>
+where
+    R: DuetServerAsync,
+{
+    let local = sync_ops::hard_linked_files(local_base, sync_ops::file_metadata_targets(actions))?;
+    let paths = sync_ops::file_metadata_targets(remote_actions);
+    let remote = if !paths.is_empty()
+        && has_remote_capability(remote_info, rpc::CAPABILITY_HARD_LINK_ISOLATION)
+    {
+        remote
+            .hard_linked_files(paths)
+            .await
+            .map_err(|e| remote_rpc_error("Couldn't inspect remote hard links", e))?
+    } else {
+        Default::default()
+    };
+    Ok(sync_ops::HardLinkedTargets { local, remote })
+}
+
+/// Older peers fail after they have started to apply such a replacement, or while they
+/// complete it, whichever side the directory is on.
+fn require_directory_replacement_support(info: &rpc::ServerInfo, actions: &Actions) -> Result<()> {
+    if sync_ops::replaces_directory_with_file(actions) {
+        require_remote_capability(info, rpc::CAPABILITY_STAGED_DIRECTORY_TO_FILE)
+            .wrap_err("Cannot replace a directory with a file")?;
+    }
+    Ok(())
+}
+
 fn actions_require_creatable_added_parents(actions: &Actions) -> bool {
     actions.iter().any(|action| {
         matches!(
@@ -3570,8 +3577,17 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
         } else {
             resolution::resolve_interactive(actions, verbose)?
         };
+        let discards = resolution::keep_directories_of_resolved_entries(actions);
         resolution::show_actions(&actions, verbose);
-        resolution
+        if discards && matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
+            // The plan that was accepted did not show this yet.
+            match resolution::confirm(&console::Term::stdout())? {
+                AllResolution::Proceed => resolution,
+                declined => declined,
+            }
+        } else {
+            resolution
+        }
     } else {
         resolution::show_actions(&actions, verbose);
         if yes && num_conflicts == 0 {
@@ -4550,6 +4566,43 @@ mod tests {
 
         assert!(error.contains("0.3.2"));
         assert!(error.contains(rpc::CAPABILITY_PROFILE_FILE_STATE_DIR));
+    }
+
+    #[test]
+    fn directories_are_replaced_with_files_only_with_a_supporting_peer() {
+        let mut info = rpc::ServerInfo {
+            protocol_version: rpc::PROTOCOL_VERSION,
+            duet_version: "0.9.2".to_string(),
+            capabilities: vec![
+                rpc::CAPABILITY_STREAMED_DETAIL_BATCHES.to_string(),
+                rpc::CAPABILITY_STAGED_APPLY.to_string(),
+                rpc::CAPABILITY_STAGING_CAPACITY.to_string(),
+                rpc::CAPABILITY_STAGING_RESERVE_ENFORCEMENT.to_string(),
+            ],
+        };
+        let directory = scan::DirEntryWithMeta::test_dir(PathBuf::from("path"));
+        let file = scan::DirEntryWithMeta::test_file(PathBuf::from("path"), 1);
+        let replacement = Change::Modified(directory.clone(), file.clone());
+
+        for action in [
+            Action::Local(replacement.clone()),
+            Action::Remote(replacement),
+        ] {
+            let error = require_directory_replacement_support(&info, &vec![action])
+                .expect_err("an older peer cannot apply the replacement");
+            let error = format!("{:#}", error);
+            assert!(error.contains("Cannot replace a directory"), "{}", error);
+            assert!(error.contains("upgrade remote duet"), "{}", error);
+        }
+        let creation = Action::Remote(Change::Modified(file, directory));
+        require_directory_replacement_support(&info, &vec![creation]).unwrap();
+
+        info.capabilities
+            .push(rpc::CAPABILITY_STAGED_DIRECTORY_TO_FILE.to_string());
+        let directory = scan::DirEntryWithMeta::test_dir(PathBuf::from("path"));
+        let file = scan::DirEntryWithMeta::test_file(PathBuf::from("path"), 1);
+        let replacement = Action::Remote(Change::Modified(directory, file));
+        require_directory_replacement_support(&info, &vec![replacement]).unwrap();
     }
 
     #[test]

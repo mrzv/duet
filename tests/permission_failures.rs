@@ -532,10 +532,12 @@ fn staged_validation_catches_remote_permission_race_before_commit() {
     let mut child =
         case.sync_child_paused_for("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS", 2_000, &[]);
     wait_for_marker_phase_while_child_runs(&marker, "prepared", &mut child);
-    let guard = PermissionGuard::set(&case.remote, 0o555);
+    let guard = PermissionGuard::set(&remote_link, 0o600);
+    // The abort still has to remove the staging directory from a read-only root.
+    let root_guard = PermissionGuard::set(&case.remote, 0o555);
 
     let output = child.wait_with_output().unwrap();
-    drop(guard);
+    drop((guard, root_guard));
 
     assert_failure(&output);
     assert!(
@@ -585,6 +587,73 @@ fn sigint_after_staged_prepare_aborts_without_mutating_targets() {
     assert!(!remote_marker.exists());
     assert_no_staging_directory(&case.local);
     assert_no_staging_directory(&case.remote);
+}
+
+/// Both sides have to receive a file, and both roots are read-only.
+fn readonly_roots_case() -> (SyncCase, [PathBuf; 2]) {
+    let case = SyncCase::new(&["+."]);
+    write(&case.local.join("seed.txt"), "seed");
+    assert_success(case.sync());
+    write(&case.local.join("from-local.txt"), "local");
+    write(&case.remote.join("from-remote.txt"), "remote");
+    let markers = [
+        apply_marker_for(&case.local_state()),
+        apply_marker_for(&remote_state_file(&case)),
+    ];
+    (case, markers)
+}
+
+#[test]
+fn sigint_after_staged_prepare_cleans_up_readonly_roots() {
+    // Interrupt while only the local side is prepared, and once both are.
+    for side in [0, 1] {
+        let (case, markers) = readonly_roots_case();
+        let guards = [&case.local, &case.remote].map(|root| PermissionGuard::set(root, 0o555));
+
+        let mut child = case.sync_child_with_pause("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS");
+        wait_for_marker_phase_while_child_runs(&markers[side], "prepared", &mut child);
+        send_sigint(&child);
+        let output = child.wait_with_output().unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(6), "stderr:\n{}", stderr);
+        assert!(!stderr.contains("abort"), "stderr:\n{}", stderr);
+        for (root, marker) in [&case.local, &case.remote].iter().zip(&markers) {
+            assert!(!marker.exists());
+            assert_no_staging_directory(root);
+            assert_eq!(mode(root), 0o555);
+        }
+        assert_success(case.sync());
+        assert_eq!(read(&case.remote.join("from-local.txt")), "local");
+        assert_eq!(read(&case.local.join("from-remote.txt")), "remote");
+        assert_eq!(mode(&case.local), 0o555);
+        drop(guards);
+    }
+}
+
+#[test]
+fn failed_cleanup_after_an_interrupt_is_reported_once() {
+    let (case, markers) = readonly_roots_case();
+    let mut child = case.sync_child_with_pause("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS");
+    wait_for_marker_phase_while_child_runs(&markers[0], "prepared", &mut child);
+    let stage = fs::read_dir(&case.local)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".duet-stage-")
+        })
+        .unwrap();
+    write(&stage.join("unexpected"), "not recorded by the attempt");
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+
+    assert_failure(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("local abort:").count(), 1, "{}", stderr);
+    assert!(!stderr.contains("remote abort:"), "{}", stderr);
+    assert!(markers[0].exists());
+    assert!(!markers[1].exists());
 }
 
 #[test]

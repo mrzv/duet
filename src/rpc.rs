@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -54,6 +54,9 @@ pub(crate) const CAPABILITY_STAGED_COMMIT_PROFILE: &str = "staged-commit-profile
 pub(crate) const CAPABILITY_STAGED_VALIDATION_RECEIPT: &str = "staged-validation-receipt-v1";
 pub(crate) const CAPABILITY_STAGED_MARKER_PROFILE: &str = "staged-marker-profile-v1";
 pub(crate) const CAPABILITY_STATE_SESSION: &str = "state-session-v1";
+pub(crate) const CAPABILITY_STAGED_DIRECTORY_TO_FILE: &str = "staged-directory-to-file-v1";
+/// The peer stages private copies of hard-linked files whose metadata changes.
+pub(crate) const CAPABILITY_HARD_LINK_ISOLATION: &str = "hard-link-isolation-v1";
 const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_PROFILE_FILE_STATE_DIR,
     CAPABILITY_STREAMED_DETAILS,
@@ -83,6 +86,8 @@ const CLIENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_STAGED_VALIDATION_RECEIPT,
     CAPABILITY_STAGED_MARKER_PROFILE,
     CAPABILITY_STATE_SESSION,
+    CAPABILITY_STAGED_DIRECTORY_TO_FILE,
+    CAPABILITY_HARD_LINK_ISOLATION,
 ];
 
 pub(crate) fn client_capabilities() -> &'static [&'static str] {
@@ -281,6 +286,9 @@ pub trait DuetServer {
     fn save_unchanged_state(&mut self) -> Result<(), RPCError>;
     /// Check that the snapshot can be saved, without changing it.
     fn preflight_state_save(&self) -> Result<(), RPCError>;
+    /// Find the files among `paths` that have other hard links. The client plans staging
+    /// space for these, so later staged applies refuse to copy any others.
+    fn hard_linked_files(&mut self, paths: Vec<PathBuf>) -> Result<HashSet<PathBuf>, RPCError>;
 }
 
 enum ApplyStream {
@@ -339,6 +347,7 @@ struct DuetServerImpl {
     apply_streams: HashMap<ApplyStreamId, ApplyStream>,
     staged_apply: Option<StagedApplyState>,
     staging_policy: Option<sync::StagingPolicy>,
+    planned_hard_links: Option<HashSet<PathBuf>>,
     next_stream_id: u64,
     tuning: sync::SyncTuning,
     stream_performance: RemoteStreamProfile,
@@ -369,6 +378,7 @@ impl DuetServerImpl {
             apply_streams: HashMap::new(),
             staged_apply: None,
             staging_policy: None,
+            planned_hard_links: None,
             next_stream_id: 1,
             tuning: sync::SyncTuning::legacy(),
             stream_performance: RemoteStreamProfile::default(),
@@ -424,6 +434,7 @@ impl DuetServerImpl {
         self.scope = crate::scan::ScanScope::default();
         self.apply_options = sync::ApplyOptions::default();
         self.staging_policy = None;
+        self.planned_hard_links = None;
         self.header = None;
         self.generation = None;
         self.reset_actions_context();
@@ -1447,6 +1458,7 @@ impl DuetServer for DuetServerImpl {
                 self.scan_policy.clone(),
                 self.apply_options,
                 staging_policy,
+                self.planned_hard_links.clone(),
             )
         } else {
             // Existing staged-apply clients predate policy negotiation. Preserve their
@@ -1765,6 +1777,20 @@ impl DuetServer for DuetServerImpl {
         sync::preflight_state_save(&remote_state)
             .map_err(|e| rpc_report_error("preflight state save", Some(&remote_state), e))
     }
+
+    fn hard_linked_files(&mut self, paths: Vec<PathBuf>) -> Result<HashSet<PathBuf>, RPCError> {
+        if self.base.as_os_str().is_empty() {
+            return Err(rpc_error(
+                "find hard-linked files",
+                None,
+                "synchronization base is not initialized",
+            ));
+        }
+        let linked = sync::hard_linked_files(&self.base, paths)
+            .map_err(|e| rpc_report_error("find hard-linked files", Some(&self.base), e))?;
+        self.planned_hard_links = Some(linked.clone());
+        Ok(linked)
+    }
 }
 
 fn acquire_state_lock(state: &Path) -> Result<StateLock, RPCError> {
@@ -2003,6 +2029,7 @@ mod tests {
         assert!(client.set_state_generation(test_generation()).is_err());
         assert!(client.save_unchanged_state().is_err());
         assert!(client.preflight_state_save().is_err());
+        assert!(client.hard_linked_files(Vec::new()).is_err());
 
         assert_eq!(
             calls.lock().unwrap().as_slice(),
@@ -2048,6 +2075,7 @@ mod tests {
                 ("set_state_generation", 55),
                 ("save_unchanged_state", 56),
                 ("preflight_state_save", 57),
+                ("hard_linked_files", 58),
             ]
         );
     }
@@ -2057,6 +2085,43 @@ mod tests {
         assert_eq!(clamp_rpc_limit(0, 1024), 1);
         assert_eq!(clamp_rpc_limit(512, 1024), 512);
         assert_eq!(clamp_rpc_limit(u32::MAX, 1024), 1024);
+    }
+
+    #[test]
+    fn server_finds_hard_linked_files_below_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = staged_server(&dir);
+        for name in ["linked", "single"] {
+            std::fs::write(server.base.join(name), name).unwrap();
+        }
+        std::fs::hard_link(server.base.join("linked"), dir.path().join("alias")).unwrap();
+
+        let linked = server
+            .hard_linked_files(vec!["linked".into(), "single".into()])
+            .unwrap();
+
+        assert_eq!(linked, HashSet::from([PathBuf::from("linked")]));
+        for path in ["missing", "../alias"] {
+            assert!(server.hard_linked_files(vec![path.into()]).is_err());
+        }
+
+        // Applies know what was planned until the next scan.
+        let old = scan::DirEntryWithMeta::test_file_with_size("single".into(), 6, 1);
+        let mut new = old.clone();
+        new.set_mode(0o100600);
+        server.actions = vec![Action::Local(Change::Modified(old, new))];
+        server
+            .set_staging_policy(sync::StagingPolicy::default())
+            .unwrap();
+        std::fs::hard_link(server.base.join("single"), dir.path().join("late")).unwrap();
+        let stream = server.begin_staged_apply("attempt".to_string()).unwrap();
+        let error = server
+            .finish_staged_prepare(stream, "attempt".to_string())
+            .unwrap_err();
+        assert!(error.to_string().contains("staging space"), "{}", error);
+        server.abort_staged_apply("attempt".to_string()).unwrap();
+        server.reset_changes_context();
+        assert_eq!(server.planned_hard_links, None);
     }
 
     #[test]
@@ -2096,6 +2161,8 @@ mod tests {
                 CAPABILITY_STAGED_VALIDATION_RECEIPT.to_string(),
                 CAPABILITY_STAGED_MARKER_PROFILE.to_string(),
                 CAPABILITY_STATE_SESSION.to_string(),
+                CAPABILITY_STAGED_DIRECTORY_TO_FILE.to_string(),
+                CAPABILITY_HARD_LINK_ISOLATION.to_string(),
             ]
         );
     }
