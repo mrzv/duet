@@ -257,7 +257,7 @@ pub(crate) fn validate_manifest(entries: &[Entry]) -> Result<()> {
     validate_manifest_order(entries)
 }
 
-fn validate_manifest_order(entries: &[Entry]) -> Result<()> {
+pub(crate) fn validate_manifest_order(entries: &[Entry]) -> Result<()> {
     for entries in entries.windows(2) {
         if entries[0].path() >= entries[1].path() {
             return Err(eyre!(

@@ -11,13 +11,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Actions;
+use crate::baseline::BaselineUse;
 use crate::journal::{self, NewJournal};
 use crate::performance::{duration_ms, RemoteStreamProfile};
 use crate::profile;
 use crate::recovery;
 use crate::root::SyncRoot;
 use crate::scan::location::Locations;
-use crate::scan::ScanScope;
+use crate::scan::{ContentDigest, ScanFilter, ScanScope};
 use crate::session::{self, PairGeneration, StateLock, StateSession};
 use crate::state::{Changes, Entries, RemoteScan};
 use crate::sync::{
@@ -85,16 +86,23 @@ rpc_methods! {
     /// Clean up after interrupted syncs. With `reconcile`, both sides have to be compared
     /// before the snapshot is used again.
     fn settle_interrupted(reconcile: bool) -> ();
-    /// With `reconcile`, ignore the snapshot and report everything as added.
+    /// `full_digest` asks for one of everything that the snapshot lists.
     fn scan_changes(
         scope: ScanScope,
         locations: Locations,
         ignore: profile::Ignore,
-        reconcile: bool,
+        baseline: BaselineUse,
+        full_digest: bool,
     ) -> RemoteScan;
+    /// The content digests that the snapshot records for files in the scope of the last
+    /// scan, or for all that the profile includes. Only needed if some have none.
+    fn baseline_contents(everything: bool) -> Vec<Option<ContentDigest>>;
     /// Return everything that the last scan found. Both sides compare this to give up a
     /// V1 snapshot, whose checksums cannot prove contents equal.
     fn prepare_migration() -> Entries;
+    /// The same, but first read all files again. Their digests may come from a snapshot
+    /// that turned out to be wrong.
+    fn reconcile_scope() -> Entries;
     /// Replace the baseline with the last scan, apart from the changes, seen from either
     /// side, that are yet to be applied.
     fn set_migration_baseline(pending: Changes) -> ();
@@ -576,7 +584,8 @@ impl DuetServer {
         scope: ScanScope,
         locations: Locations,
         ignore: profile::Ignore,
-        reconcile: bool,
+        baseline: BaselineUse,
+        full_digest: bool,
     ) -> Result<RemoteScan, RpcError> {
         self.check_no_staged_apply("scan changes")?;
         let remote_id = self
@@ -602,7 +611,9 @@ impl DuetServer {
                 &scope,
                 &locations,
                 &ignore,
-                Some(&remote_state).filter(|_| !reconcile),
+                &remote_state,
+                baseline,
+                full_digest,
             ))
             .map_err(|e| {
                 rpc_report_error("scan changes", Some(&root.path().join(&scope.restrict)), e)
@@ -621,12 +632,46 @@ impl DuetServer {
             migration_needed: context.migration_needed,
             tracked: context.tracked,
             needs_save: context.needs_save,
+            scope_baseline_digest: context.scope_baseline_digest,
+            full_baseline_digest: context.full_baseline_digest,
         })
+    }
+
+    fn baseline_contents(&self, everything: bool) -> Result<Vec<Option<ContentDigest>>, RpcError> {
+        const OPERATION: &str = "compare snapshots";
+        self.initialized_remote_state(OPERATION)?;
+        self.check_no_staged_apply(OPERATION)?;
+        let policy = self
+            .scan_policy
+            .as_ref()
+            .ok_or_else(|| rpc_error(OPERATION, self.base(), "nothing has been scanned"))?;
+        let scope = if everything {
+            ScanScope::default()
+        } else {
+            self.scope.clone()
+        };
+        let filter = ScanFilter::new(&scope, &policy.locations, &policy.ignore)
+            .map_err(|e| rpc_report_error(OPERATION, self.base(), e))?;
+        Ok(crate::baseline::contents(&self.all_old, &filter))
     }
 
     fn prepare_migration(&mut self) -> Result<Entries, RpcError> {
         self.initialized_remote_state("prepare snapshot migration")?;
         self.check_no_staged_apply("prepare snapshot migration")?;
+        Ok(self.current_scan.clone())
+    }
+
+    fn reconcile_scope(&mut self) -> Result<Entries, RpcError> {
+        self.initialized_remote_state("reconcile snapshots")?;
+        self.check_no_staged_apply("reconcile snapshots")?;
+        let root = self.root("reconcile snapshots")?.clone();
+        tokio::runtime::Handle::current()
+            .block_on(crate::state::verify_current(
+                &root,
+                &mut self.current_scan,
+                self.scan_started,
+            ))
+            .map_err(|e| rpc_report_error("reconcile snapshots", self.base(), e))?;
         Ok(self.current_scan.clone())
     }
 
@@ -641,8 +686,8 @@ impl DuetServer {
             &self.scope,
             &self.current_scan,
             &pending,
-        );
-        Ok(())
+        )
+        .map_err(|e| rpc_report_error("set migration baseline", self.base(), e))
     }
 
     fn negotiate_sync_tuning(
@@ -1377,6 +1422,7 @@ mod tests {
                 ScanScope::new(PathBuf::new(), vec![PathBuf::from("excluded")]),
                 locations.clone(),
                 Vec::new(),
+                BaselineUse::Compare,
                 false,
             )
             .unwrap();
@@ -1414,7 +1460,7 @@ mod tests {
             (ScanScope::default(), Vec::new()),
         ] {
             assert!(server
-                .scan_changes(scope, locations, Vec::new(), false)
+                .scan_changes(scope, locations, Vec::new(), BaselineUse::Compare, false)
                 .is_err());
         }
         assert!(!server.changes_ready);
@@ -1486,6 +1532,66 @@ mod tests {
         server.actions_ready = true;
         server.generation = Some(test_generation());
         server
+    }
+
+    #[test]
+    fn baselines_only_change_in_the_scope_of_the_scan() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = staged_server(&dir);
+        server.actions_ready = false;
+        server.session_id = Some("peer".to_string());
+        let base = server.base().unwrap().to_path_buf();
+        std::fs::create_dir_all(base.join("scope/skip")).unwrap();
+        for path in ["other", "scope/in", "scope/skip/a"] {
+            std::fs::write(base.join(path), b"contents").unwrap();
+        }
+        let state = server.remote_state_for_id("peer").unwrap();
+        let recorded: Entries = ["other", "scope/in", "scope/skip/a"]
+            .map(|path| added_file(path, b"old"))
+            .into();
+        crate::state::save_entries(&state, &recorded).unwrap();
+        let before = std::fs::read(&state).unwrap();
+
+        for (scope, outside) in [
+            (
+                ScanScope::new(PathBuf::from("scope"), Vec::new()),
+                &["other", "scoped"][..],
+            ),
+            (
+                ScanScope::new(PathBuf::new(), vec![PathBuf::from("scope/skip")]),
+                &["scope/skip/a", "scope/skip"],
+            ),
+        ] {
+            let locations = vec![Location::Include(PathBuf::new())];
+            server
+                .scan_changes(
+                    scope,
+                    locations,
+                    Vec::new(),
+                    BaselineUse::OutsideScope,
+                    false,
+                )
+                .unwrap();
+            let digest = |server: &DuetServer| crate::baseline::digest(&server.all_old);
+            let unchanged = digest(&server);
+            for path in outside {
+                let mut pending = vec![
+                    Change::Removed(added_file("scope/in", b"old")),
+                    Change::Removed(added_file(path, b"wrong")),
+                ];
+                pending.sort();
+                let error = server.set_migration_baseline(pending).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("outside the scope"), "{}", error);
+                assert_eq!(digest(&server), unchanged);
+                assert_eq!(std::fs::read(&state).unwrap(), before);
+            }
+            let pending = vec![Change::Removed(added_file("scope/in", b"older"))];
+            server.set_migration_baseline(pending).unwrap();
+            assert_ne!(digest(&server), unchanged);
+        }
     }
 
     #[test]
@@ -1662,9 +1768,17 @@ mod tests {
                     .begin_state_session("peer".to_string(), Vec::new())
                     .map(|_| ()),
                 server
-                    .scan_changes(ScanScope::default(), locations(), Vec::new(), false)
+                    .scan_changes(
+                        ScanScope::default(),
+                        locations(),
+                        Vec::new(),
+                        BaselineUse::Compare,
+                        false,
+                    )
                     .map(|_| ()),
                 server.prepare_migration().map(|_| ()),
+                server.reconcile_scope().map(|_| ()),
+                server.baseline_contents(false).map(|_| ()),
                 server.set_migration_baseline(Vec::new()),
                 server.save_unchanged_state(),
                 server.settle_interrupted(true),
@@ -1877,7 +1991,13 @@ mod tests {
 
         // The session itself can go on.
         current
-            .scan_changes(ScanScope::default(), locations(), Vec::new(), false)
+            .scan_changes(
+                ScanScope::default(),
+                locations(),
+                Vec::new(),
+                BaselineUse::Compare,
+                false,
+            )
             .unwrap();
         current.recovery_status("peer".to_string()).unwrap();
         // Recovering another state neither takes over nor gives up the session's lock.
@@ -1987,6 +2107,8 @@ mod tests {
             server.save_unchanged_state(),
             server.set_state_generation(test_generation()),
             server.prepare_migration().map(|_| ()),
+            server.reconcile_scope().map(|_| ()),
+            server.baseline_contents(false).map(|_| ()),
             server.set_migration_baseline(Vec::new()),
         ];
         for result in results {
@@ -2000,6 +2122,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                BaselineUse::Compare,
                 false,
             )
             .map(|_| ())
@@ -2232,6 +2355,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                BaselineUse::Compare,
                 false,
             )
             .await
@@ -2315,6 +2439,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                BaselineUse::Compare,
                 false,
             )
             .unwrap();

@@ -4,6 +4,7 @@ use color_eyre::eyre::{Result, WrapErr};
 use colored::*;
 
 use crate::actions::listing_size;
+use crate::baseline::BaselineUse;
 use crate::recovery::{self, Status};
 use crate::root::SyncRoot;
 use crate::session::{self, StateLock};
@@ -39,6 +40,9 @@ FLAGS:
         --allow-bulk-delete
                          let -b or -y delete everything tracked, or at least 10 files
                          that are half or more of the tracked files, on either side
+        --reconcile     compare both sides without relying on the saved snapshots, in full
+                         or only below <path>, and ask about every difference; what is
+                         outside of <path> or excluded stays as it was saved
         --allow-root-change
                          use the saved snapshots although a sync root has moved
         --profile-performance
@@ -178,7 +182,9 @@ pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<
         &scan::ScanScope::default(),
         &prf.locations,
         &scan_ignore,
-        Some(&statefile),
+        &statefile,
+        BaselineUse::Compare,
+        false,
     )
     .await?;
 

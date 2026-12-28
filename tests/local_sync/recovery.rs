@@ -29,7 +29,7 @@ fn crash_after_change(case: &SyncCase, side: &str, changes: usize) {
 }
 
 /// The server notices the death of its client on its own time.
-fn wait_for_exit(case: &SyncCase) {
+pub(super) fn wait_for_exit(case: &SyncCase) {
     for state in states(case) {
         let lock = fs::OpenOptions::new()
             .write(true)

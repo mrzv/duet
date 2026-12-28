@@ -35,6 +35,10 @@ impl ScanScope {
         }
     }
 
+    pub fn is_unrestricted(&self) -> bool {
+        self.restrict.as_os_str().is_empty() && self.excludes.is_empty()
+    }
+
     pub fn selected(&self, path: &Path) -> bool {
         path.starts_with(&self.restrict) && !self.is_excluded(path)
     }

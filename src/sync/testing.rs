@@ -327,7 +327,9 @@ pub(super) async fn changes_after_delayed_save(base: &PathBuf, entry: Entry) -> 
         &crate::scan::ScanScope::default(),
         &vec![Location::Include(PathBuf::new())],
         &Vec::new(),
-        Some(&state),
+        &state,
+        crate::baseline::BaselineUse::Compare,
+        false,
     )
     .await
     .unwrap()

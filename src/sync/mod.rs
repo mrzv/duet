@@ -72,6 +72,8 @@ pub use validate::{safe_join, validate_relative_path};
 pub use validate::{
     validate_actions, validate_entries, validate_scan_path, validate_strong_actions,
 };
-pub(crate) use validate::{validate_changes, validate_manifest, validate_strong_change};
+pub(crate) use validate::{
+    validate_changes, validate_manifest, validate_manifest_order, validate_strong_change,
+};
 #[cfg(test)]
 pub(crate) use verify::content_digest;

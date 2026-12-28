@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::actions::{Action, Actions};
+use crate::baseline::{self, BaselineDigest, BaselineUse};
 use crate::limits;
 use crate::profile;
 use crate::progress;
@@ -99,6 +100,17 @@ pub struct LoadedEntries {
     pub saved_at: Option<i64>,
 }
 
+impl LoadedEntries {
+    fn none() -> Self {
+        Self {
+            entries: Vec::new(),
+            format: SnapshotFormat::V3,
+            header: None,
+            saved_at: None,
+        }
+    }
+}
+
 /// The part of a snapshot that can be read without decoding its entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSummary {
@@ -115,6 +127,8 @@ pub struct RemoteScan {
     /// What the snapshot tracked in the scope of the scan.
     pub tracked: EntryCounts,
     pub needs_save: bool,
+    pub scope_baseline_digest: BaselineDigest,
+    pub full_baseline_digest: Option<BaselineDigest>,
 }
 
 #[derive(Debug)]
@@ -129,6 +143,11 @@ pub struct ScanContext {
     /// Whether saving `all_old` would spare later scans from hashing files again,
     /// even if nothing is synchronized.
     pub needs_save: bool,
+    /// What the snapshot recorded in the scope of the scan. Unless it is the same on both
+    /// sides, a difference from the snapshot does not tell which side changed.
+    pub scope_baseline_digest: BaselineDigest,
+    /// The same for everything that the profile includes, if requested.
+    pub full_baseline_digest: Option<BaselineDigest>,
 }
 
 pub fn decode_entries(contents: &[u8]) -> Result<LoadedEntries> {
@@ -205,12 +224,7 @@ pub fn load_entries_with_format(statefile: &Path) -> Result<LoadedEntries> {
         .try_exists()
         .wrap_err_with(|| format!("unable to check state file {}", statefile.display()))?
     {
-        return Ok(LoadedEntries {
-            entries: Vec::new(),
-            format: SnapshotFormat::V3,
-            header: None,
-            saved_at: None,
-        });
+        return Ok(LoadedEntries::none());
     }
     log::debug!("Loading: {}", statefile.display());
     let read = || -> std::io::Result<(Vec<u8>, i64)> {
@@ -224,7 +238,7 @@ pub fn load_entries_with_format(statefile: &Path) -> Result<LoadedEntries> {
         read().wrap_err_with(|| format!("unable to read state file {}", statefile.display()))?;
     let mut loaded = decode_entries(&contents)
         .wrap_err_with(|| format!("unable to decode state file {}", statefile.display()))?;
-    sync::validate_entries("state file", &loaded.entries)?;
+    validate_snapshot(&loaded.entries)?;
     // The file's own mtime guards against this host's clock running ahead of the
     // clock that stamps files, such as a file server's.
     loaded.saved_at = Some(match &loaded.header {
@@ -232,6 +246,13 @@ pub fn load_entries_with_format(statefile: &Path) -> Result<LoadedEntries> {
         None => saved_at,
     });
     Ok(loaded)
+}
+
+/// Entries are looked up by their paths, and both sides compare digests of all of them, so
+/// their order matters.
+fn validate_snapshot(entries: &Entries) -> Result<()> {
+    sync::validate_entries("state file", entries)?;
+    sync::validate_manifest_order(entries).wrap_err("invalid state file")
 }
 
 fn write_entries(
@@ -250,7 +271,7 @@ fn write_entries(
 
 /// Atomically replace a snapshot.
 pub fn save_snapshot(statefile: &Path, entries: &Entries, header: &SnapshotHeader) -> Result<()> {
-    sync::validate_entries("state file", entries)?;
+    validate_snapshot(entries)?;
     if let Some(parent) = statefile.parent() {
         sync::create_dir_all_durable(parent)
             .wrap_err_with(|| format!("unable to create state directory {}", parent.display()))?;
@@ -605,13 +626,20 @@ pub fn pending_changes(actions: &Actions) -> Changes {
 
 /// Replace a baseline that cannot prove contents equal with what the scan found. For
 /// changes that are still pending, both sides record what these replace instead. If the
-/// sync stops after saving only some of them, the next one then finds the rest.
+/// sync stops after saving only some of them, the next one then finds the rest. What is
+/// not in the scope must stay as it is, so nothing changes if a pending change is not.
 pub fn set_migration_baseline(
     entries: &mut Entries,
     scope: &scan::ScanScope,
     current: &Entries,
     pending: &Changes,
-) {
+) -> Result<()> {
+    if let Some(change) = pending.iter().find(|change| !scope.selected(change.path())) {
+        return Err(eyre!(
+            "{} is outside the scope of this sync",
+            crate::actions::show_path(change.path())
+        ));
+    }
     replace_scope(entries, scope, current);
     let is_pending = |entry: &DirEntryWithMeta| {
         pending
@@ -629,6 +657,7 @@ pub fn set_migration_baseline(
         }
     }));
     entries.sort();
+    Ok(())
 }
 
 pub fn changed_bytes(changes: &Changes) -> u64 {
@@ -683,15 +712,40 @@ pub(crate) fn forget_unsettled_identities(entries: &mut Entries, scan_started: i
     }
 }
 
+/// Read everything that a scan found, whatever the snapshot says about it.
+pub async fn verify_current(
+    root: &SyncRoot,
+    current: &mut Entries,
+    scan_started: i64,
+) -> Result<()> {
+    hash_manifest(root, current).await?;
+    forget_unsettled_identities(current, scan_started);
+    Ok(())
+}
+
+/// Compare the files in the scope with the snapshot. A `full_digest` takes time for the
+/// whole snapshot, even if the scope is small.
 pub async fn old_and_changes(
     root: &SyncRoot,
     scope: &scan::ScanScope,
     locations: &Locations,
     ignore: &profile::Ignore,
-    statefile: Option<&PathBuf>,
+    statefile: &PathBuf,
+    baseline: BaselineUse,
+    full_digest: bool,
 ) -> Result<ScanContext> {
     let scan_started = unix_seconds();
-    old_and_changes_since(scan_started, root, scope, locations, ignore, statefile).await
+    old_and_changes_since(
+        scan_started,
+        root,
+        scope,
+        locations,
+        ignore,
+        statefile,
+        baseline,
+        full_digest,
+    )
+    .await
 }
 
 async fn old_and_changes_since(
@@ -700,18 +754,16 @@ async fn old_and_changes_since(
     scope: &scan::ScanScope,
     locations: &Locations,
     ignore: &profile::Ignore,
-    statefile: Option<&PathBuf>,
+    statefile: &PathBuf,
+    baseline: BaselineUse,
+    full_digest: bool,
 ) -> Result<ScanContext> {
     let restricted_current_scan = scan_scope_entries(root, scope, locations, ignore);
     let loaded = async {
-        match statefile {
-            Some(path) => load_entries_with_format(path),
-            None => Ok(LoadedEntries {
-                entries: Vec::new(),
-                format: SnapshotFormat::V3,
-                header: None,
-                saved_at: None,
-            }),
+        if baseline == BaselineUse::Ignore {
+            Ok(LoadedEntries::none())
+        } else {
+            load_entries_with_format(statefile)
         }
     };
     let (loaded, current) = tokio::join!(loaded, restricted_current_scan);
@@ -750,6 +802,16 @@ async fn old_and_changes_since(
         restricted_old.retain(|old| excluded.binary_search(old.path()).is_err());
     }
     let tracked = EntryCounts::of(restricted_old.iter().copied());
+    let scope_baseline_digest = baseline::digest(restricted_old.iter().copied());
+    let full_baseline_digest = if !full_digest {
+        None
+    } else if scope.is_unrestricted() {
+        Some(scope_baseline_digest)
+    } else {
+        let filter = scan::ScanFilter::new(&scan::ScanScope::default(), locations, ignore)?;
+        let included = all_old.iter().filter(|old| filter.reports(old.path()));
+        Some(baseline::digest(included))
+    };
     if format == SnapshotFormat::LegacyV1 {
         log::debug!("loaded headerless V1 snapshot");
     }
@@ -780,7 +842,7 @@ async fn old_and_changes_since(
         }
     }
 
-    if migration_needed {
+    if migration_needed || baseline == BaselineUse::OutsideScope {
         hash_manifest(root, &mut current).await?;
     } else {
         let work = unhashed
@@ -834,6 +896,9 @@ async fn old_and_changes_since(
             old.forget_precise_identity();
         }
     }
+    if baseline == BaselineUse::OutsideScope {
+        changes.clear();
+    }
 
     Ok(ScanContext {
         all_old,
@@ -843,6 +908,8 @@ async fn old_and_changes_since(
         scan_started,
         tracked,
         needs_save,
+        scope_baseline_digest,
+        full_baseline_digest,
     })
 }
 
@@ -1217,7 +1284,9 @@ mod tests {
             &scan::ScanScope::default(),
             &locations,
             &Vec::new(),
-            Some(&state_path),
+            &state_path,
+            BaselineUse::Compare,
+            false,
         )
         .await
         .unwrap();
@@ -1382,7 +1451,9 @@ mod tests {
                 &scope,
                 &vec![crate::scan::location::Location::Include(PathBuf::new())],
                 &Vec::new(),
-                Some(&self.state),
+                &self.state,
+                BaselineUse::Compare,
+                false,
             )
             .await
             .unwrap()
@@ -1632,7 +1703,9 @@ mod tests {
             &scan::ScanScope::new(PathBuf::from("scope"), Vec::new()),
             &locations,
             &Vec::new(),
-            Some(&state_path),
+            &state_path,
+            BaselineUse::Compare,
+            false,
         )
         .await
         .unwrap();
@@ -1686,7 +1759,9 @@ mod tests {
             &excluded_scope,
             &locations,
             &Vec::new(),
-            Some(&state_path),
+            &state_path,
+            BaselineUse::Compare,
+            false,
         )
         .await
         .unwrap();
@@ -1706,7 +1781,9 @@ mod tests {
             &scan::ScanScope::new(PathBuf::from("tree"), Vec::new()),
             &locations,
             &Vec::new(),
-            Some(&state_path),
+            &state_path,
+            BaselineUse::Compare,
+            false,
         )
         .await
         .unwrap();
@@ -1773,7 +1850,7 @@ mod tests {
         ];
         let scope = scan::ScanScope::new(PathBuf::from("s"), Vec::new());
 
-        set_migration_baseline(&mut entries, &scope, &current, &pending);
+        set_migration_baseline(&mut entries, &scope, &current, &pending).unwrap();
 
         let found = entries
             .iter()
@@ -1827,6 +1904,199 @@ mod tests {
         assert_eq!(entries[0].digest(), Some(sync::content_digest(b"original")));
     }
 
+    async fn scan(
+        baseline: &Baseline,
+        scope: &str,
+        ignore: &[&str],
+        baseline_use: BaselineUse,
+        full_digest: bool,
+    ) -> ScanContext {
+        old_and_changes_since(
+            i64::MAX,
+            &SyncRoot::open(&baseline.base).unwrap(),
+            &scan::ScanScope::new(PathBuf::from(scope), Vec::new()),
+            &vec![crate::scan::location::Location::Include(PathBuf::new())],
+            &ignore.iter().map(ToString::to_string).collect(),
+            &baseline.state,
+            baseline_use,
+            full_digest,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scans_can_take_only_what_is_out_of_scope_from_the_snapshot() {
+        let baseline = Baseline::new(b"updated").await;
+        baseline.record_as(b"initial", true);
+        let mut entries = load_entries_with_format(&baseline.state).unwrap().entries;
+        entries.push(digested_file("other", b"unrelated"));
+        save_entries(&baseline.state, &entries).unwrap();
+        baseline.date_snapshot(3600);
+        let updated = Some(crate::sync::content_digest(b"updated"));
+
+        let trusting = scan(&baseline, "file", &[], BaselineUse::Compare, false).await;
+        assert_ne!(trusting.current[0].digest(), updated);
+
+        let context = scan(&baseline, "file", &[], BaselineUse::OutsideScope, false).await;
+        assert_eq!(context.current[0].digest(), updated);
+        assert!(context.changes.is_empty());
+        let other = find_entry(&context.all_old, Path::new("other")).unwrap();
+        let other = &context.all_old[other];
+        assert_eq!(other.digest(), entries[1].digest());
+        assert!(other.has_precise_identity());
+        assert_eq!(
+            context.scope_baseline_digest,
+            trusting.scope_baseline_digest
+        );
+
+        let context = scan(&baseline, "", &[], BaselineUse::Ignore, false).await;
+        assert_eq!(context.changes.len(), 1);
+        assert!(context.all_old.is_empty());
+        assert_eq!(context.scope_baseline_digest, baseline::digest([]));
+
+        // The same for a scan that has already trusted the snapshot.
+        let mut current = trusting.current;
+        let root = SyncRoot::open(&baseline.base).unwrap();
+        verify_current(&root, &mut current, i64::MAX).await.unwrap();
+        assert_eq!(current[0].digest(), updated);
+        assert!(current[0].has_precise_identity());
+        verify_current(&root, &mut current, 0).await.unwrap();
+        assert!(!current[0].has_precise_identity());
+    }
+
+    /// Such a file may have changed since the old snapshot without a visible trace. The new
+    /// one is saved too late to tell, so it must not vouch for the file.
+    #[tokio::test]
+    async fn unsettled_files_out_of_scope_are_read_later() {
+        for baseline_use in [BaselineUse::Compare, BaselineUse::OutsideScope] {
+            let baseline = Baseline::new(b"scanned").await;
+            let other = baseline.base.join("other");
+            std::fs::write(&other, b"updated").unwrap();
+            let mut entries = load_entries_with_format(&baseline.state).unwrap().entries;
+            let mut entry = DirEntryWithMeta::test_file_from_path(PathBuf::from("other"), &other);
+            entry.set_digest(Some(sync::content_digest(b"initial")));
+            entries.push(entry);
+            save_entries(&baseline.state, &entries).unwrap();
+
+            for (seconds_after_file, settled) in [(3600, true), (-1, false)] {
+                baseline.date_snapshot(seconds_after_file);
+                let context = scan(&baseline, "file", &[], baseline_use, false).await;
+                assert_eq!(context.all_old[1].has_precise_identity(), settled);
+                assert_eq!(context.all_old[1].digest(), entries[1].digest());
+                entries = context.all_old;
+            }
+
+            save_entries(&baseline.state, &entries).unwrap();
+            baseline.date_snapshot(3600);
+            let context = scan(&baseline, "", &[], BaselineUse::Compare, false).await;
+            let [Change::Modified(_, new)] = &context.changes[..] else {
+                panic!("expected one modification, got {:?}", context.changes);
+            };
+            assert_eq!(new.digest(), Some(sync::content_digest(b"updated")));
+        }
+    }
+
+    #[test]
+    fn unsorted_and_repeated_entries_are_neither_loaded_nor_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        for paths in [["b", "a"], ["a", "a"], ["a-b", "a/b"]] {
+            let entries: Entries = paths.map(|path| digested_file(path, b"contents")).into();
+            std::fs::write(&state, encode_v1(&entries)).unwrap();
+            let error = format!("{:?}", load_entries_with_format(&state).unwrap_err());
+            assert!(error.contains("increasing path order"), "{}", error);
+            assert!(save_entries(&state, &entries).is_err());
+        }
+        // Paths are ordered by component, and not byte by byte.
+        let entries = ["a/b", "a-b"].map(|path| digested_file(path, b"contents"));
+        save_entries(&state, &entries.into()).unwrap();
+        assert_eq!(load_entries_with_format(&state).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn pending_changes_out_of_scope_leave_the_baseline_alone() {
+        let file = |path: &str| digested_file(path, b"old");
+        let paths = ["other", "s-not", "s/in", "s/skip/a"].map(PathBuf::from);
+        let mut entries: Entries = paths
+            .iter()
+            .map(|path| file(path.to_str().unwrap()))
+            .collect();
+        entries.sort();
+        let before = baseline::digest(&entries);
+        let excludes = vec![PathBuf::from("s/skip")];
+        for (restrict, allowed) in [("s", &["s/in"][..]), ("", &["other", "s-not", "s/in"])] {
+            let scope = scan::ScanScope::new(PathBuf::from(restrict), excludes.clone());
+            for path in &paths {
+                let path = path.to_str().unwrap();
+                for change in [
+                    Change::Added(file(path)),
+                    Change::Removed(file(path)),
+                    Change::Modified(file(path), digested_file(path, b"new")),
+                ] {
+                    let mut changed = entries.clone();
+                    // Nothing else is replaced either.
+                    let current = Vec::new();
+                    let result =
+                        set_migration_baseline(&mut changed, &scope, &current, &vec![change]);
+                    assert_eq!(result.is_ok(), allowed.contains(&path), "{}", path);
+                    if let Err(error) = result {
+                        assert!(error.to_string().contains("outside the scope"));
+                        assert_eq!(baseline::digest(&changed), before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn baseline_digests_cover_what_the_profile_still_includes() {
+        let baseline = Baseline::new(b"contents").await;
+        let listed = |paths: &[&str]| {
+            let mut entries: Entries = paths
+                .iter()
+                .map(|path| digested_file(path, b"contents"))
+                .collect();
+            entries.sort();
+            entries
+        };
+        let digests = |full_digest: bool, paths: &[&str], scope: &'static str| {
+            save_entries(&baseline.state, &listed(paths)).unwrap();
+            let baseline = &baseline;
+            async move {
+                let context = scan(
+                    baseline,
+                    scope,
+                    &["*.tmp"],
+                    BaselineUse::Compare,
+                    full_digest,
+                )
+                .await;
+                (context.scope_baseline_digest, context.full_baseline_digest)
+            }
+        };
+        let base = ["dir/a", "file", "other"];
+        let clutter = [&base[..], &["dir/.duet-stage-1/a", "dir/b.tmp", "x.tmp"]].concat();
+        let elsewhere = [&base[..], &["another"]].concat();
+
+        let (scope, full) = digests(false, &base, "dir").await;
+        assert_eq!(scope, baseline::digest(&listed(&["dir/a"])));
+        assert_eq!(full, None);
+        assert_eq!(digests(false, &clutter, "dir").await.0, scope);
+        assert_eq!(digests(false, &elsewhere, "dir").await.0, scope);
+        assert_ne!(digests(false, &["file", "other"], "dir").await.0, scope);
+
+        // On request, there is one about everything else, too.
+        let (scope, full) = digests(true, &base, "dir").await;
+        assert!(full.is_some());
+        assert_eq!(digests(true, &clutter, "dir").await, (scope, full));
+        let (same, other) = digests(true, &elsewhere, "dir").await;
+        assert_eq!(same, scope);
+        assert_ne!(other, full);
+        assert_eq!(digests(true, &base, "").await, (full.unwrap(), full));
+        assert_eq!(digests(true, &clutter, "").await, (full.unwrap(), full));
+    }
+
     #[tokio::test]
     async fn newly_excluded_entries_leave_the_baseline() {
         let baseline = Baseline::new(b"contents").await;
@@ -1854,7 +2124,9 @@ mod tests {
                     &scope,
                     &locations,
                     &ignore,
-                    Some(&state),
+                    &state,
+                    BaselineUse::Compare,
+                    false,
                 )
                 .await
                 .unwrap();

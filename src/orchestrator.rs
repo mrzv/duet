@@ -12,6 +12,7 @@ use colored::*;
 use openssh::{ControlPersist, KnownHosts, Session, SessionBuilder};
 
 use crate::actions::{num_identical, num_unresolved_conflicts, reverse, Action, Actions};
+use crate::baseline::{self, BaselineDigest, BaselineUse};
 use crate::cli::SyncOptions;
 use crate::inbound;
 use crate::journal::{self, NewJournal};
@@ -26,7 +27,9 @@ use crate::resolution::{self, AllResolution};
 use crate::root::SyncRoot;
 use crate::rpc::{self, RpcError};
 use crate::scan::{self, Change};
-use crate::session::{self, PairGeneration, PlannedDeletions, StateLock, StateSession};
+use crate::session::{
+    self, EntryCounts, PairGeneration, PlannedDeletions, StateLock, StateSession,
+};
 use crate::state;
 use crate::sync as sync_ops;
 use crate::sync_error;
@@ -402,13 +405,13 @@ async fn run_sync(
         remote: remote_session,
     };
     let recovery_plan = recovery::plan(&session.local, &session.remote)?;
-    let reconcile = recovery_plan == recovery::Plan::Reconcile;
+    let recovering = recovery_plan == recovery::Plan::Reconcile;
     let reason = if session.was_interrupted() {
         "the previous sync was interrupted"
     } else {
         "the saved snapshots do not match each other"
     };
-    if reconcile && !(scope.restrict.as_os_str().is_empty() && scope.excludes.is_empty()) {
+    if recovering && !scope.is_unrestricted() {
         return Err(eyre!(
             "{reason}, so both sides have to be compared in full. Run \
              {command} without a path or --exclude first"
@@ -416,13 +419,31 @@ async fn run_sync(
     }
     if recovery_plan != recovery::Plan::Nothing && !options.dry_run {
         // Everything that could prevent the recovery has been checked on both sides.
-        recovery::settle(&local_state, reconcile)?;
-        remote.settle_interrupted(reconcile).await
+        recovery::settle(&local_state, recovering)?;
+        remote.settle_interrupted(recovering).await
             .map_err(|e| remote_rpc_error("Couldn't recover the remote side", e))?;
     }
     if let Some(notice) = recovery_notice(recovery_plan, &session, options.dry_run) {
         println!("{notice}");
     }
+    let mut reconciliation = if recovering {
+        Some(Reconciliation::Recovery { reason, command })
+    } else if options.reconcile {
+        Some(Reconciliation::Requested)
+    } else {
+        None
+    };
+    if let Some(notice) = reconciliation.as_ref().and_then(|r| r.notice(&scope)) {
+        println!("{notice}");
+    }
+    let baseline = match reconciliation {
+        Some(Reconciliation::Recovery { .. }) => BaselineUse::Ignore,
+        Some(_) => BaselineUse::OutsideScope,
+        None => BaselineUse::Compare,
+    };
+    // Releases before the V3 format did not check whether both snapshots agree. Saving one
+    // in that format makes them look as if they did, whatever they say about other paths.
+    let full_digest = session.local.header().is_none() || session.remote.header().is_none();
     performance.record_phase("remote_setup", remote_setup_start.elapsed());
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
@@ -430,8 +451,16 @@ async fn run_sync(
 
     let local_fut = async {
         let start = Instant::now();
-        let baseline = Some(&local_state).filter(|_| !reconcile);
-        let result = state::old_and_changes(&local_root, &scope, &locations, &scan_ignore, baseline).await;
+        let result = state::old_and_changes(
+            &local_root,
+            &scope,
+            &locations,
+            &scan_ignore,
+            &local_state,
+            baseline,
+            full_digest,
+        )
+        .await;
         (result, start.elapsed())
     };
     let remote_scope = scope.clone();
@@ -440,7 +469,7 @@ async fn run_sync(
     let remote_fut = async {
         let start = Instant::now();
         let result = remote
-            .scan_changes(remote_scope, remote_locations, remote_ignore, reconcile)
+            .scan_changes(remote_scope, remote_locations, remote_ignore, baseline, full_digest)
             .await
             .map_err(|e| remote_rpc_error("Couldn't get remote changes", e));
         (result, start.elapsed())
@@ -453,8 +482,8 @@ async fn run_sync(
     performance.record_phase("remote_scan_rpc", remote_scan_duration);
     let local_context = local_result?;
     let remote_context = remote_result?;
-    let local_tracked = local_context.tracked;
-    let remote_tracked = remote_context.tracked;
+    let mut local_tracked = local_context.tracked;
+    let mut remote_tracked = remote_context.tracked;
     let local_needs_save = local_context.needs_save;
     let remote_needs_save = remote_context.needs_save;
     let local_scan_started = local_context.scan_started;
@@ -468,8 +497,49 @@ async fn run_sync(
     let filter = scan::ScanFilter::new(&scope, &locations, &scan_ignore)?;
     inbound::validate_changes(&filter, &remote_changes)
         .wrap_err("the remote reported invalid changes")?;
+    let migration_needed = local_context.migration_needed || remote_context.migration_needed;
+    let scope_agrees = baselines_agree(
+        &remote,
+        [
+            local_context.scope_baseline_digest,
+            remote_context.scope_baseline_digest,
+        ],
+        &local_all_old,
+        &filter,
+        false,
+    )
+    .await?;
+    // Most files were not read, but got their digests from these baselines. A migration
+    // only reads those of the side that needs it, and relies on what the baselines list.
+    let verify_current = reconciliation.is_none() && !scope_agrees;
+    if verify_current {
+        let disagreement = Reconciliation::Disagreement;
+        if let Some(notice) = disagreement.notice(&scope) {
+            println!("{notice}");
+        }
+        reconciliation = Some(disagreement);
+    }
+    if scope_agrees {
+        if let (Some(local), Some(remote_digest)) = (
+            local_context.full_baseline_digest,
+            remote_context.full_baseline_digest,
+        ) {
+            let everything =
+                scan::ScanFilter::new(&scan::ScanScope::default(), &locations, &scan_ignore)?;
+            let digests = [local, remote_digest];
+            if !baselines_agree(&remote, digests, &local_all_old, &everything, true).await? {
+                println!(
+                    "Note: the saved snapshots, at least one of them from an older release of duet, \
+                     also disagree outside of {}. This does not affect this sync. Sync those paths, or run \
+                     {command} without a path or --exclude, to reconcile them.",
+                    describe_scope(&scope)
+                );
+            }
+        }
+    }
+    let reconcile = reconciliation.is_some();
     if reconcile {
-        // Without a baseline, there is no telling which side changed.
+        // Without a common baseline, there is no telling which side changed.
         local_changes.clear();
         remote_changes.clear();
     }
@@ -493,17 +563,36 @@ async fn run_sync(
 
     let resolve_start = Instant::now();
     // Both replace the baseline with what the sides have now.
-    let migration =
-        reconcile || local_context.migration_needed || remote_context.migration_needed;
+    let migration = reconcile || migration_needed;
+    let mut local_current = local_context.current;
     let mut actions = if migration {
-        let remote_current = remote.prepare_migration().await
-            .map_err(|e| remote_rpc_error("Couldn't replace the remote baseline", e))?;
+        let remote_current = if verify_current {
+            let start = Instant::now();
+            let (local_result, remote_current) = tokio::join!(
+                state::verify_current(&local_root, &mut local_current, local_scan_started),
+                remote.reconcile_scope(),
+            );
+            performance.record_phase("verify_current", start.elapsed());
+            if interrupt.is_cancel_requested() {
+                return Ok(SyncOutcome::Interrupted);
+            }
+            local_result?;
+            remote_current
+        } else {
+            remote.prepare_migration().await
+        }
+        .map_err(|e| remote_rpc_error("Couldn't replace the remote baseline", e))?;
         inbound::validate_entries(&filter, &remote_current)
             .wrap_err("the remote reported invalid entries")?;
+        if reconcile {
+            // What the snapshots tracked says nothing about what a side would lose.
+            local_tracked = EntryCounts::of(&local_current);
+            remote_tracked = EntryCounts::of(&remote_current);
+        }
         build_migration_actions(
             &local_changes,
             &remote_changes,
-            &local_context.current,
+            &local_current,
             &remote_current,
         )
     } else {
@@ -539,21 +628,25 @@ async fn run_sync(
         return Ok(SyncOutcome::Interrupted);
     }
 
-    if reconcile && resolution == AllResolution::Abort {
-        if options.batch {
-            println!(
-                "Duet cannot tell which versions to keep, because {reason}. Run \
-                 {command} without -b to choose."
-            );
+    if let Some(reconciliation) = &reconciliation {
+        let (reason, command) = (reconciliation.reason(&scope), reconciliation.command());
+        if resolution == AllResolution::Abort {
+            if options.batch {
+                println!(
+                    "Duet cannot tell which versions to keep, because {reason}. Run \
+                     {command} without -b to choose."
+                );
+            }
+            println!("Aborting");
+            return Ok(SyncOutcome::UserAbort);
         }
-        println!("Aborting");
-        return Ok(SyncOutcome::UserAbort);
-    }
-    if reconcile && performance.counters.unresolved_conflicts > 0 && !options.dry_run {
-        return Err(eyre!(
-            "{reason}, so every conflict has to be resolved before syncing \
-             again. Nothing was changed. Run {command} and choose which versions to keep"
-        ));
+        if performance.counters.unresolved_conflicts > 0 && !options.dry_run {
+            return Err(eyre!(
+                "{reason}, so every conflict has to be resolved before syncing \
+                 again. Nothing was changed. Run {command} without -b or -f, and choose which \
+                 versions to keep"
+            ));
+        }
     }
     if migration && performance.counters.unresolved_conflicts > 0 && !options.dry_run {
         return Err(eyre!(
@@ -575,9 +668,9 @@ async fn run_sync(
         state::set_migration_baseline(
             &mut local_all_old,
             &scope,
-            &local_context.current,
+            &local_current,
             &pending,
-        );
+        )?;
     }
 
     if actions.is_empty() && !options.dry_run {
@@ -617,14 +710,17 @@ async fn run_sync(
             }
             performance.record_phase("unchanged_state_save", start.elapsed());
         }
-        if reconcile {
-            println!("Recovered from interrupted sync; both sides match.");
+        if let Some(reconciliation) = &reconciliation {
+            println!("{}", reconciliation.confirmation(&scope));
         }
         report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
 
     if options.dry_run && actions.is_empty() {
+        if reconcile {
+            println!("Both sides match. Without --dry-run, both would save the same snapshot.");
+        }
         performance.counters.active_actions = 0;
         finish_dry_run(
             performance.counters.total_actions,
@@ -1181,6 +1277,114 @@ struct SyncSession {
     pair: PairGeneration,
     local: StateSession,
     remote: StateSession,
+}
+
+/// Whether both snapshots record the same about what `filter` reports, which is
+/// `everything` in the profile or the scope of the last scan. `digests` are of both sides.
+async fn baselines_agree(
+    remote: &rpc::Client,
+    digests: [BaselineDigest; 2],
+    local_all_old: &[scan::DirEntryWithMeta],
+    filter: &scan::ScanFilter,
+    everything: bool,
+) -> Result<bool> {
+    if let Some(agree) = digests[0].agrees_with(&digests[1]) {
+        return Ok(agree);
+    }
+    let remote_contents = remote
+        .baseline_contents(everything)
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't compare the snapshots", e))?;
+    let local_contents = baseline::contents(local_all_old, filter);
+    Ok(baseline::contents_agree(&local_contents, &remote_contents))
+}
+
+/// Why a sync compares both sides without relying on their snapshots.
+enum Reconciliation<'a> {
+    /// The snapshots do not describe the same sync. This always concerns both sides in full.
+    Recovery {
+        reason: &'a str,
+        /// Repeats the sync in full.
+        command: &'a str,
+    },
+    /// The snapshots claim to describe the same sync, but differ in the scope of this one.
+    Disagreement,
+    /// The user wants it.
+    Requested,
+}
+
+impl Reconciliation<'_> {
+    /// What to tell the user before comparing both sides. `recovery_notice` covers the rest.
+    fn notice(&self, scope: &scan::ScanScope) -> Option<String> {
+        let everything = scope.is_unrestricted();
+        let paths = describe_scope(scope);
+        match self {
+            Self::Recovery { .. } => None,
+            Self::Disagreement if everything => Some(
+                "The saved snapshots disagree with each other. Comparing both sides in full."
+                    .to_string(),
+            ),
+            Self::Disagreement => Some(format!(
+                "The saved snapshots disagree about {paths}. Comparing that on both sides, and \
+                 keeping what they say about everything else."
+            )),
+            Self::Requested if everything => {
+                Some("Comparing both sides in full, whatever the saved snapshots say.".to_string())
+            }
+            Self::Requested => Some(format!(
+                "Comparing {paths} on both sides, whatever the saved snapshots say."
+            )),
+        }
+    }
+
+    fn reason(&self, scope: &scan::ScanScope) -> String {
+        match self {
+            Self::Recovery { reason, .. } => reason.to_string(),
+            Self::Disagreement => {
+                format!(
+                    "the saved snapshots disagree about {}",
+                    describe_scope(scope)
+                )
+            }
+            Self::Requested => "--reconcile does not rely on the saved snapshots".to_string(),
+        }
+    }
+
+    /// What to run again if there are unresolved conflicts.
+    fn command(&self) -> &str {
+        match self {
+            Self::Recovery { command, .. } => command,
+            Self::Disagreement | Self::Requested => "the same command",
+        }
+    }
+
+    fn confirmation(&self, scope: &scan::ScanScope) -> String {
+        match self {
+            Self::Recovery { .. } => {
+                "Recovered from interrupted sync; both sides match.".to_string()
+            }
+            Self::Disagreement | Self::Requested => {
+                format!("Reconciled {}; both sides match.", describe_scope(scope))
+            }
+        }
+    }
+}
+
+fn describe_scope(scope: &scan::ScanScope) -> String {
+    let mut paths = if scope.restrict.as_os_str().is_empty() {
+        "everything".to_string()
+    } else {
+        crate::actions::show_path(&scope.restrict)
+    };
+    if !scope.excludes.is_empty() {
+        let excludes: Vec<_> = scope
+            .excludes
+            .iter()
+            .map(crate::actions::show_path)
+            .collect();
+        paths = format!("{paths} except {}", excludes.join(", "));
+    }
+    paths
 }
 
 /// Tell the user what recovering from an interrupted sync did, or would do.
@@ -3146,6 +3350,7 @@ mod tests {
             prune_ignored: false,
             allow_root_change: false,
             allow_bulk_delete: false,
+            reconcile: false,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,

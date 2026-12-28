@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
+#[path = "local_sync/reconcile.rs"]
+mod reconcile;
 #[path = "local_sync/recovery.rs"]
 mod recovery;
 
@@ -1207,7 +1209,7 @@ fn debug_info_reports_versions_and_tuning() {
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("client version:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 5"), "{}", stdout);
+    assert!(stdout.contains("protocol: 6"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
 }
@@ -1248,7 +1250,7 @@ fn named_profile_debug_info_reports_versions_and_tuning() {
     assert_success(output);
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 5"), "{}", stdout);
+    assert!(stdout.contains("protocol: 6"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
     assert_eq!(read(&remote.join("a.txt")), "from local");
@@ -2481,7 +2483,7 @@ fn other_protocol_versions_are_refused() {
     assert!(!output.status.success());
     let output = combined_output(&output);
     assert!(output.contains("speaks version 2"), "{}", output);
-    assert!(output.contains("needs version 5"), "{}", output);
+    assert!(output.contains("needs version 6"), "{}", output);
     assert!(elapsed < Duration::from_secs(4), "{:?}", elapsed);
     assert!(!case.remote.join("a.txt").exists());
 }
@@ -2505,7 +2507,7 @@ fn servers_refuse_clients_that_do_not_speak_the_protocol() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("does not speak protocol 5"), "{}", stderr);
+    assert!(stderr.contains("does not speak protocol 6"), "{}", stderr);
     // The log names synchronized files.
     let log = home.path().join(".config/duet/remote.log");
     assert_eq!(fs::metadata(log).unwrap().mode() & 0o7777, 0o600);

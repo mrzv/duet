@@ -1,6 +1,7 @@
 use color_eyre::eyre::Result;
 
 mod actions;
+mod baseline;
 mod cli;
 mod commands;
 mod inbound;

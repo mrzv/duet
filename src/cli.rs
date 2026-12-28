@@ -17,6 +17,7 @@ pub struct SyncOptions {
     pub prune_ignored: bool,
     pub allow_root_change: bool,
     pub allow_bulk_delete: bool,
+    pub reconcile: bool,
     pub excludes: Vec<PathBuf>,
     pub profile_performance: bool,
     pub profile_performance_json: Option<PathBuf>,
@@ -108,6 +109,7 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
         prune_ignored: pargs.contains("--prune-ignored"),
         allow_root_change: pargs.contains("--allow-root-change"),
         allow_bulk_delete: pargs.contains("--allow-bulk-delete"),
+        reconcile: pargs.contains("--reconcile"),
         excludes,
         profile_performance: pargs.contains("--profile-performance"),
         profile_performance_json,
@@ -211,6 +213,7 @@ fn reject_sync_options(options: &SyncOptions) -> Result<()> {
         || options.prune_ignored
         || options.allow_root_change
         || options.allow_bulk_delete
+        || options.reconcile
         || !options.excludes.is_empty()
         || options.profile_performance
         || options.profile_performance_json.is_some()
@@ -232,6 +235,7 @@ fn reject_recover_options(options: &SyncOptions, clear: bool) -> Result<()> {
         || options.prune_ignored
         || options.allow_root_change
         || options.allow_bulk_delete
+        || options.reconcile
         || !options.excludes.is_empty()
         || options.profile_performance
         || options.profile_performance_json.is_some()
@@ -376,6 +380,7 @@ mod tests {
             prune_ignored: false,
             allow_root_change: false,
             allow_bulk_delete: false,
+            reconcile: false,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,
@@ -434,6 +439,7 @@ mod tests {
                     prune_ignored: true,
                     allow_root_change: false,
                     allow_bulk_delete: false,
+                    reconcile: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -492,6 +498,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_reconcile_for_syncs_only() {
+        for (args, reconcile, path) in [
+            (&["work"][..], false, None),
+            (&["--reconcile", "work"], true, None),
+            (&["work", "docs", "--reconcile"], true, Some("docs")),
+            (
+                &["--reconcile", "--exclude", "a", "work", "docs"],
+                true,
+                Some("docs"),
+            ),
+        ] {
+            let Command::Sync {
+                options,
+                path: parsed,
+                ..
+            } = parse_args(args)
+            else {
+                panic!("expected sync command");
+            };
+            assert_eq!(options.reconcile, reconcile, "{:?}", args);
+            assert_eq!(parsed, path.map(PathBuf::from), "{:?}", args);
+        }
+
+        for command in [
+            &["_info", "work"][..],
+            &["_inspect", "state.bin"],
+            &["_snapshot", "work"],
+            &["_changes", "work"],
+            &["_walk", "docs"],
+        ] {
+            let args = [&["--reconcile"], command].concat();
+            assert!(parse_args_error(&args).contains("sync options are not supported"));
+        }
+        for command in ["recover", "_recover"] {
+            for args in [
+                &["--reconcile", command, "work"][..],
+                &["--reconcile", command, "--clear", "work"],
+            ] {
+                assert!(parse_args_error(args).contains("only --clear and --yes"));
+            }
+        }
+        for command in ["--version", "--license", "--server", "--help"] {
+            assert!(parse_args_error(&["--reconcile", command]).contains("unexpected argument"));
+        }
+    }
+
+    #[test]
     fn parses_sync_command_with_debug_info() {
         assert_eq!(
             parse_args(&["--debug-info", "work"]),
@@ -509,6 +562,7 @@ mod tests {
                     prune_ignored: false,
                     allow_root_change: false,
                     allow_bulk_delete: false,
+                    reconcile: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -543,6 +597,7 @@ mod tests {
                     prune_ignored: false,
                     allow_root_change: false,
                     allow_bulk_delete: false,
+                    reconcile: false,
                     excludes: Vec::new(),
                     profile_performance: true,
                     profile_performance_json: Some(PathBuf::from("profile.json")),
@@ -572,6 +627,7 @@ mod tests {
                     prune_ignored: false,
                     allow_root_change: false,
                     allow_bulk_delete: false,
+                    reconcile: false,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
