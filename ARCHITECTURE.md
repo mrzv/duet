@@ -44,7 +44,7 @@ for each wave: exchange signatures & details -> stage -> validate -> commit -> s
 The local process launches a second `duet --server` process for the other side.
 That server can run either as a local child process or over SSH. The two
 processes communicate over stdin/stdout using Duet's length-delimited bincode-2
-transport (Protocol V5).
+transport (Protocol V6).
 
 ## Entry Points
 
@@ -184,17 +184,22 @@ src/profile.rs
 
 src/remote.rs
   Remote endpoint parsing, local/SSH server launch, process-group cleanup, and
-  Protocol V5 client construction.
+  Protocol V6 client construction.
 
 src/transport.rs
-  Protocol V5 wire framing: DUETRPC\0 + version 5 handshake, startup timeout
+  Protocol V6 wire framing: DUETRPC\0 + version 6 handshake, startup timeout
   and stray-output quoting, length-delimited frames, and bounded bincode-2
   encode/decode.
 
 src/rpc.rs
-  Protocol V5 request/response definitions (rpc_methods! macro), DuetServer
+  Protocol V6 request/response definitions (rpc_methods! macro), DuetServer
   implementation, single-stream detail/apply state, and active-staged lock
   protection.
+
+src/baseline.rs
+  Synced-field BaselineDigest (contents, checksums, is_complete), per-file
+  hybrid content comparison, and BaselineUse mode for scanning and scoped
+  reconciliation.
 
 src/session.rs
   StateLock (flock), canonical root opening, mountpoint checks, StateSession,
@@ -397,8 +402,9 @@ avoid walking unrelated parts of large trees.
 - scans the current restricted tree (recording `scan_started` before scanning)
 - loads the saved snapshot, if one exists
 
-State loading uses `try_exists()` and path-aware read/decode errors so permission
-failures are not mistaken for missing state. Entries that a profile now excludes
+State loading uses `try_exists()`, rejects snapshots with unsorted or duplicate
+paths, and returns path-aware read/decode errors so permission failures are not
+mistaken for missing state. Entries that a profile now excludes
 are dropped from each side's baseline without deleting files, adjusting tracked
 counts and marking the snapshot for saving (`needs_save`); legacy internal
 `.duet-stage-*`/`.duet-prune-*` entries are also dropped from the in-memory
@@ -455,6 +461,45 @@ migration entries; `Removed` and old entries may lack digests during migration).
 A faulty or compromised server cannot direct the client to read or write outside
 the requested scope, location rules, or ignore patterns.
 
+### Baseline verification and scoped reconciliation
+
+Every scan computes a `baseline::BaselineDigest` over the canonical synced
+fields of `restricted_old` (regular files: `path`, `synced_mode`, whole-second
+`mtime`, `size`, and BLAKE2b `digest` / Adler-32 `checksum`; directories:
+`path`, `synced_mode`; symlinks: `path`, whole-second `mtime`, raw `target`
+bytes; excluding host-local `ino`, `mtime_nsec`, `ctime`, `ctime_nsec`,
+directory `mtime`/`size`, and symlink `mode`/`size`). `BaselineDigest` holds a
+`contents` hash, a `checksums` hash, and `is_complete`:
+
+- When both sides are complete, `agrees_with()` compares the 32-byte `contents`
+  hashes directly (ignoring Adler-32 checksums).
+- Otherwise (when at least one side has digestless V1/hybrid entries), differing
+  `checksums` hashes immediately report disagreement, while matching `checksums`
+  return `None` and the client fetches per-file digests via
+  `baseline_contents()` to compare every file that has a strong digest on both
+  sides.
+
+If the in-scope baselines disagree, Duet refuses normal 3-way `build_actions()`
+and runs **scoped reconciliation**: both sides freshly re-hash all live files in
+`scope` (`state::verify_current()` locally and `reconcile_scope()` remotely),
+compare the live manifests with `build_migration_actions(&[], &[], ...)`, adopt
+matching entries without creating actions, escalate real differences to
+`Conflict` (which `--force` cannot bypass), use live `EntryCounts` for
+bulk-deletion checks, and replace only the `scope` slice of each snapshot via
+scope-validated `set_migration_baseline()` while advancing `generation` on save
+(out-of-scope synchronized baseline entries are preserved, though host-local
+precise identities on unsettled out-of-scope entries may still be cleared for
+racy-clean protection). Passing `--reconcile` runs this same scoped
+reconciliation directly via `BaselineUse::OutsideScope` (hashing in-scope files
+on the first scan without a second pass), while still requiring an unrestricted
+run if `recovery::Plan::Reconcile` is pending.
+
+When either side loads a pre-V3 snapshot (`header.is_none()`), both sides also
+compute `full_baseline_digest` over all profile-included entries; if the
+in-scope baselines agree but the full baselines disagree, Duet prints a note
+while still allowing a restricted sync to proceed (V3/V3 pairs skip the full
+digest to stay proportional to `scope`).
+
 ## Session Checks And Conflict Resolution
 
 Before scanning, both sides run `session::StateSession::open()`:
@@ -501,16 +546,16 @@ children beneath unresolved directory conflicts). If restoring an ancestor
 discards a replacement file or symlink, Duet reports this and requires explicit
 confirmation for both `y` and `f`.
 
-## RPC Boundary (Protocol V5)
+## RPC Boundary (Protocol V6)
 
-`src/transport.rs` and `src/rpc.rs` implement Duet's Protocol V5 over
+`src/transport.rs` and `src/rpc.rs` implement Duet's Protocol V6 over
 stdin/stdout, replacing the former `essrpc` layer and capability negotiation.
-Both sides must speak `PROTOCOL_VERSION = 5`.
+Both sides must speak `PROTOCOL_VERSION = 6`.
 
 Transport guarantees (`src/transport.rs`):
 
 - **Handshake:** both sides exchange the 12-byte preamble `DUETRPC\0` +
-  little-endian `u32` version `5`. The client enforces a startup timeout
+  little-endian `u32` version `6`. The client enforces a startup timeout
   (default 30 seconds, overridable via `DUET_STARTUP_TIMEOUT_MS`). Stray output
   from remote shell startup files (such as `.bashrc`) fails immediately and
   quotes up to 256 bytes of the unexpected text.
@@ -525,7 +570,8 @@ RPC methods are declared once via the `rpc_methods!` macro in `src/rpc.rs`:
 - **Setup & session:** `set_base`, `set_remote_state_dir`, `server_info`,
   `select_remote_state_id`, `set_prune_patterns`, `begin_state_session`,
   `settle_interrupted`
-- **Scanning & V1 migration:** `scan_changes`, `prepare_migration`,
+- **Scanning, baseline verification & reconciliation/migration:** `scan_changes`,
+  `baseline_contents`, `prepare_migration`, `reconcile_scope`,
   `set_migration_baseline`
 - **Tuning, preflight & planning:** `negotiate_sync_tuning`,
   `set_state_generation`, `preflight_state_save`, `save_unchanged_state`,
@@ -545,7 +591,7 @@ at a time, and rejects `set_base`, `set_remote_state_dir`,
 so its context and `StateLock` can never be replaced mid-attempt.
 
 `ServerInfo` carries `duet_version`, and `--debug-info` prints client/server
-versions, protocol version `5`, and the negotiated `SyncTuning`.
+versions, protocol version `6`, and the negotiated `SyncTuning`.
 
 `rpc::server()` uses `DUET_SERVER_LOG` (`rpc::SERVER_LOG_ENV`) when provided or
 falls back to `~/.config/duet/remote.log` (created with mode `0600`), and serves

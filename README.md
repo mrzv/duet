@@ -26,6 +26,9 @@ FLAGS:
         --allow-bulk-delete
                          let -b or -y delete everything tracked, or at least 10 files
                          that are half or more of the tracked files, on either side
+        --reconcile     compare both sides without relying on the saved snapshots, in full
+                         or only below <path>, and ask about every difference; what is
+                         outside of <path> or excluded stays as it was saved
         --allow-root-change
                          use the saved snapshots although a sync root has moved
         --profile-performance
@@ -224,7 +227,7 @@ problem and rerun the sync.
 ## Compatibility and SSH Caveat
 
 Both sides must run a Duet binary speaking the same protocol version (currently
-protocol 5); upgrade both machines together. Snapshots from older releases (V1
+protocol 6); upgrade both machines together. Snapshots from older releases (V1
 and V2) are still read and are upgraded to V3 on the next sync that saves state;
 older Duet releases cannot read V3 snapshots or V4 recovery journals.
 
@@ -355,6 +358,28 @@ If a sync is interrupted, you do not normally need manual cleanup: **run
   conflict so nothing is deleted or overwritten by guesswork. Under `-b`, Duet
   stops and lists those conflicts. Restricted paths and `--exclude` are refused
   until an unrestricted run completes recovery.
+
+### Baseline verification and `--reconcile`
+
+On every sync, both sides compare a digest of what their saved snapshots record
+for the requested scope. If the two snapshots disagree about that scope, Duet
+automatically reconciles just that scope: it re-reads the live files in scope on
+both sides, adopts entries that already match without copying or prompting,
+presents every real difference as a conflict (`--force` cannot bypass unresolved
+reconciliation conflicts), and updates only that scope's slice of both snapshots
+without touching out-of-scope baseline entries. When upgrading older (pre-V3)
+snapshots during a restricted sync and the in-scope baselines agree, Duet also
+checks whether out-of-scope entries disagree and prints a note if they do, while
+still letting the restricted sync proceed (if the requested scope itself
+disagrees, Duet reconciles the requested scope without printing that note, and
+checks other paths when they are next synced).
+
+Pass `--reconcile` to run this same comparison on demand — either across the
+entire profile (`duet --reconcile <profile>`) or restricted to a subtree
+(`duet --reconcile <profile> <path>`, with or without `--exclude`), leaving
+out-of-scope snapshot entries as saved. If full-tree recovery is already pending
+from an interrupted sync or mismatched/missing snapshots, an unrestricted run is
+still required first.
 
 ### Inspecting or clearing manually
 
