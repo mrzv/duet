@@ -917,13 +917,10 @@ fn read_directory(
         }
 
         if !is_dir && !is_symlink && file_type != libc::S_IFREG {
-            if context.scope.selected(relative_path) {
-                return Err(eyre!(
-                    "unsupported special file in sync tree: {}",
-                    display_path(&path)
-                ));
+            if context.scope.selected(relative_path) && location.is_include() {
+                return Err(unsupported_special_file_error(file_type, &path));
             }
-            log::trace!("Skipping special file outside restriction: {:?}", path);
+            log::trace!("Skipping special file outside sync selection: {:?}", path);
             continue;
         }
 
@@ -995,6 +992,27 @@ fn filesystem_boundary_error(path: &Path) -> color_eyre::eyre::Report {
     eyre!(
         "refusing to cross filesystem boundary at {}",
         display_path(&path)
+    )
+}
+
+fn unsupported_special_file_error(
+    file_type: libc::mode_t,
+    path: &Path,
+) -> color_eyre::eyre::Report {
+    let kind = match file_type {
+        libc::S_IFSOCK => Some("Unix socket"),
+        libc::S_IFIFO => Some("FIFO"),
+        libc::S_IFCHR => Some("character device"),
+        libc::S_IFBLK => Some("block device"),
+        _ => None,
+    };
+    let label = match kind {
+        Some(kind) => format!("unsupported special file ({kind})"),
+        None => "unsupported special file".to_string(),
+    };
+    eyre!(
+        "{label} in sync tree: {} (add a pattern to [ignore] or [prune], exclude it with `-` in the profile, or pass `--exclude`)",
+        display_path(path)
     )
 }
 
@@ -1189,7 +1207,80 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(err.to_string().contains("unsupported special file"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unsupported special file (Unix socket)"),
+            "{}",
+            msg
+        );
+        assert!(msg.contains("[ignore]"), "{}", msg);
+        assert!(msg.contains("[prune]"), "{}", msg);
+        assert!(msg.contains("--exclude"), "{}", msg);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_included_fifo_with_specific_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo_path = temp.path().join("pipe");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let err = scan(
+            temp.path(),
+            "",
+            &vec![Location::Include(PathBuf::new())],
+            &Vec::new(),
+            tx,
+        )
+        .await
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains("unsupported special file (FIFO)"), "{}", msg);
+        assert!(msg.contains("[ignore]"), "{}", msg);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn unsupported_special_file_error_names_device_and_unknown_kinds() {
+        let path = Path::new("/tmp/dev");
+        assert!(unsupported_special_file_error(libc::S_IFCHR, path)
+            .to_string()
+            .contains("unsupported special file (character device)"));
+        assert!(unsupported_special_file_error(libc::S_IFBLK, path)
+            .to_string()
+            .contains("unsupported special file (block device)"));
+        let unknown = unsupported_special_file_error(0, path).to_string();
+        assert!(
+            unknown.contains("unsupported special file in sync tree:"),
+            "{}",
+            unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_ignores_excluded_special_file_with_descendant_include() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("socket");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        scan(
+            temp.path(),
+            "",
+            &vec![
+                Location::Include(PathBuf::new()),
+                Location::Exclude(PathBuf::from("socket")),
+                Location::Include(PathBuf::from("socket/child")),
+            ],
+            &Vec::new(),
+            tx,
+        )
+        .await
+        .unwrap();
+
         assert!(rx.recv().await.is_none());
     }
 

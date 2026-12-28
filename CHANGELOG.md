@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Unsupported special-file scan errors now identify the file type (Unix socket, FIFO, character device, or block device) and suggest ignoring or excluding it via `[ignore]`, `[prune]`, profile `-` rules, or `--exclude`.
+
+### Fixed
+
+- Fixed an excluded special file still failing a scan when a profile also contained a descendant include rule beneath it.
+
 ## 0.10.0 - 2026-12-28
 
 ### Added
