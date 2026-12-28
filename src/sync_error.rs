@@ -141,10 +141,6 @@ impl StructuredSyncError {
         if let Some(source) = self.sources.first() {
             rendered.push_str(&format!("; caused by: {}", escape_control_chars(source)));
         }
-        if let Some(recovery) = recovery_line(&self.message) {
-            rendered.push('\n');
-            rendered.push_str(&escape_control_chars(recovery));
-        }
         rendered
     }
 }
@@ -283,13 +279,6 @@ fn first_error_line(message: &str) -> Option<&str> {
     message.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-fn recovery_line(message: &str) -> Option<&str> {
-    message.lines().find_map(|line| {
-        let line = line.trim();
-        line.find("Recovery:").map(|index| &line[index..])
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -336,27 +325,6 @@ mod tests {
         assert!(rendered.contains("remote apply details failed"));
         assert!(rendered.contains("blocked/file.txt"));
         assert!(rendered.contains("permission_denied"));
-    }
-
-    #[test]
-    fn structured_sync_error_rendering_preserves_recovery_advice() {
-        let error = StructuredSyncError {
-            version: 1,
-            side: "remote".to_string(),
-            operation: "check apply recovery".to_string(),
-            path: Some(PathBuf::from("profile.remotes/state")),
-            kind: "other".to_string(),
-            sources: Vec::new(),
-            message: "previous Duet apply attempt did not finish\nRecovery: filesystem changes were applied, but Duet state may not have been saved on this side."
-                .to_string(),
-        };
-        let rpc_error = RpcError::new(RpcErrorKind::Operation, error.to_string());
-
-        let rendered = render_rpc_error(&rpc_error);
-
-        assert!(rendered.contains("remote check apply recovery failed"));
-        assert!(rendered.contains("Recovery: filesystem changes were applied"));
-        assert!(rendered.contains("state may not have been saved"));
     }
 
     #[test]
@@ -445,7 +413,7 @@ mod tests {
             "remote",
             "apply",
             Some(PathBuf::from("bad\x1b[31m\nname")),
-            "failed\x1b[0m\nRecovery: inspect\x07 path",
+            "failed\x1b[0m\x07 path",
         );
 
         assert!(!rendered.contains('\x1b'));

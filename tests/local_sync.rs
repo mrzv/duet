@@ -5,10 +5,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+
+#[path = "local_sync/recovery.rs"]
+mod recovery;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct HeaderFixture {
@@ -898,7 +902,7 @@ fn debug_info_reports_versions_and_tuning() {
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("client version:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 3"), "{}", stdout);
+    assert!(stdout.contains("protocol: 4"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
 }
@@ -939,7 +943,7 @@ fn named_profile_debug_info_reports_versions_and_tuning() {
     assert_success(output);
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 3"), "{}", stdout);
+    assert!(stdout.contains("protocol: 4"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
     assert_eq!(read(&remote.join("a.txt")), "from local");
@@ -1406,7 +1410,7 @@ fn unattended_sync_refuses_to_empty_a_side_of_directories() {
         assert_success(case.sync_with_args(&["--allow-bulk-delete"]));
         assert!(!kept.join("tree").exists());
 
-        // A snapshot without entries still needs its counterpart.
+        // Even a snapshot without entries makes a missing counterpart suspicious.
         let state = if empty_local {
             case.profile.with_extension("snp")
         } else {
@@ -1414,7 +1418,8 @@ fn unattended_sync_refuses_to_empty_a_side_of_directories() {
         };
         fs::remove_file(state).unwrap();
         fs::create_dir(emptied.join("new")).unwrap();
-        assert_refused(case.sync(), "has no saved snapshot");
+        assert_refused(case.sync(), "1 conflicts found");
+        assert!(emptied.join("new").is_dir());
         assert!(!kept.join("new").exists());
     }
 }
@@ -1426,6 +1431,23 @@ fn confirmed_sync(case: &SyncCase) -> (bool, String) {
 
 /// Run a sync on a terminal, sending each answer once its prompt appears.
 fn interactive_sync(case: &SyncCase, args: &[&str], answers: &[(&str, &[u8])]) -> (bool, String) {
+    let mut command = Command::new(duet_bin());
+    command
+        .arg("--profile-file")
+        .arg(&case.profile)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("HOME", &case.home);
+    let (status, output) = run_on_terminal(command, answers, || false);
+    (status.success(), output)
+}
+
+/// Like `interactive_sync`. Also interrupt the command once `interrupt_when` holds.
+fn run_on_terminal(
+    mut command: Command,
+    answers: &[(&str, &[u8])],
+    interrupt_when: impl Fn() -> bool + Sync,
+) -> (std::process::ExitStatus, String) {
     let (mut master, mut slave) = (0, 0);
     let opened = unsafe {
         libc::openpty(
@@ -1439,13 +1461,7 @@ fn interactive_sync(case: &SyncCase, args: &[&str], answers: &[(&str, &[u8])]) -
     assert_eq!(opened, 0);
     let (mut terminal, slave) =
         unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
-    let mut command = Command::new(duet_bin());
     command
-        .arg("--profile-file")
-        .arg(&case.profile)
-        .args(args)
-        .env("NO_COLOR", "1")
-        .env("HOME", &case.home)
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave);
@@ -1455,21 +1471,34 @@ fn interactive_sync(case: &SyncCase, args: &[&str], answers: &[(&str, &[u8])]) -
 
     let (mut output, mut buffer) = (Vec::new(), [0; 4096]);
     let (mut answers, mut searched) = (answers.iter().peekable(), 0);
-    while let Ok(count @ 1..) = terminal.read(&mut buffer) {
-        output.extend_from_slice(&buffer[..count]);
-        while let Some((prompt, answer)) = answers.peek() {
-            let text = String::from_utf8_lossy(&output[searched..]).into_owned();
-            if !text.contains(prompt) {
-                break;
+    let (process, finished) = (child.id() as libc::pid_t, AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::SeqCst) {
+                if interrupt_when() {
+                    assert_eq!(unsafe { libc::kill(process, libc::SIGINT) }, 0);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            searched = output.len();
-            terminal.write_all(answer).unwrap();
-            answers.next();
+        });
+        while let Ok(count @ 1..) = terminal.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..count]);
+            while let Some((prompt, answer)) = answers.peek() {
+                let text = String::from_utf8_lossy(&output[searched..]).into_owned();
+                if !text.contains(prompt) {
+                    break;
+                }
+                searched = output.len();
+                terminal.write_all(answer).unwrap();
+                answers.next();
+            }
         }
-    }
+        finished.store(true, Ordering::SeqCst);
+    });
     let output = String::from_utf8_lossy(&output).into_owned();
     assert!(answers.peek().is_none(), "{}", output);
-    (child.wait().unwrap().success(), output)
+    (child.wait().unwrap(), output)
 }
 
 #[test]
@@ -1531,32 +1560,52 @@ fn missing_mountpoint_on_either_side_stops_the_sync() {
 }
 
 #[test]
-fn snapshots_that_do_not_belong_together_are_refused() {
-    for (index, side) in [(0, "local"), (1, "remote")] {
-        let case = SyncCase::new();
+fn snapshots_of_different_syncs_are_reconciled() {
+    for index in [0, 1] {
+        for missing in [false, true] {
+            let case = SyncCase::new_with_rules("+.\n");
+            for file in ["edited", "same"] {
+                write(&case.local.join(file), "initial");
+            }
+            assert_success(case.sync());
+            let state = states(&case)[index].clone();
+            let outdated = fs::read(&state).unwrap();
+            write(&case.local.join("edited"), "second version");
+            write(&case.local.join("added"), "second version");
+            assert_success(case.sync());
+            if missing {
+                fs::remove_file(&state).unwrap();
+            } else {
+                fs::write(&state, outdated).unwrap();
+            }
+
+            // Both sides are the same, whatever the snapshots say.
+            let output = case.sync();
+            let text = combined_output(&output);
+            assert_success(output);
+            assert!(text.contains("snapshots do not match"), "{}", text);
+            assert!(text.contains("both sides match"), "{}", text);
+            let headers = paired_headers(&case);
+            assert_eq!(headers[0].generation, 3);
+            assert_in_sync(&case);
+        }
+    }
+}
+
+#[test]
+fn snapshots_of_different_pairs_are_refused() {
+    let [case, other] = [SyncCase::new(), SyncCase::new()];
+    for case in [&case, &other] {
         write(&case.local.join("a.txt"), "initial");
         assert_success(case.sync());
-        let state = states(&case)[index].clone();
-        let outdated = fs::read(&state).unwrap();
-        write(&case.local.join("a.txt"), "second version");
-        assert_success(case.sync());
-        write(&case.local.join("a.txt"), "third version");
-
-        let current = fs::read(&state).unwrap();
-        fs::write(&state, outdated).unwrap();
-        assert_refused(case.sync(), "do not describe the same sync");
-
-        fs::remove_file(&state).unwrap();
-        assert_refused(
-            case.sync(),
-            &format!("the {} side has no saved snapshot", side),
-        );
-        assert_eq!(read(&case.remote.join("a.txt")), "second version");
-
-        fs::write(&state, current).unwrap();
-        assert_success(case.sync());
-        assert_eq!(read(&case.remote.join("a.txt")), "third version");
     }
+    fs::copy(&states(&other)[0], &states(&case)[0]).unwrap();
+    write(&case.local.join("a.txt"), "updated");
+    assert_refused(
+        case.sync_with_args(&["--allow-root-change"]),
+        "not saved by the same pair of replicas",
+    );
+    assert_eq!(read(&case.remote.join("a.txt")), "initial");
 }
 
 fn chmod(path: &Path, mode: u32) {
@@ -2127,7 +2176,7 @@ fn other_protocol_versions_are_refused() {
     assert!(!output.status.success());
     let output = combined_output(&output);
     assert!(output.contains("speaks version 2"), "{}", output);
-    assert!(output.contains("needs version 3"), "{}", output);
+    assert!(output.contains("needs version 4"), "{}", output);
     assert!(elapsed < Duration::from_secs(4), "{:?}", elapsed);
     assert!(!case.remote.join("a.txt").exists());
 }
@@ -2151,7 +2200,7 @@ fn servers_refuse_clients_that_do_not_speak_the_protocol() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("does not speak protocol 3"), "{}", stderr);
+    assert!(stderr.contains("does not speak protocol 4"), "{}", stderr);
     // The log names synchronized files.
     let log = home.path().join(".config/duet/remote.log");
     assert_eq!(fs::metadata(log).unwrap().mode() & 0o7777, 0o600);

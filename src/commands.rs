@@ -4,10 +4,11 @@ use color_eyre::eyre::{Result, WrapErr};
 use colored::*;
 
 use crate::actions::listing_size;
+use crate::recovery::{self, Status};
 use crate::root::SyncRoot;
 use crate::session::{self, StateLock};
 use crate::sync_error::{display_path, escape_control_chars, escape_lines};
-use crate::{full, profile, scan, state, sync};
+use crate::{full, profile, scan, state};
 
 mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
@@ -57,14 +58,19 @@ FLAGS:
     -h, --help          prints help information
 
 RECOVERY:
+    A sync that was interrupted needs no special care: run `duet <profile>` again. If
+    files may have changed, that compares both sides in full, and asks about every
+    difference instead of guessing which side is right.
+
     recover <profile-or-statefile>
-        inspect an unfinished local apply marker for a profile or state file
+        explain whether a sync was interrupted on this side, and what to do
     recover --remote <profile>
-        inspect an unfinished remote apply marker for a named profile
+        explain the same about the remote side of a named profile
     recover --clear <profile-or-statefile>
-        inspect and then interactively remove the marker after manual recovery
+        clean up after it without syncing, for example if its recovery journal is
+        damaged; the next sync still compares both sides in full if necessary
     recover --clear --yes <profile-or-statefile>
-        remove the marker without prompting after manual recovery
+        do so without asking
 
     Local recovery accepts a profile name, such as `duet recover cole`, and falls
     back to treating the argument as an explicit state file path when no named
@@ -204,29 +210,22 @@ pub(crate) async fn walk(path: PathBuf) -> Result<()> {
 
 pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
     let statefile = recovery_statefile(&target)?;
-    let report_no_marker = || {
-        println!(
-            "No unfinished Duet apply attempt for {}",
-            display_path(&statefile)
-        )
+    let command = match profile_name_recovery_target(&target) {
+        Some(name) if statefile != target => format!("`duet {}`", escape_control_chars(name)),
+        _ => "`duet <profile>`".to_string(),
     };
     // Without a state directory there is nothing to recover. Locking would create it.
     if let Some(parent) = statefile.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.try_exists()? {
-            report_no_marker();
+            println!("{}", Status::default().describe("local", &command));
             return Ok(());
         }
     }
     let _lock = StateLock::acquire(&statefile)?;
-    match sync::describe_apply_attempt(&statefile)? {
-        Some(description) => {
-            println!("{}", escape_lines(&description));
-            if clear && confirm_clear_recovery_marker(yes)? {
-                sync::clear_apply_attempt(&statefile)?;
-                println!("Removed recovery marker for {}", display_path(&statefile));
-            }
-        }
-        None => report_no_marker(),
+    let status = Status::read(&statefile)?;
+    println!("{}", escape_lines(&status.describe("local", &command)));
+    if clear && status.has_journals() && confirm_clear_recovery(yes)? {
+        println!("{}", recovery::clear(&statefile)?.describe_cleared());
     }
     Ok(())
 }
@@ -250,13 +249,13 @@ fn profile_name_recovery_target(target: &PathBuf) -> Option<&str> {
         .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains('\\'))
 }
 
-pub(crate) fn confirm_clear_recovery_marker(yes: bool) -> Result<bool> {
+pub(crate) fn confirm_clear_recovery(yes: bool) -> Result<bool> {
     if yes {
         return Ok(true);
     }
 
     Ok(dialoguer::Confirm::new()
-        .with_prompt("Remove this recovery marker now? Only do this after inspecting both sides")
+        .with_prompt("Clear it now? Running a sync recovers by itself in most cases")
         .default(false)
         .interact()?)
 }
@@ -264,6 +263,8 @@ pub(crate) fn confirm_clear_recovery_marker(yes: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{self, Phase};
+    use std::path::Path;
 
     #[tokio::test]
     async fn walk_reports_scan_errors() {
@@ -273,62 +274,65 @@ mod tests {
         assert!(walk(missing).await.is_err());
     }
 
-    #[test]
-    fn recover_clear_yes_removes_apply_marker() {
+    struct Interrupted {
+        dir: tempfile::TempDir,
+        state: PathBuf,
+        marker: PathBuf,
+    }
+
+    fn interrupted(phase: Phase) -> Interrupted {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("profile.snp");
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        journal::create_for_test(&state, &root, &[], "attempt", phase);
         let marker = dir.path().join(".profile.snp.duet-apply");
-        std::fs::write(
-            &marker,
-            "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 0\noperation-count: 0\nunstaged-operation-count: 0\n",
-        )
-        .unwrap();
+        assert!(marker.exists());
+        Interrupted { dir, state, marker }
+    }
 
-        recover(state, true, true).unwrap();
+    fn needs_reconciliation(state: &Path) -> bool {
+        state::load_summary(state)
+            .unwrap()
+            .and_then(|snapshot| snapshot.header)
+            .map_or(false, |header| header.needs_reconciliation())
+    }
 
-        assert!(!marker.exists());
+    #[test]
+    fn clearing_remembers_whether_files_may_have_changed() {
+        for (phase, reconcile) in [
+            (Phase::Prepared, false),
+            (Phase::Committing, true),
+            (Phase::Finished, false),
+        ] {
+            let case = interrupted(phase);
+            recover(case.state.clone(), false, false).unwrap();
+            assert!(case.marker.exists());
+
+            recover(case.state.clone(), true, true).unwrap();
+
+            assert!(!case.marker.exists());
+            assert_eq!(needs_reconciliation(&case.state), reconcile, "{phase:?}");
+        }
     }
 
     #[test]
     fn recover_refuses_while_the_state_is_in_use() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker = dir.path().join(".profile.snp.duet-apply");
-        std::fs::write(
-            &marker,
-            "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 0\noperation-count: 0\nunstaged-operation-count: 0\n",
-        )
-        .unwrap();
+        let case = interrupted(Phase::Prepared);
 
-        let lock = StateLock::acquire(&state).unwrap();
-        let error = recover(state.clone(), true, true).unwrap_err().to_string();
-        assert!(error.contains("already running"), "{}", error);
-        assert!(marker.exists());
+        let lock = StateLock::acquire(&case.state).unwrap();
+        let error = recover(case.state.clone(), true, true).unwrap_err();
+        assert!(error.to_string().contains("already running"), "{}", error);
+        assert!(case.marker.exists());
 
         drop(lock);
-        recover(state, true, true).unwrap();
-        assert!(!marker.exists());
+        recover(case.state, true, true).unwrap();
+        assert!(!case.marker.exists());
 
         // Looking at a mistyped path must not create anything.
-        let missing = dir.path().join("missing");
+        let missing = case.dir.path().join("missing");
         recover(missing.join("profile.snp"), false, false).unwrap();
         assert!(!missing.exists());
-    }
-
-    #[test]
-    fn recover_treats_explicit_path_as_statefile() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker = dir.path().join(".profile.snp.duet-apply");
-        std::fs::write(
-            &marker,
-            "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 0\noperation-count: 0\nunstaged-operation-count: 0\n",
-        )
-        .unwrap();
-
-        recover(state, true, true).unwrap();
-
-        assert!(!marker.exists());
     }
 
     #[test]
@@ -349,15 +353,26 @@ mod tests {
     }
 
     #[test]
-    fn recover_clear_yes_rejects_malformed_marker() {
+    fn clearing_sets_a_damaged_journal_aside() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("profile.snp");
         let marker = dir.path().join(".profile.snp.duet-apply");
         std::fs::write(&marker, "not a duet marker\n").unwrap();
 
-        assert!(recover(state, true, true).is_err());
+        recover(state.clone(), false, false).unwrap();
+        assert!(marker.exists());
+        recover(state.clone(), true, true).unwrap();
+
+        assert!(!marker.exists());
+        assert!(needs_reconciliation(&state));
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".duet-damaged-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
         assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
+            std::fs::read_to_string(&kept[0]).unwrap(),
             "not a duet marker\n"
         );
     }

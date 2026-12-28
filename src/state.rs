@@ -58,25 +58,34 @@ pub struct SnapshotHeader {
     /// When the scan behind this snapshot started, in Unix seconds. Files touched
     /// later were not verified by it.
     pub saved_at: i64,
-    /// Reserved for resuming an interrupted sync.
+    /// The sync that was interrupted before it could save this snapshot.
     pub pending_checkpoint: Option<String>,
-    /// Reserved for snapshots that must be reconciled before the next sync.
+    /// Whether the entries may no longer describe what either side has.
     pub reconcile_required: bool,
 }
 
 impl SnapshotHeader {
+    /// Whether both sides have to be compared before relying on the entries again.
+    pub fn needs_reconciliation(&self) -> bool {
+        self.reconcile_required || self.pending_checkpoint.is_some()
+    }
+
     fn validate(&self) -> Result<()> {
-        let valid_id = self.pair_id.len() == 32
-            && self
-                .pair_id
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if self.generation == 0 && self.pair_id.is_empty() || self.generation > 0 && valid_id {
+        if self.generation == 0 && self.pair_id.is_empty()
+            || self.generation > 0 && is_pair_id(&self.pair_id)
+        {
             Ok(())
         } else {
             Err(eyre!("invalid snapshot pair id or generation"))
         }
     }
+}
+
+pub(crate) fn is_pair_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +122,6 @@ pub struct ScanContext {
     pub changes: Changes,
     pub current: Entries,
     pub migration_needed: bool,
-    pub header: Option<SnapshotHeader>,
     pub scan_started: i64,
     /// What the snapshot tracked in the scope of the scan.
     pub tracked: EntryCounts,
@@ -707,8 +715,8 @@ async fn old_and_changes_since(
     let LoadedEntries {
         entries: mut all_old,
         format,
-        header,
         saved_at,
+        ..
     } = loaded?;
     // Older releases could record Duet's own leftovers. Scans now skip them, so
     // keeping the baseline would report them as deleted.
@@ -829,7 +837,6 @@ async fn old_and_changes_since(
         changes,
         current,
         migration_needed,
-        header,
         scan_started,
         tracked,
         needs_save,

@@ -270,7 +270,7 @@ impl SyncRoot {
                 match error.raw_os_error() {
                     // Which one a symlink causes depends on the platform.
                     Some(libc::ENOTDIR | libc::ELOOP | libc::EMLINK) => io::Error::new(
-                        error.kind(),
+                        io::ErrorKind::NotADirectory,
                         format!("{} is a symlink or not a directory", path.display()),
                     ),
                     _ => error,

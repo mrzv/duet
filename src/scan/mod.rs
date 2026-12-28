@@ -82,10 +82,15 @@ fn compile_ignore(ignore: &Ignore) -> Result<Regexes> {
     ignore
         .iter()
         .map(|pattern| {
-            fnmatch_regex::glob_to_regex(pattern)
-                .wrap_err_with(|| format!("invalid ignore pattern {pattern}"))
+            compile_glob(pattern).wrap_err_with(|| format!("invalid ignore pattern {pattern}"))
         })
         .collect()
+}
+
+/// Compile a pattern for file names, which may contain line breaks.
+pub(crate) fn compile_glob(pattern: &str) -> Result<Regex> {
+    let regex = fnmatch_regex::glob_to_regex(pattern)?;
+    Ok(Regex::new(&format!("(?s){}", regex.as_str()))?)
 }
 
 /// Decides which paths a scan with the same arguments can report.
@@ -1009,6 +1014,18 @@ mod tests {
                 to: 0,
             },
         }
+    }
+
+    #[test]
+    fn globs_match_whole_names_with_any_characters() {
+        let glob = compile_glob("cache*.?mp").unwrap();
+        for name in ["cache.tmp", "cache\n.tmp", "cache\r\nx.\nmp"] {
+            assert!(glob.is_match(name), "{:?}", name);
+        }
+        for name in ["cache.tmp\n", "x\ncache.tmp", "cache\ntmp"] {
+            assert!(!glob.is_match(name), "{:?}", name);
+        }
+        assert!(compile_glob("[").is_err());
     }
 
     #[test]

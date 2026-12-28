@@ -11,13 +11,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Actions;
+use crate::journal::{self, NewJournal};
 use crate::performance::{duration_ms, RemoteStreamProfile};
 use crate::profile;
+use crate::recovery;
 use crate::root::SyncRoot;
 use crate::scan::location::Locations;
 use crate::scan::ScanScope;
 use crate::session::{self, PairGeneration, StateLock, StateSession};
-use crate::state::{Changes, Entries, RemoteScan, SnapshotHeader};
+use crate::state::{Changes, Entries, RemoteScan};
 use crate::sync::{
     self, ApplyStreamId, DetailFrame, DetailProducer, DetailStreamId, SignatureWithPath,
 };
@@ -80,10 +82,15 @@ rpc_methods! {
     /// Lock the state file until the server exits, and report what must be checked
     /// before scanning.
     fn begin_state_session(remote_id: String, mountpoints: Vec<PathBuf>) -> StateSession;
+    /// Clean up after interrupted syncs. With `reconcile`, both sides have to be compared
+    /// before the snapshot is used again.
+    fn settle_interrupted(reconcile: bool) -> ();
+    /// With `reconcile`, ignore the snapshot and report everything as added.
     fn scan_changes(
         scope: ScanScope,
         locations: Locations,
         ignore: profile::Ignore,
+        reconcile: bool,
     ) -> RemoteScan;
     /// Return everything that the last scan found. Both sides compare this to give up a
     /// V1 snapshot, whose checksums cannot prove contents equal.
@@ -137,8 +144,9 @@ rpc_methods! {
     fn save_staged_state(attempt_id: String) -> sync::StagedMarkerLifecycleProfile;
     fn complete_staged_apply(attempt_id: String) -> sync::StagedMarkerLifecycleProfile;
     fn stream_performance() -> RemoteStreamProfile;
-    fn describe_apply_attempt(remote_id: String) -> Option<String>;
-    fn clear_apply_attempt(remote_id: String) -> ();
+    fn recovery_status(remote_id: String) -> recovery::Status;
+    /// Give up on interrupted syncs. Returns what is left to do.
+    fn clear_interrupted(remote_id: String) -> recovery::Status;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +212,7 @@ enum StagedApplyState {
         state_path: PathBuf,
         prepared: sync::PreparedApply,
     },
+    /// The commit has started or failed, or aborting has failed.
     Committing {
         attempt_id: String,
         state_path: PathBuf,
@@ -245,7 +254,6 @@ struct DuetServer {
     scope: ScanScope,
     state_lock: Option<StateLock>,
     session_id: Option<String>,
-    header: Option<SnapshotHeader>,
     scan_started: i64,
     generation: Option<PairGeneration>,
 }
@@ -274,7 +282,6 @@ impl DuetServer {
             scope: ScanScope::default(),
             state_lock: None,
             session_id: None,
-            header: None,
             scan_started: 0,
             generation: None,
         })
@@ -313,7 +320,6 @@ impl DuetServer {
         self.apply_options = sync::ApplyOptions::default();
         self.staging_policy = sync::StagingPolicy::default();
         self.planned_hard_links.clear();
-        self.header = None;
         self.generation = None;
         self.reset_actions_context();
     }
@@ -363,7 +369,7 @@ impl DuetServer {
         let root = self.root(operation)?;
         root.verify_in_place()
             .map_err(|e| rpc_report_error(operation, self.base(), e))?;
-        let header = generation.header(self.header.as_ref(), root.path(), self.scan_started);
+        let header = generation.header(root.path(), self.scan_started);
         crate::state::save_snapshot(state, &self.all_old, &header)
             .map_err(|e| rpc_report_error(operation, Some(state), e))
     }
@@ -546,8 +552,6 @@ impl DuetServer {
         self.session_id = None;
         let remote_state = self.remote_state_for_id(&remote_id)?;
         self.lock_state(&remote_state)?;
-        sync::check_apply_attempt_clear(&remote_state)
-            .map_err(|e| rpc_report_error("check apply recovery", Some(&remote_state), e))?;
         let session =
             StateSession::open(&remote_state, self.root("open remote state")?, &mountpoints)
                 .map_err(|e| rpc_report_error("open remote state", Some(&remote_state), e))?;
@@ -555,11 +559,23 @@ impl DuetServer {
         Ok(session)
     }
 
+    fn settle_interrupted(&mut self, reconcile: bool) -> Result<(), RpcError> {
+        self.check_no_staged_apply("recover")?;
+        let remote_id = self
+            .session_id
+            .as_ref()
+            .ok_or_else(|| rpc_error("recover", None, "no state session has been started"))?;
+        let remote_state = self.remote_state_for_id(remote_id)?;
+        recovery::settle(&remote_state, reconcile)
+            .map_err(|e| rpc_report_error("recover", Some(&remote_state), e))
+    }
+
     fn scan_changes(
         &mut self,
         scope: ScanScope,
         locations: Locations,
         ignore: profile::Ignore,
+        reconcile: bool,
     ) -> Result<RemoteScan, RpcError> {
         self.check_no_staged_apply("scan changes")?;
         let remote_id = self
@@ -585,7 +601,7 @@ impl DuetServer {
                 &scope,
                 &locations,
                 &ignore,
-                Some(&remote_state),
+                Some(&remote_state).filter(|_| !reconcile),
             ))
             .map_err(|e| {
                 rpc_report_error("scan changes", Some(&root.path().join(&scope.restrict)), e)
@@ -597,7 +613,6 @@ impl DuetServer {
         );
         self.current_scan = context.current;
         self.scope = scope;
-        self.header = context.header;
         self.scan_started = context.scan_started;
         self.changes_ready = true;
         Ok(RemoteScan {
@@ -816,6 +831,13 @@ impl DuetServer {
             self.apply_options,
         )
         .map_err(|e| rpc_report_error("preflight staged apply", self.base(), e))?;
+        let generation = self.generation.as_ref().ok_or_else(|| {
+            rpc_error(
+                "begin staged apply",
+                None,
+                "the snapshot generation must be set before applying changes",
+            )
+        })?;
         let applier = sync::DetailApplier::new(
             root.clone(),
             self.actions.clone(),
@@ -827,13 +849,15 @@ impl DuetServer {
             self.staging_policy,
             self.planned_hard_links.clone(),
         );
-        sync::start_staged_apply_attempt(
-            "remote",
-            &remote_state,
-            root.path(),
-            &self.actions,
-            &attempt_id,
-        )
+        NewJournal {
+            side: "remote",
+            root: &root,
+            state: &remote_state,
+            attempt_id: &attempt_id,
+            pair: generation,
+            actions: &self.actions,
+        }
+        .create()
         .map_err(|e| rpc_report_error("start staged apply", Some(&remote_state), e))?;
 
         let id = ApplyStreamId(self.next_stream_id());
@@ -936,110 +960,69 @@ impl DuetServer {
         Ok((report, profile))
     }
 
+    /// Discard whatever was staged. This even succeeds after a commit has failed, as long
+    /// as it did not get to change any files.
     fn abort_staged_apply(&mut self, attempt_id: String) -> Result<(), RpcError> {
-        let state = self.staged_apply.take().ok_or_else(|| {
-            rpc_error(
-                "abort staged apply",
-                None,
-                "no staged apply attempt is active",
-            )
-        })?;
-        match state {
-            StagedApplyState::Preparing {
-                attempt_id: active_id,
-                state_path,
-                stream,
-            } if active_id == attempt_id => {
-                drop(stream);
-                // Nobody reads the other half of an abandoned exchange.
-                self.detail_stream = None;
-                if let Err(error) = sync::abort_staged_apply_attempt(&state_path, &attempt_id) {
-                    self.staged_apply = Some(StagedApplyState::Preparing {
-                        attempt_id,
-                        state_path: state_path.clone(),
-                        stream: None,
-                    });
-                    return Err(rpc_report_error(
-                        "abort staged apply",
-                        Some(&state_path),
-                        error,
-                    ));
-                }
-                self.staged_apply = Some(StagedApplyState::Aborted {
+        let (active_id, state_path) = match &self.staged_apply {
+            Some(
+                StagedApplyState::Preparing {
                     attempt_id,
                     state_path,
-                });
-                Ok(())
-            }
-            StagedApplyState::Prepared {
-                attempt_id: active_id,
-                state_path,
-                prepared,
-            } if active_id == attempt_id => {
-                self.detail_stream = None;
-                if let Err(error) = sync::abort_staged_apply_attempt(&state_path, &attempt_id) {
-                    drop(prepared);
-                    self.staged_apply = Some(StagedApplyState::Preparing {
-                        attempt_id,
-                        state_path: state_path.clone(),
-                        stream: None,
-                    });
-                    return Err(rpc_report_error(
-                        "abort staged apply",
-                        Some(&state_path),
-                        error,
-                    ));
+                    ..
                 }
-                self.staged_apply = Some(StagedApplyState::Aborted {
+                | StagedApplyState::Prepared {
                     attempt_id,
                     state_path,
-                });
-                Ok(())
-            }
-            StagedApplyState::Aborted {
-                attempt_id: active_id,
-                state_path,
-            } if active_id == attempt_id => {
-                let marker = sync::describe_apply_attempt(&state_path).map_err(|e| {
-                    rpc_report_error("check aborted staged apply", Some(&state_path), e)
-                })?;
-                self.staged_apply = Some(StagedApplyState::Aborted {
-                    attempt_id,
-                    state_path: state_path.clone(),
-                });
-                if marker.is_some() {
-                    Err(rpc_error(
-                        "abort staged apply",
-                        Some(&state_path),
-                        "aborted staged apply still has a recovery marker",
-                    ))
-                } else {
-                    Ok(())
+                    ..
                 }
-            }
-            StagedApplyState::Committing {
-                attempt_id: active_id,
-                state_path,
-            } => {
-                self.staged_apply = Some(StagedApplyState::Committing {
-                    attempt_id: active_id,
-                    state_path: state_path.clone(),
-                });
-                Err(rpc_error(
+                | StagedApplyState::Committing {
+                    attempt_id,
+                    state_path,
+                }
+                | StagedApplyState::Aborted {
+                    attempt_id,
+                    state_path,
+                },
+            ) => (attempt_id, state_path.clone()),
+            Some(StagedApplyState::Committed { state_path, .. }) => {
+                return Err(rpc_error(
                     "abort staged apply",
-                    Some(&state_path),
-                    "cannot abort a staged apply after commit starts",
-                ))
+                    Some(state_path),
+                    "the changes have already been applied",
+                ));
             }
-            other => {
-                self.staged_apply = Some(other);
-                Err(rpc_error(
+            None => {
+                return Err(rpc_error(
                     "abort staged apply",
                     None,
-                    "staged apply attempt ID mismatch or commit has started",
-                ))
+                    "no staged apply attempt is active",
+                ));
             }
+        };
+        if *active_id != attempt_id {
+            return Err(rpc_error(
+                "abort staged apply",
+                Some(&state_path),
+                "staged apply attempt ID mismatch",
+            ));
         }
+        if matches!(self.staged_apply, Some(StagedApplyState::Aborted { .. })) {
+            return Ok(());
+        }
+        // Nobody reads the other half of an abandoned exchange.
+        self.detail_stream = None;
+        // This closes the staged files. From now on, it can only be aborted.
+        self.staged_apply = Some(StagedApplyState::Committing {
+            attempt_id: attempt_id.clone(),
+            state_path: state_path.clone(),
+        });
+        recovery::abort(&state_path, &attempt_id)
+            .map_err(|e| rpc_report_error("abort staged apply", Some(&state_path), e))?;
+        self.staged_apply = Some(StagedApplyState::Aborted {
+            attempt_id,
+            state_path,
+        });
+        Ok(())
     }
 
     fn validate_staged_apply(&mut self, attempt_id: String) -> Result<(), RpcError> {
@@ -1137,7 +1120,7 @@ impl DuetServer {
         }
         let mut profile = sync::StagedMarkerLifecycleProfile::default();
         if !state_save_started {
-            profile = sync::mark_staged_apply_attempt_state_save(&state_path, &attempt_id)
+            profile = journal::start_state_save(&state_path, &attempt_id)
                 .map_err(|e| rpc_report_error("mark staged state save", Some(&state_path), e))?;
             if let Some(StagedApplyState::Committed {
                 state_save_started, ..
@@ -1172,7 +1155,7 @@ impl DuetServer {
                 ));
             }
         };
-        let profile = sync::finish_staged_apply_attempt(&state_path, &attempt_id)
+        let profile = journal::finish(&state_path, &attempt_id)
             .map_err(|e| rpc_report_error("complete staged apply", Some(&state_path), e))?;
         self.staged_apply = None;
         Ok(profile)
@@ -1182,18 +1165,19 @@ impl DuetServer {
         Ok(self.stream_performance.clone())
     }
 
-    fn describe_apply_attempt(&mut self, remote_id: String) -> Result<Option<String>, RpcError> {
+    fn recovery_status(&mut self, remote_id: String) -> Result<recovery::Status, RpcError> {
         let remote_state = self.remote_state_for_id(&remote_id)?;
         let _lock = self.lock_for_recovery(&remote_state)?;
-        sync::describe_apply_attempt(&remote_state)
-            .map_err(|e| rpc_report_error("describe recovery marker", Some(&remote_state), e))
+        recovery::Status::read(&remote_state)
+            .map_err(|e| rpc_report_error("inspect recovery", Some(&remote_state), e))
     }
 
-    fn clear_apply_attempt(&mut self, remote_id: String) -> Result<(), RpcError> {
+    fn clear_interrupted(&mut self, remote_id: String) -> Result<recovery::Status, RpcError> {
+        self.check_no_staged_apply("clear recovery")?;
         let remote_state = self.remote_state_for_id(&remote_id)?;
         let _lock = self.lock_for_recovery(&remote_state)?;
-        sync::clear_apply_attempt(&remote_state)
-            .map_err(|e| rpc_report_error("clear recovery marker", Some(&remote_state), e))
+        recovery::clear(&remote_state)
+            .map_err(|e| rpc_report_error("clear recovery", Some(&remote_state), e))
     }
 }
 
@@ -1290,6 +1274,7 @@ pub async fn server() -> Result<()> {
 mod tests {
     use super::*;
     use crate::actions::Action;
+    use crate::journal::Phase;
     use crate::scan::location::Location;
     use crate::scan::{self, Change};
     use crate::state::SnapshotFormat;
@@ -1383,6 +1368,7 @@ mod tests {
                 ScanScope::new(PathBuf::new(), vec![PathBuf::from("excluded")]),
                 locations.clone(),
                 Vec::new(),
+                false,
             )
             .unwrap();
         assert!(changes.migration_needed);
@@ -1418,7 +1404,9 @@ mod tests {
             // Looking up the rule for the root would panic.
             (ScanScope::default(), Vec::new()),
         ] {
-            assert!(server.scan_changes(scope, locations, Vec::new()).is_err());
+            assert!(server
+                .scan_changes(scope, locations, Vec::new(), false)
+                .is_err());
         }
         assert!(!server.changes_ready);
         assert!(server.scope.excludes.is_empty());
@@ -1470,6 +1458,13 @@ mod tests {
         entry
     }
 
+    /// The phase of the only journal, if there is one.
+    fn phase_of(state: &Path) -> Option<Phase> {
+        let mut interrupted = recovery::inspect(state).unwrap();
+        assert!(interrupted.len() <= 1);
+        interrupted.pop().map(|journal| journal.phase)
+    }
+
     fn staged_server(dir: &tempfile::TempDir) -> DuetServer {
         let base = dir.path().join("base");
         std::fs::create_dir(&base).unwrap();
@@ -1514,16 +1509,7 @@ mod tests {
             b"unchanged"
         );
         let state = server.remote_state_for_id("peer").unwrap();
-        let marker = sync::describe_apply_attempt(&state).unwrap().unwrap();
-        assert!(
-            marker.lines().any(|line| {
-                line.starts_with("phase-slot-v3: ")
-                    && line.contains(" applied ")
-                    && line.ends_with(" prepared")
-            }),
-            "{}",
-            marker
-        );
+        assert_eq!(phase_of(&state), Some(Phase::Prepared));
 
         server.abort_staged_apply("attempt-1".to_string()).unwrap();
         assert!(server
@@ -1585,7 +1571,7 @@ mod tests {
             .unwrap();
 
         server.abort_staged_apply("attempt-1".to_string()).unwrap();
-        assert!(sync::describe_apply_attempt(&state).unwrap().is_none());
+        assert_eq!(phase_of(&state), None);
         assert!(!std::fs::read_dir(server.base().unwrap())
             .unwrap()
             .any(|entry| entry
@@ -1624,7 +1610,7 @@ mod tests {
 
         server.save_staged_state("attempt-1".to_string()).unwrap();
         let state = server.remote_state_for_id("peer").unwrap();
-        assert!(sync::describe_apply_attempt(&state).unwrap().is_some());
+        assert_eq!(phase_of(&state), Some(Phase::StateSave));
         assert_eq!(
             crate::state::load_entries_with_format(&state)
                 .unwrap()
@@ -1637,7 +1623,7 @@ mod tests {
         server
             .complete_staged_apply("attempt-1".to_string())
             .unwrap();
-        assert!(sync::describe_apply_attempt(&state).unwrap().is_none());
+        assert_eq!(phase_of(&state), None);
         assert!(server.staged_apply.is_none());
     }
 
@@ -1667,11 +1653,12 @@ mod tests {
                     .begin_state_session("peer".to_string(), Vec::new())
                     .map(|_| ()),
                 server
-                    .scan_changes(ScanScope::default(), locations(), Vec::new())
+                    .scan_changes(ScanScope::default(), locations(), Vec::new(), false)
                     .map(|_| ()),
                 server.prepare_migration().map(|_| ()),
                 server.set_migration_baseline(Vec::new()),
                 server.save_unchanged_state(),
+                server.settle_interrupted(true),
             ];
             for result in results {
                 let error = result.unwrap_err().to_string();
@@ -1744,38 +1731,58 @@ mod tests {
         assert!(finish_profile.state_save_to_finished_us > 0);
         assert!(finish_profile.marker_unlink_us > 0);
         assert!(finish_profile.marker_parent_sync_us > 0);
-        assert!(sync::describe_apply_attempt(&state).unwrap().is_none());
+        assert_eq!(phase_of(&state), None);
         assert!(server.staged_apply.is_none());
     }
 
     #[test]
-    fn remote_recovery_methods_use_selected_state_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut server = DuetServer::new().unwrap();
-        server.remote_state_dir = dir.path().to_path_buf();
-        let state = dir.path().join("remote-peer");
-        let marker = dir.path().join(".remote-peer.duet-apply");
-        std::fs::write(
-            &marker,
-            "duet-apply-attempt-v1\nside: remote\nphase: apply\npath-count: 0\noperation-count: 0\nunstaged-operation-count: 0\n",
-        )
-        .unwrap();
+    fn interrupted_syncs_are_settled_or_cleared_by_state_file() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        for (clear, commit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut crashed = staged_server(&dir);
+            let stream = crashed.begin_staged_apply("attempt".to_string()).unwrap();
+            crashed
+                .finish_staged_prepare(stream, "attempt".to_string())
+                .unwrap();
+            if commit {
+                crashed.commit_staged_apply("attempt".to_string()).unwrap();
+            }
+            drop(crashed);
 
-        let description = server
-            .describe_apply_attempt("remote-peer".to_string())
-            .unwrap()
-            .unwrap();
-        assert!(
-            description.contains(&state.display().to_string()),
-            "{}",
-            description
-        );
+            let mut server = DuetServer::new().unwrap();
+            server.remote_state_dir = dir.path().join("state");
+            let state = server.remote_state_for_id("peer").unwrap();
+            let other = server.recovery_status("other".to_string()).unwrap();
+            assert_eq!(other, recovery::Status::default());
+            let status = server.recovery_status("peer".to_string()).unwrap();
+            assert_eq!(status.interrupted.len(), 1);
+            assert_eq!(status.interrupted[0].phase.may_have_changed_files(), commit);
+            if clear {
+                let cleared = server.clear_interrupted("peer".to_string()).unwrap();
+                assert!(!cleared.has_journals());
+                assert_eq!(cleared.needs_reconciliation, commit);
+            } else {
+                assert!(server.settle_interrupted(commit).is_err());
+                let base = dir.path().join("base").to_string_lossy().into_owned();
+                server.set_base(base).unwrap();
+                let session = server
+                    .begin_state_session("peer".to_string(), Vec::new())
+                    .unwrap();
+                assert_eq!(session.interrupted, status.interrupted);
+                server.settle_interrupted(commit).unwrap();
+            }
 
-        server
-            .clear_apply_attempt("remote-peer".to_string())
-            .unwrap();
-
-        assert!(!marker.exists());
+            assert_eq!(phase_of(&state), None);
+            let summary = crate::state::load_summary(&state).unwrap();
+            assert_eq!(
+                summary
+                    .and_then(|summary| summary.header)
+                    .map_or(false, |header| header.needs_reconciliation()),
+                commit
+            );
+        }
     }
 
     #[test]
@@ -1856,32 +1863,20 @@ mod tests {
                 .map(|_| ())
         };
         refused(begin(&mut other, "peer"));
-        refused(other.describe_apply_attempt("peer".to_string()).map(|_| ()));
+        refused(other.recovery_status("peer".to_string()).map(|_| ()));
         begin(&mut other, "other").unwrap();
 
         // The session itself can go on.
         current
-            .scan_changes(ScanScope::default(), locations(), Vec::new())
+            .scan_changes(ScanScope::default(), locations(), Vec::new(), false)
             .unwrap();
-        current.describe_apply_attempt("peer".to_string()).unwrap();
+        current.recovery_status("peer".to_string()).unwrap();
         // Recovering another state neither takes over nor gives up the session's lock.
-        refused(
-            current
-                .describe_apply_attempt("other".to_string())
-                .map(|_| ()),
-        );
-        current.describe_apply_attempt("third".to_string()).unwrap();
-        current
-            .clear_apply_attempt("third".to_string())
-            .unwrap_err();
-        new_server()
-            .describe_apply_attempt("third".to_string())
-            .unwrap();
-        refused(
-            new_server()
-                .describe_apply_attempt("peer".to_string())
-                .map(|_| ()),
-        );
+        refused(current.recovery_status("other".to_string()).map(|_| ()));
+        current.recovery_status("third".to_string()).unwrap();
+        current.clear_interrupted("third".to_string()).unwrap();
+        new_server().recovery_status("third".to_string()).unwrap();
+        refused(new_server().recovery_status("peer".to_string()).map(|_| ()));
         drop(current);
         begin(&mut other, "peer").unwrap();
         refused(begin(&mut new_server(), "peer"));
@@ -1996,6 +1991,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                false,
             )
             .map(|_| ())
             .unwrap_err()
@@ -2227,6 +2223,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                false,
             )
             .await
             .unwrap();
@@ -2309,6 +2306,7 @@ mod tests {
                 ScanScope::default(),
                 vec![Location::Include(PathBuf::new())],
                 Vec::new(),
+                false,
             )
             .unwrap();
         let [Change::Added(entry)] = &scanned.changes[..] else {

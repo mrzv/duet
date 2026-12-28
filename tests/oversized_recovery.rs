@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 use blake2_rfc::blake2b::Blake2b;
 use tempfile::TempDir;
 
-const COMMITTED_OPERATIONS: usize = 8_300;
-const COMMITTED_STEPS: usize = 3;
+const OPERATIONS: usize = 4_300;
+const DONE: usize = 4_250;
 const OUTPUT_LIMIT: usize = 128 * 1024;
 
 struct RecoveryCase {
@@ -71,6 +71,15 @@ impl RecoveryCase {
             .unwrap()
     }
 
+    /// The state file and root of one side.
+    fn side(&self, remote: bool) -> (&Path, &Path) {
+        if remote {
+            (&self.remote_state, &self.remote)
+        } else {
+            (&self.state, &self.local)
+        }
+    }
+
     fn recover(&self, remote: bool, clear: bool) -> Output {
         let mut args = vec!["recover"];
         if remote {
@@ -100,99 +109,95 @@ fn assert_success(output: &Output) {
     );
 }
 
-fn assert_summary(output: &Output, phase: &str) {
-    assert_success(output);
+fn output_text(output: &Output) -> String {
     assert!(output.stdout.len() + output.stderr.len() < OUTPUT_LIMIT);
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        text.lines()
-            .any(|line| line.strip_prefix("Effective phase: ") == Some(phase)),
-        "missing effective phase in recovery summary",
-    );
-    let counts = text
-        .lines()
-        .find_map(|line| line.strip_prefix("Journal records: "))
-        .expect("missing journal record totals");
-    let fields: Vec<_> = counts.split(", ").collect();
-    assert!(fields.contains(&format!("committed-operation={COMMITTED_OPERATIONS}").as_str()));
-    assert!(fields.contains(&format!("committed-step={COMMITTED_STEPS}").as_str()));
+    let text = [&output.stdout[..], &output.stderr].concat();
+    String::from_utf8(text).unwrap()
 }
 
-fn write_records(writer: &mut impl Write) {
-    // Complete, individually bounded records; the final step records are beyond
-    // both the preview budget and the old whole-marker 16 MiB ceiling.
-    let parent = "segment/".repeat(256);
-    for index in 0..COMMITTED_OPERATIONS {
-        writeln!(
-            writer,
-            "committed-operation: add-file {parent}file-{index:05}"
-        )
-        .unwrap();
-    }
-    for index in 0..COMMITTED_STEPS {
-        writeln!(writer, "committed-step: publish-file kept-{index}.txt").unwrap();
-    }
+/// Names as a journal has them.
+fn quote(text: &str) -> String {
+    serde_json::to_string(text).unwrap()
 }
 
-fn write_marker(path: &Path, base: &Path, state: &Path, side: &str, v3: bool) {
-    let mut writer = BufWriter::new(File::create(path).unwrap());
-    writeln!(
-        writer,
-        "{}\nside: {side}\nbase: {}\nstate: {}\nattempt-id: oversized-fixture\nphase: {}\npath-count: {COMMITTED_OPERATIONS}\noperation-count: {COMMITTED_OPERATIONS}\nunstaged-operation-count: 0\npaths-truncated: true\noperations-truncated: true",
-        if v3 {
-            "duet-apply-attempt-v2-journal-v3"
-        } else {
-            "duet-apply-attempt-v1"
-        },
-        base.display(),
-        state.display(),
-        if v3 { "preparing" } else { "state-save" },
+fn digest(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Blake2b::new(32);
+    for part in parts {
+        hash.update(part);
+    }
+    let mut digest = [0; 32];
+    digest.copy_from_slice(hash.finalize().as_bytes());
+    digest
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The slots of a journal that got to `applied` of the later phases.
+fn phase_slots(applied: usize, header: [u8; 32]) -> String {
+    let mut previous = header;
+    let phases = [
+        "prepared",
+        "committing",
+        "committed",
+        "state-save",
+        "finished",
+    ];
+    phases
+        .iter()
+        .enumerate()
+        .map(|(index, phase)| {
+            if index >= applied {
+                return format!("phase-slot: {index} pending {} {phase}\n", "0".repeat(64));
+            }
+            previous = digest(&[
+                b"duet journal phase slot v4\0",
+                &(index as u64).to_be_bytes(),
+                &previous,
+                b"oversized-fixture",
+                phase.as_bytes(),
+            ]);
+            let digest = hex(&previous);
+            format!("phase-slot: {index} applied {digest} {phase}\n")
+        })
+        .collect()
+}
+
+/// Write the journal of a sync that stopped shortly before it had applied everything.
+fn write_marker(path: &Path, root: &Path, state: &Path, side: &str, operations: usize) {
+    let mut header = Vec::new();
+    let metadata = fs::metadata(root).unwrap_or_else(|_| fs::metadata("/").unwrap());
+    write!(
+        header,
+        "duet-journal-v4\nside: {}\nroot: {} {} {}\nstate: {}\nattempt-id: \"oversized-fixture\"\n\
+         pair-id: \"0123456789abcdef0123456789abcdef\"\nbase-generation: 1\ntarget-generation: 2\n\
+         operation-count: {operations}\n",
+        quote(side),
+        metadata.dev(),
+        metadata.ino(),
+        quote(root.to_str().unwrap()),
+        quote(state.to_str().unwrap()),
     )
     .unwrap();
-    if v3 {
-        let mut previous = [0; 32];
-        for (sequence, phase) in [
-            "prepared",
-            "committing",
-            "committed",
-            "state-save",
-            "finished",
-        ]
-        .iter()
-        .copied()
-        .enumerate()
-        {
-            let (status, digest) = if phase == "finished" {
-                ("pending", "0".repeat(64))
-            } else {
-                let mut hash = Blake2b::new(32);
-                hash.update(b"duet staged marker fixed phase slot v3\0");
-                hash.update(&(sequence as u64).to_be_bytes());
-                hash.update(&previous);
-                hash.update(b"oversized-fixture");
-                hash.update(phase.as_bytes());
-                let digest = hash.finalize();
-                previous.copy_from_slice(digest.as_bytes());
-                (
-                    "applied",
-                    digest
-                        .as_bytes()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
-                )
-            };
-            writeln!(
-                writer,
-                "phase-slot-v3: {sequence:016x} {status} {digest} {phase}"
-            )
-            .unwrap();
-        }
+    let change = |index| format!("add-file \"{}file-{index:05}\"", "segment/".repeat(256));
+    for index in 0..operations {
+        writeln!(header, "operation: {}", change(index)).unwrap();
     }
-    write_records(&mut writer);
+    let mut previous = digest(&[b"duet journal header v4\0", &header]);
+    let mut writer = BufWriter::new(File::create(path).unwrap());
+    writer.write_all(&header).unwrap();
+    writeln!(writer, "header-digest: {}", hex(&previous)).unwrap();
+    writer
+        .write_all(phase_slots(2, previous).as_bytes())
+        .unwrap();
+    for index in 0..operations.min(DONE) {
+        let record = format!("done: {}", change(index));
+        previous = digest(&[b"duet journal record v4\0", &previous, record.as_bytes()]);
+        writeln!(writer, "{record} {}", hex(&previous[..16])).unwrap();
+    }
     writer.flush().unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(fs::metadata(path).unwrap().len() > 16 * 1024 * 1024);
 }
 
 fn marker_snapshot(path: &Path) -> (u64, u64, u32, u64, Vec<u8>) {
@@ -216,31 +221,27 @@ fn marker_snapshot(path: &Path) -> (u64, u64, u32, u64, Vec<u8>) {
     )
 }
 
-fn inspect_and_clear_v1(remote: bool) {
+fn recovers_from_an_oversized_journal(remote: bool) {
     let case = RecoveryCase::new();
-    let (state, base) = if remote {
-        (&case.remote_state, &case.remote)
-    } else {
-        (&case.state, &case.local)
-    };
+    let (state, root) = case.side(remote);
+    let side = if remote { "remote" } else { "local" };
     let marker = marker_path(state);
-    write_marker(
-        &marker,
-        base,
-        state,
-        if remote { "remote" } else { "local" },
-        false,
-    );
+    write_marker(&marker, root, state, side, OPERATIONS);
+    assert!(fs::metadata(&marker).unwrap().len() > 16 * 1024 * 1024);
     let original_marker = marker_snapshot(&marker);
-    let local_state = fs::read(&case.state).unwrap();
-    let remote_state = fs::read(&case.remote_state).unwrap();
 
-    assert_summary(&case.recover(remote, false), "state-save");
+    let output = case.recover(remote, false);
+    assert_success(&output);
+    let text = output_text(&output);
+    let expected = format!("at least {DONE} of {OPERATIONS} changes done");
+    assert!(text.contains(&expected), "{}", text);
     assert_eq!(marker_snapshot(&marker), original_marker);
-    assert_summary(&case.recover(remote, true), "state-save");
+
+    let output = case.command(&["oversized", "-b"]);
+    assert_success(&output);
+    let text = output_text(&output);
+    assert!(text.contains("both sides match"), "{}", text);
     assert!(!marker.exists());
-    assert_eq!(fs::read(&case.state).unwrap(), local_state);
-    assert_eq!(fs::read(&case.remote_state).unwrap(), remote_state);
     for root in [&case.local, &case.remote] {
         assert_eq!(
             fs::read(root.join("kept.txt")).unwrap(),
@@ -250,22 +251,21 @@ fn inspect_and_clear_v1(remote: bool) {
 }
 
 #[test]
-fn oversized_v1_local_recovery_counts_all_records_and_clears_only_marker() {
-    inspect_and_clear_v1(false);
+fn oversized_local_journals_are_read_completely() {
+    recovers_from_an_oversized_journal(false);
 }
 
 #[test]
-fn oversized_v1_remote_recovery_counts_all_records_and_clears_only_marker() {
-    inspect_and_clear_v1(true);
+fn oversized_remote_journals_are_read_completely() {
+    recovers_from_an_oversized_journal(true);
 }
 
-#[test]
-fn oversized_v3_uses_effective_phase_and_rejects_corruption_after_preview() {
+fn notices_damage_at_the_end(remote: bool) {
     let case = RecoveryCase::new();
-    let marker = marker_path(&case.state);
-    write_marker(&marker, &case.local, &case.state, "local", true);
-    assert_summary(&case.recover(false, false), "state-save");
-
+    let (state, root) = case.side(remote);
+    let marker = marker_path(state);
+    let side = if remote { "remote" } else { "local" };
+    write_marker(&marker, root, state, side, OPERATIONS);
     OpenOptions::new()
         .append(true)
         .open(&marker)
@@ -273,41 +273,66 @@ fn oversized_v3_uses_effective_phase_and_rejects_corruption_after_preview() {
         .write_all(b"stage-entry: invalid-identity\n")
         .unwrap();
     let original_marker = marker_snapshot(&marker);
-    for clear in [false, true] {
-        let output = case.recover(false, clear);
-        assert!(
-            !output.status.success(),
-            "late malformed identity must prevent inspect and clear",
-        );
-        assert!(output.stdout.len() + output.stderr.len() < OUTPUT_LIMIT);
-        assert_eq!(marker_snapshot(&marker), original_marker);
+    let contents = fs::read(state).unwrap();
+    let name = marker.file_name().unwrap().to_str().unwrap();
+
+    let sync = case.command(&["oversized", "-b"]);
+    assert!(!sync.status.success());
+    let inspect = case.recover(remote, false);
+    assert_success(&inspect);
+    for output in [sync, inspect] {
+        let text = output_text(&output);
+        assert!(text.contains(name), "{}", text);
+        assert!(text.contains("cannot be used"), "{}", text);
     }
+    assert_eq!(marker_snapshot(&marker), original_marker);
+    assert_eq!(fs::read(state).unwrap(), contents);
+
+    // Giving up on it keeps it, but no longer trusts the snapshot.
+    let output = case.recover(remote, true);
+    assert_success(&output);
+    let text = output_text(&output);
+    assert!(text.contains("compares both sides in full"), "{}", text);
+    assert!(!marker.exists());
+    let kept = fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(".duet-damaged-"))
+        .unwrap();
+    assert_eq!(marker_snapshot(&kept), original_marker);
+    let output = case.command(&["oversized", "-b"]);
+    assert_success(&output);
+    let text = output_text(&output);
+    assert!(text.contains("both sides match"), "{}", text);
+}
+
+#[test]
+fn damage_at_the_end_of_an_oversized_local_journal_is_noticed() {
+    notices_damage_at_the_end(false);
+}
+
+#[test]
+fn damage_at_the_end_of_an_oversized_remote_journal_is_noticed() {
+    notices_damage_at_the_end(true);
 }
 
 #[test]
 fn recovery_descriptions_do_not_control_the_terminal() {
     let case = RecoveryCase::new();
-    for (remote, state) in [(false, &case.state), (true, &case.remote_state)] {
+    for remote in [false, true] {
+        let (state, root) = case.side(remote);
         let marker = marker_path(state);
-        let contents = "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 1\n\
-                        operation-count: 1\nunstaged-operation-count: 0\n\
-                        committed-operation: add-file bad\x1b[2J\x07name\n";
-        fs::write(&marker, contents).unwrap();
-        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let missing = root.join("bad\x1b[2J\x07name");
+        write_marker(&marker, &missing, state, "local", 1);
 
         for clear in [false, true] {
             let output = case.recover(remote, clear);
             assert_success(&output);
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                text.lines()
-                    .any(|line| line == r"committed-operation: add-file bad\u{1b}[2J\u{7}name"),
-                "{:?}",
-                text
-            );
+            let text = output_text(&output);
+            assert!(text.contains(r"bad\u{1b}[2J\u{7}name"), "{}", text);
             assert!(
                 !text.contains(|c: char| c.is_control() && c != '\n'),
-                "{:?}",
+                "{}",
                 text
             );
         }

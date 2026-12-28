@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -15,10 +15,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::actions::Action;
+use crate::journal::{AttemptJournal, DirMode, Phase, PRUNE_PREFIX, STAGE_PREFIX};
 use crate::profile::{Ignore, Prune};
 use crate::root::{
-    cvt, directory_access_flag, directory_names, fstatat_nofollow, open_directory_at, open_file_at,
-    openat_file, Child, Stat, SyncRoot, DOT,
+    cvt, directory_access_flag, fstatat_nofollow, open_directory_at, open_file_at, openat_file,
+    Child, Stat, SyncRoot, DOT,
 };
 use crate::scan::location::{Location, Locations};
 use crate::sync_error::display_path;
@@ -27,20 +28,6 @@ pub use crate::rustsync::Signature;
 use crate::rustsync::{compare_stream, signature, DeltaOp};
 
 const STAGING_RESERVE_BASIS_POINTS: u64 = 10_000;
-const STAGED_MARKER_V2_MAGIC: &str = "duet-apply-attempt-v2\n";
-const STAGED_MARKER_V3_MAGIC: &str = "duet-apply-attempt-v2-journal-v3\n";
-const PHASE_SLOT_V3_PREFIX: &str = "phase-slot-v3: ";
-const PHASE_SLOT_V3_DOMAIN: &[u8] = b"duet staged marker fixed phase slot v3\0";
-const MAX_MARKER_PREVIEW_BYTES: usize = 64 * 1024;
-const MAX_STAGED_MARKER_LINE_BYTES: usize = 16 * 1024;
-const V3_PHASES: [ApplyAttemptPhase; 5] = [
-    ApplyAttemptPhase::Prepared,
-    ApplyAttemptPhase::Committing,
-    ApplyAttemptPhase::Committed,
-    ApplyAttemptPhase::StateSave,
-    ApplyAttemptPhase::Finished,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum StagingReserve {
     Bytes(u64),
@@ -1623,1102 +1610,11 @@ pub fn preflight_state_save(state_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn check_apply_attempt_clear(state_path: &Path) -> Result<()> {
-    if let Some(description) = describe_apply_attempt(state_path)? {
-        return Err(eyre!("{}", description));
-    }
-    Ok(())
-}
-
-pub fn describe_apply_attempt(state_path: &Path) -> Result<Option<String>> {
-    let marker_path = apply_attempt_path(state_path)?;
-    if !marker_path.try_exists().wrap_err_with(|| {
-        format!(
-            "unable to check apply recovery marker {}",
-            marker_path.display()
-        )
-    })? {
-        return Ok(None);
-    }
-
-    let marker = read_staged_marker_path(&marker_path).wrap_err_with(|| {
-        format!(
-            "unable to read apply recovery marker {}",
-            marker_path.display()
-        )
-    })?;
-    Ok(Some(apply_attempt_description(
-        state_path,
-        &marker_path,
-        &marker,
-    )))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ApplyAttemptPhase {
-    Preparing,
-    Prepared,
-    Committing,
-    Committed,
-    StateSave,
-    Finished,
-}
-
-impl ApplyAttemptPhase {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Preparing => "preparing",
-            Self::Prepared => "prepared",
-            Self::Committing => "committing",
-            Self::Committed => "committed",
-            Self::StateSave => "state-save",
-            Self::Finished => "finished",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "preparing" => Some(Self::Preparing),
-            "prepared" => Some(Self::Prepared),
-            "committing" => Some(Self::Committing),
-            "committed" => Some(Self::Committed),
-            "state-save" => Some(Self::StateSave),
-            "finished" => Some(Self::Finished),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn start_staged_apply_attempt(
-    side: &str,
-    state_path: &Path,
-    base: &Path,
-    actions: &[Action],
-    attempt_id: &str,
-) -> Result<()> {
-    if attempt_id.is_empty() || attempt_id.contains(['\n', '\r']) {
-        return Err(eyre!(
-            "staged apply attempt ID must be non-empty and single-line"
-        ));
-    }
-    if base.as_os_str().as_bytes().contains(&b'\n') || base.as_os_str().as_bytes().contains(&b'\r')
-    {
-        return Err(eyre!("staged apply base path must be single-line"));
-    }
-    if state_path.as_os_str().as_bytes().contains(&b'\n')
-        || state_path.as_os_str().as_bytes().contains(&b'\r')
-    {
-        return Err(eyre!("staged apply state path must be single-line"));
-    }
-    if actions.iter().any(|action| {
-        let path = action.path().as_os_str().as_bytes();
-        path.contains(&b'\n') || path.contains(&b'\r')
-    }) {
-        return Err(eyre!("staged apply action paths must be single-line"));
-    }
-    let marker_path = apply_attempt_path(state_path)?;
-    let parent = marker_path.parent().ok_or_else(|| {
-        eyre!(
-            "apply recovery marker {} has no parent directory",
-            marker_path.display()
-        )
-    })?;
-    create_dir_all_durable(parent)?;
-    let contents = apply_attempt_contents(side, state_path, base, actions, attempt_id);
-    parse_staged_apply_attempt(&contents)?;
-    write_new_apply_marker(state_path, &marker_path, parent, &contents)
-}
-
-fn write_new_apply_marker(
-    state_path: &Path,
-    marker_path: &Path,
-    parent: &Path,
-    contents: &str,
-) -> Result<()> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(marker_path)
-        .and_then(|mut file| {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()
-        }) {
-        Ok(()) => sync_directory(parent),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = read_staged_marker_path(marker_path)?;
-            if !marker_path_matches(marker_path, contents)? {
-                Err(eyre!(
-                    "{}",
-                    apply_attempt_description(state_path, marker_path, &existing)
-                ))
-            } else {
-                finalize_existing_apply_marker(
-                    marker_path,
-                    parent,
-                    contents,
-                    |file| file.sync_all().map_err(Into::into),
-                    || sync_directory(parent),
-                )
-            }
-        }
-        Err(error) => Err(error).wrap_err_with(|| {
-            format!(
-                "unable to create apply recovery marker {}",
-                marker_path.display()
-            )
-        }),
-    }
-}
-
-fn finalize_existing_apply_marker(
-    marker_path: &Path,
-    parent: &Path,
-    expected_contents: &str,
-    sync_marker: impl FnOnce(&fs::File) -> Result<()>,
-    sync_parent: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(marker_path)?;
-    let metadata = file.metadata()?;
-    validate_apply_marker_metadata(marker_path, &metadata)?;
-    let identity = FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    };
-    read_staged_marker_descriptor(&mut file, metadata.len())?;
-    if !marker_descriptor_matches(&mut file, metadata.len(), expected_contents)? {
-        return Err(eyre!(
-            "existing apply recovery marker changed while validating retry"
-        ));
-    }
-    verify_staged_marker_path_identity(marker_path, &file, identity, metadata.len())?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    sync_marker(&file)?;
-    verify_existing_apply_marker(
-        marker_path,
-        &mut file,
-        identity,
-        metadata.len(),
-        expected_contents,
-    )?;
-    sync_parent().wrap_err_with(|| {
-        format!(
-            "unable to sync existing apply marker parent {}",
-            parent.display()
-        )
-    })?;
-    verify_existing_apply_marker(
-        marker_path,
-        &mut file,
-        identity,
-        metadata.len(),
-        expected_contents,
-    )
-}
-
-fn verify_existing_apply_marker(
-    marker_path: &Path,
-    file: &mut fs::File,
-    identity: FileIdentity,
-    expected_length: u64,
-    expected_contents: &str,
-) -> Result<()> {
-    read_staged_marker_descriptor(file, expected_length)?;
-    if !marker_descriptor_matches(file, expected_length, expected_contents)? {
-        return Err(eyre!(
-            "existing apply recovery marker changed during retry finalization"
-        ));
-    }
-    let metadata = file.metadata()?;
-    if metadata.mode() & 0o7777 != 0o600 {
-        return Err(eyre!("existing apply recovery marker mode is not 0600"));
-    }
-    verify_staged_marker_path_identity(marker_path, file, identity, expected_length)
-}
-
-fn transition_staged_apply_attempt(
-    state_path: &Path,
-    attempt_id: &str,
-    expected: &[ApplyAttemptPhase],
-    next: ApplyAttemptPhase,
-) -> Result<FileIdentity> {
-    let marker_path = apply_attempt_path(state_path)?;
-    let (contents, _) = read_staged_marker_snapshot(&marker_path)?;
-    let marker = contents.staged()?;
-    if marker.attempt_id != attempt_id {
-        return Err(eyre!(
-            "staged apply attempt ID mismatch: expected {}, marker contains {}",
-            attempt_id,
-            marker.attempt_id
-        ));
-    }
-    if !expected.contains(&marker.phase) {
-        return Err(eyre!(
-            "cannot transition staged apply attempt {} from {} to {}",
-            attempt_id,
-            marker.phase.as_str(),
-            next.as_str()
-        ));
-    }
-    update_v3_phase_slot(&marker_path, attempt_id, expected, next, None)
-}
-
-pub(crate) fn mark_staged_apply_attempt_state_save(
-    state_path: &Path,
-    attempt_id: &str,
-) -> Result<StagedMarkerLifecycleProfile> {
-    let started = Instant::now();
-    transition_staged_apply_attempt(
-        state_path,
-        attempt_id,
-        &[ApplyAttemptPhase::Committed],
-        ApplyAttemptPhase::StateSave,
-    )?;
-    Ok(StagedMarkerLifecycleProfile {
-        committed_to_state_save_us: duration_us(started.elapsed()),
-        ..StagedMarkerLifecycleProfile::default()
-    })
-}
-
-pub(crate) fn finish_staged_apply_attempt(
-    state_path: &Path,
-    attempt_id: &str,
-) -> Result<StagedMarkerLifecycleProfile> {
-    let mut profile = StagedMarkerLifecycleProfile::default();
-    let started = Instant::now();
-    let identity = transition_staged_apply_attempt(
-        state_path,
-        attempt_id,
-        &[ApplyAttemptPhase::StateSave],
-        ApplyAttemptPhase::Finished,
-    )?;
-    profile.state_save_to_finished_us = duration_us(started.elapsed());
-    finish_apply_attempt_identity(state_path, identity, &mut profile)?;
-    Ok(profile)
-}
-
-pub(crate) fn abort_staged_apply_attempt(state_path: &Path, attempt_id: &str) -> Result<()> {
-    abort_staged_apply_attempt_with_hook(state_path, attempt_id, || Ok(()))
-}
-
-fn abort_staged_apply_attempt_with_hook(
-    state_path: &Path,
-    attempt_id: &str,
-    after_quarantine: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut quarantined =
-        quarantine_apply_marker_with_hook(state_path, None, |_, _| after_quarantine())?;
-    let contents = match quarantined.read_contents() {
-        Ok(contents) => contents,
-        Err(error) => return restore_after_recovery_error(quarantined, error),
-    };
-    let marker = match contents.staged() {
-        Ok(marker) => marker,
-        Err(error) => return restore_after_recovery_error(quarantined, error),
-    };
-    if marker.version == StagedMarkerVersion::V3 && quarantined.mode & 0o7777 != 0o600 {
-        return restore_after_recovery_error(
-            quarantined,
-            eyre!("V3 apply recovery marker mode is not 0600"),
-        );
-    }
-    if marker.attempt_id != attempt_id {
-        return restore_after_recovery_error(
-            quarantined,
-            eyre!(
-                "staged apply attempt ID mismatch: expected {}, marker contains {}",
-                attempt_id,
-                marker.attempt_id
-            ),
-        );
-    }
-    if !matches!(
-        marker.phase,
-        ApplyAttemptPhase::Preparing | ApplyAttemptPhase::Prepared
-    ) {
-        return restore_after_recovery_error(
-            quarantined,
-            eyre!(
-                "refusing to abort staged apply attempt {} in {} phase",
-                attempt_id,
-                marker.phase.as_str()
-            ),
-        );
-    }
-    if let Err(error) = cleanup_staged_precommit_stage(marker) {
-        return restore_after_recovery_error(quarantined, error);
-    }
-    match quarantined.read_contents() {
-        Ok(current) if current.digest == contents.digest => {}
-        Ok(_) => {
-            return restore_after_recovery_error(
-                quarantined,
-                eyre!("staged apply marker changed while abort cleanup was in progress"),
-            );
-        }
-        Err(error) => return restore_after_recovery_error(quarantined, error),
-    }
-    unlink_quarantined_marker(quarantined)
-}
-
-fn validate_apply_marker_metadata(marker_path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if !metadata.is_file() {
-        return Err(eyre!(
-            "apply recovery marker {} is not a regular file",
-            marker_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn read_staged_marker_path(marker_path: &Path) -> Result<ApplyMarkerSnapshot> {
-    read_marker_snapshot(marker_path, true, || Ok(())).map(|(snapshot, _)| snapshot)
-}
-
-fn read_staged_marker_snapshot(marker_path: &Path) -> Result<(ApplyMarkerSnapshot, FileIdentity)> {
-    read_staged_marker_snapshot_with_hook(marker_path, || Ok(()))
-}
-
-fn read_staged_marker_snapshot_with_hook(
-    marker_path: &Path,
-    after_metadata: impl FnOnce() -> Result<()>,
-) -> Result<(ApplyMarkerSnapshot, FileIdentity)> {
-    read_marker_snapshot(marker_path, false, after_metadata)
-}
-
-fn read_marker_snapshot(
-    marker_path: &Path,
-    inspect_paths: bool,
-    after_metadata: impl FnOnce() -> Result<()>,
-) -> Result<(ApplyMarkerSnapshot, FileIdentity)> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(marker_path)?;
-    let metadata = file.metadata()?;
-    validate_apply_marker_metadata(marker_path, &metadata)?;
-    let identity = FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    };
-    after_metadata()?;
-    let snapshot = scan_marker_descriptor(&mut file, metadata.len(), inspect_paths)?;
-    verify_staged_marker_identity(
-        marker_path,
-        &file,
-        identity,
-        metadata.len(),
-        metadata.mode(),
-    )?;
-    Ok((snapshot, identity))
-}
-
-fn update_v3_phase_slot(
-    marker_path: &Path,
-    attempt_id: &str,
-    expected: &[ApplyAttemptPhase],
-    next: ApplyAttemptPhase,
-    retained: Option<&mut fs::File>,
-) -> Result<FileIdentity> {
-    update_v3_phase_slot_with_hook(marker_path, attempt_id, expected, next, retained, || Ok(()))
-}
-
-fn update_v3_phase_slot_with_hook(
-    marker_path: &Path,
-    attempt_id: &str,
-    expected: &[ApplyAttemptPhase],
-    next: ApplyAttemptPhase,
-    retained: Option<&mut fs::File>,
-    after_sync: impl FnOnce() -> Result<()>,
-) -> Result<FileIdentity> {
-    let mut opened;
-    let file = match retained {
-        Some(file) => file,
-        None => {
-            opened = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(marker_path)?;
-            &mut opened
-        }
-    };
-    let before = file.metadata()?;
-    validate_apply_marker_metadata(marker_path, &before)?;
-    if before.mode() & 0o7777 != 0o600 {
-        return Err(eyre!("V3 apply recovery marker mode is not 0600"));
-    }
-    let identity = FileIdentity {
-        dev: before.dev(),
-        ino: before.ino(),
-    };
-    let expected_mode = before.mode();
-    let expected_length = before.len();
-    let contents = read_staged_marker_descriptor(file, expected_length)?;
-    let marker = contents.staged()?;
-    if marker.version != StagedMarkerVersion::V3
-        || marker.attempt_id != attempt_id
-        || !expected.contains(&marker.phase)
-        || next_staged_phase(marker.phase) != Some(next)
-    {
-        return Err(eyre!(
-            "staged apply marker does not match the requested V3 phase transition"
-        ));
-    }
-    verify_staged_marker_identity(marker_path, file, identity, expected_length, expected_mode)?;
-    let slot_index = marker.applied_slots as usize;
-    let offset = *marker
-        .slot_offsets
-        .get(slot_index)
-        .ok_or_else(|| eyre!("V3 apply marker has no pending phase slot"))?;
-    let line = phase_slot_v3_applied_line(
-        marker.applied_slots,
-        marker.applied_digest,
-        attempt_id,
-        next,
-    );
-    let pending = phase_slot_v3_pending_line(marker.applied_slots, next);
-    if line.len() != pending.len() {
-        return Err(eyre!("V3 phase slot length changed"));
-    }
-    write_all_at(file, line.as_bytes(), offset).wrap_err_with(|| {
-        format!(
-            "unable to update V3 phase slot in {}",
-            marker_path.display()
-        )
-    })?;
-    file.sync_all()
-        .wrap_err_with(|| format!("unable to sync V3 phase slot in {}", marker_path.display()))?;
-    after_sync()?;
-    let updated = read_staged_marker_descriptor(file, expected_length)?;
-    let updated_marker = updated.staged()?;
-    if updated_marker.version != StagedMarkerVersion::V3
-        || updated_marker.attempt_id != attempt_id
-        || updated_marker.phase != next
-        || updated_marker.applied_slots != marker.applied_slots + 1
-        || updated.inventory_digest != contents.inventory_digest
-        || updated_marker.slot_offsets != marker.slot_offsets
-    {
-        return Err(eyre!("V3 apply marker transition verification failed"));
-    }
-    verify_staged_marker_identity(marker_path, file, identity, expected_length, expected_mode)?;
-    Ok(identity)
-}
-
-fn write_all_at(file: &fs::File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let written = file.write_at(bytes, offset)?;
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write complete V3 phase slot",
-            ));
-        }
-        bytes = &bytes[written..];
-        offset = offset
-            .checked_add(written as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
-    }
-    Ok(())
-}
-
-fn read_staged_marker_descriptor(
-    file: &mut fs::File,
-    expected_length: u64,
-) -> Result<ApplyMarkerSnapshot> {
-    scan_marker_descriptor(file, expected_length, false)
-}
-
-fn scan_marker_descriptor(
-    file: &mut fs::File,
-    expected_length: u64,
-    inspect_paths: bool,
-) -> Result<ApplyMarkerSnapshot> {
-    if file.metadata()?.len() != expected_length {
-        return Err(eyre!("apply recovery marker changed length while reading"));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let snapshot = scan_apply_marker(
-        BufReader::new(std::io::Read::by_ref(file).take(expected_length)),
-        inspect_paths,
-    )?;
-    if snapshot.length != expected_length || file.metadata()?.len() != expected_length {
-        return Err(eyre!("apply recovery marker changed length while reading"));
-    }
-    Ok(snapshot)
-}
-
-fn marker_descriptor_matches(
-    file: &mut fs::File,
-    expected_length: u64,
-    expected: &str,
-) -> Result<bool> {
-    if expected_length != expected.len() as u64 || file.metadata()?.len() != expected_length {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut offset = 0;
-    let mut buffer = [0; 16 * 1024];
-    while offset < expected.len() {
-        let count = buffer.len().min(expected.len() - offset);
-        file.read_exact(&mut buffer[..count])?;
-        if buffer[..count] != expected.as_bytes()[offset..offset + count] {
-            return Ok(false);
-        }
-        offset += count;
-    }
-    Ok(file.metadata()?.len() == expected_length)
-}
-
-fn marker_path_matches(marker_path: &Path, expected: &str) -> Result<bool> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(marker_path)?;
-    let metadata = file.metadata()?;
-    validate_apply_marker_metadata(marker_path, &metadata)?;
-    let matches = marker_descriptor_matches(&mut file, metadata.len(), expected)?;
-    verify_staged_marker_identity(
-        marker_path,
-        &file,
-        FileIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        },
-        metadata.len(),
-        metadata.mode(),
-    )?;
-    Ok(matches)
-}
-
-fn verify_staged_marker_identity(
-    marker_path: &Path,
-    file: &fs::File,
-    identity: FileIdentity,
-    expected_length: u64,
-    expected_mode: u32,
-) -> Result<()> {
-    let retained = file.metadata()?;
-    let current = fs::symlink_metadata(marker_path)?;
-    if !retained.is_file()
-        || retained.dev() != identity.dev
-        || retained.ino() != identity.ino
-        || retained.len() != expected_length
-        || retained.mode() != expected_mode
-        || !current.is_file()
-        || current.dev() != identity.dev
-        || current.ino() != identity.ino
-        || current.len() != expected_length
-        || current.mode() != expected_mode
-    {
-        return Err(eyre!(
-            "apply recovery marker {} changed identity, length, or mode",
-            marker_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn verify_staged_marker_path_identity(
-    marker_path: &Path,
-    file: &fs::File,
-    identity: FileIdentity,
-    expected_length: u64,
-) -> Result<()> {
-    let retained = file.metadata()?;
-    let current = fs::symlink_metadata(marker_path)?;
-    if !retained.is_file()
-        || retained.dev() != identity.dev
-        || retained.ino() != identity.ino
-        || retained.len() != expected_length
-        || !current.is_file()
-        || current.dev() != identity.dev
-        || current.ino() != identity.ino
-        || current.len() != expected_length
-    {
-        return Err(eyre!(
-            "apply recovery marker {} changed identity or length",
-            marker_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn applied_change(action: &Action) -> Option<&Change> {
+pub(crate) fn applied_change(action: &Action) -> Option<&Change> {
     match action {
         Action::Local(change) | Action::ResolvedLocal((_, _), change) => Some(change),
         _ => None,
     }
-}
-
-fn finish_apply_attempt_identity(
-    state_path: &Path,
-    identity: FileIdentity,
-    profile: &mut StagedMarkerLifecycleProfile,
-) -> Result<()> {
-    finish_apply_attempt_identity_with_hook(state_path, identity, profile, |_, _| Ok(()))
-}
-
-fn finish_apply_attempt_identity_with_hook(
-    state_path: &Path,
-    identity: FileIdentity,
-    profile: &mut StagedMarkerLifecycleProfile,
-    after_quarantine: impl FnOnce(&Path, &Path) -> Result<()>,
-) -> Result<()> {
-    let started = Instant::now();
-    let mut quarantined =
-        quarantine_apply_marker_with_hook(state_path, Some(identity), after_quarantine)?;
-    if let Err(error) = quarantined.read_contents() {
-        return restore_after_recovery_error(quarantined, error);
-    }
-    if let Err(error) = quarantined.unlink() {
-        return restore_after_recovery_error(quarantined, error);
-    }
-    profile.marker_unlink_us = duration_us(started.elapsed());
-    let started = Instant::now();
-    quarantined.sync_parent()?;
-    profile.marker_parent_sync_us = duration_us(started.elapsed());
-    Ok(())
-}
-
-struct QuarantinedApplyMarker {
-    marker_path: PathBuf,
-    parent_path: PathBuf,
-    parent: fs::File,
-    source: std::ffi::CString,
-    quarantine: std::ffi::CString,
-    file: fs::File,
-    identity: FileIdentity,
-    length: u64,
-    mode: u32,
-}
-
-impl QuarantinedApplyMarker {
-    fn verify(&self) -> Result<()> {
-        let metadata = self.file.metadata()?;
-        let quarantined = fstatat_nofollow(self.parent.as_raw_fd(), &self.quarantine)?;
-        if !metadata.is_file()
-            || metadata.dev() != self.identity.dev
-            || metadata.ino() != self.identity.ino
-            || metadata.len() != self.length
-            || metadata.mode() != self.mode
-            || quarantined.st_mode & libc::S_IFMT != libc::S_IFREG
-            || quarantined.st_dev as u64 != self.identity.dev
-            || quarantined.st_ino as u64 != self.identity.ino
-            || quarantined.st_size as u64 != self.length
-            || quarantined.st_mode as u32 != self.mode
-        {
-            return Err(eyre!(
-                "quarantined apply recovery marker {} changed identity, length, or mode",
-                self.marker_path.display()
-            ));
-        }
-        match fstatat_nofollow(self.parent.as_raw_fd(), &self.source) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(eyre!(
-                "apply recovery marker path {} was replaced while quarantined",
-                self.marker_path.display()
-            )),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn read_contents(&mut self) -> Result<ApplyMarkerSnapshot> {
-        self.verify()?;
-        let contents = read_staged_marker_descriptor(&mut self.file, self.length)?;
-        if contents
-            .staged
-            .as_ref()
-            .is_some_and(|marker| marker.version == StagedMarkerVersion::V3)
-            && self.mode & 0o7777 != 0o600
-        {
-            return Err(eyre!("V3 apply recovery marker mode is not 0600"));
-        }
-        self.verify()?;
-        Ok(contents)
-    }
-
-    fn restore(self) -> Result<()> {
-        self.restore_with_parent_sync(|marker| marker.sync_parent())
-    }
-
-    fn restore_with_parent_sync(self, sync_parent: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
-        self.verify_quarantine_component()?;
-        match fstatat_nofollow(self.parent.as_raw_fd(), &self.source) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(eyre!(
-                    "cannot restore apply recovery marker {} because its path was replaced",
-                    self.marker_path.display()
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        }
-        renameat_same_directory(self.parent.as_raw_fd(), &self.quarantine, &self.source)?;
-        verify_marker_at_identity(
-            self.parent.as_raw_fd(),
-            &self.source,
-            self.identity,
-            self.length,
-        )
-        .wrap_err_with(|| {
-            format!(
-                "restored apply recovery marker {} could not be verified",
-                self.marker_path.display()
-            )
-        })?;
-        sync_parent(&self).wrap_err_with(|| {
-            format!(
-                "unable to sync restored apply recovery marker parent {}",
-                self.parent_path.display()
-            )
-        })
-    }
-
-    fn restore_component(self) -> Result<()> {
-        self.restore_component_with_parent_sync(|marker| marker.sync_parent())
-    }
-
-    fn restore_component_with_parent_sync(
-        self,
-        sync_parent: impl FnOnce(&Self) -> Result<()>,
-    ) -> Result<()> {
-        match fstatat_nofollow(self.parent.as_raw_fd(), &self.source) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(eyre!(
-                    "cannot restore quarantined component for {} because the marker path exists",
-                    self.marker_path.display()
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        }
-        let quarantined = fstatat_nofollow(self.parent.as_raw_fd(), &self.quarantine)?;
-        renameat_same_directory(self.parent.as_raw_fd(), &self.quarantine, &self.source)
-            .wrap_err_with(|| {
-                format!(
-                    "unable to restore quarantined component for {}",
-                    self.marker_path.display()
-                )
-            })?;
-        let restored = fstatat_nofollow(self.parent.as_raw_fd(), &self.source)?;
-        if restored.st_mode & libc::S_IFMT != (quarantined.st_mode & libc::S_IFMT)
-            || restored.st_dev != quarantined.st_dev
-            || restored.st_ino != quarantined.st_ino
-            || restored.st_size != quarantined.st_size
-        {
-            return Err(eyre!(
-                "restored quarantine component for {} changed identity or length",
-                self.marker_path.display()
-            ));
-        }
-        sync_parent(&self).wrap_err_with(|| {
-            format!(
-                "unable to sync restored quarantine parent {}",
-                self.parent_path.display()
-            )
-        })
-    }
-
-    fn verify_quarantine_component(&self) -> Result<()> {
-        let stat = fstatat_nofollow(self.parent.as_raw_fd(), &self.quarantine)?;
-        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-            || stat.st_dev as u64 != self.identity.dev
-            || stat.st_ino as u64 != self.identity.ino
-            || stat.st_size as u64 != self.length
-        {
-            return Err(eyre!(
-                "quarantined apply recovery marker {} no longer has the expected identity",
-                self.marker_path.display()
-            ));
-        }
-        Ok(())
-    }
-
-    fn unlink(&self) -> Result<()> {
-        self.verify()?;
-        unlinkat(self.parent.as_raw_fd(), &self.quarantine, 0).wrap_err_with(|| {
-            format!(
-                "unable to unlink quarantined apply recovery marker {}",
-                self.marker_path.display()
-            )
-        })
-    }
-
-    fn sync_parent(&self) -> Result<()> {
-        sync_retained_directory(
-            &self.parent_path,
-            &self.parent,
-            None,
-            "apply marker parent directory",
-        )
-    }
-}
-
-fn quarantine_apply_marker_with_hook(
-    state_path: &Path,
-    expected_identity: Option<FileIdentity>,
-    after_quarantine: impl FnOnce(&Path, &Path) -> Result<()>,
-) -> Result<QuarantinedApplyMarker> {
-    let marker_path = apply_attempt_path(state_path)?;
-    let parent_path = marker_path
-        .parent()
-        .ok_or_else(|| eyre!("apply recovery marker has no parent directory"))?
-        .to_path_buf();
-    let parent = open_directory_for_access(&parent_path)?;
-    verify_path_identity(&parent_path, &parent, "apply marker parent directory")?;
-    let source = path_component_cstring(
-        marker_path
-            .file_name()
-            .ok_or_else(|| eyre!("apply recovery marker has no file name"))?,
-        "apply recovery marker name",
-    )?;
-    let file = openat_file(
-        parent.as_raw_fd(),
-        &source,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0,
-    )?;
-    let metadata = file.metadata()?;
-    validate_apply_marker_metadata(&marker_path, &metadata)?;
-    let identity = FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    };
-    if expected_identity.is_some() && expected_identity != Some(identity) {
-        return Err(eyre!(
-            "refusing to quarantine a substituted apply recovery marker"
-        ));
-    }
-    verify_marker_at_identity(parent.as_raw_fd(), &source, identity, metadata.len())?;
-    let quarantine = unique_marker_quarantine_name(&parent)?;
-    let quarantine_path = parent_path.join(std::ffi::OsStr::from_bytes(quarantine.to_bytes()));
-    renameat_same_directory(parent.as_raw_fd(), &source, &quarantine)?;
-    let marker = QuarantinedApplyMarker {
-        marker_path,
-        parent_path,
-        parent,
-        source,
-        quarantine,
-        file,
-        identity,
-        length: metadata.len(),
-        mode: metadata.mode(),
-    };
-    if let Err(error) = after_quarantine(&marker.marker_path, &quarantine_path) {
-        let restore = marker.restore_component();
-        return combine_quarantine_error(error, restore);
-    }
-    if let Err(error) = marker.verify() {
-        let restore = marker.restore_component();
-        return combine_quarantine_error(error, restore);
-    }
-    Ok(marker)
-}
-
-fn verify_marker_at_identity(
-    parent: RawFd,
-    name: &std::ffi::CStr,
-    identity: FileIdentity,
-    length: u64,
-) -> Result<()> {
-    let stat = fstatat_nofollow(parent, name)?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || stat.st_dev as u64 != identity.dev
-        || stat.st_ino as u64 != identity.ino
-        || stat.st_size as u64 != length
-    {
-        return Err(eyre!("apply recovery marker component changed identity"));
-    }
-    Ok(())
-}
-
-fn combine_quarantine_error<T>(error: color_eyre::Report, restore: Result<()>) -> Result<T> {
-    match restore {
-        Ok(()) => Err(error),
-        Err(restore) => Err(eyre!(
-            "{}; additionally failed to restore quarantined marker: {:#}",
-            error,
-            restore
-        )),
-    }
-}
-
-fn restore_after_recovery_error(
-    marker: QuarantinedApplyMarker,
-    error: color_eyre::Report,
-) -> Result<()> {
-    combine_quarantine_error(error, marker.restore())
-}
-
-fn unlink_quarantined_marker(marker: QuarantinedApplyMarker) -> Result<()> {
-    if let Err(error) = marker.unlink() {
-        return restore_after_recovery_error(marker, error);
-    }
-    marker.sync_parent()
-}
-
-fn unique_marker_quarantine_name(parent: &fs::File) -> Result<std::ffi::CString> {
-    for _ in 0..64 {
-        let name = std::ffi::CString::new(format!(".duet-q-{:016x}", temp_nonce())).unwrap();
-        match fstatat_nofollow(parent.as_raw_fd(), &name) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(name),
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(eyre!(
-        "unable to choose a unique apply marker quarantine name"
-    ))
-}
-
-fn renameat_same_directory(
-    directory: RawFd,
-    source: &std::ffi::CStr,
-    destination: &std::ffi::CStr,
-) -> io::Result<()> {
-    cvt(unsafe { libc::renameat(directory, source.as_ptr(), directory, destination.as_ptr()) })
-}
-
-pub fn clear_apply_attempt(state_path: &Path) -> Result<()> {
-    clear_apply_attempt_with_hook(state_path, || Ok(()))
-}
-
-fn clear_apply_attempt_with_hook(
-    state_path: &Path,
-    after_quarantine: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut quarantined =
-        quarantine_apply_marker_with_hook(state_path, None, |_, _| after_quarantine())?;
-    let marker = match quarantined.read_contents() {
-        Ok(marker) => marker,
-        Err(error) => return restore_after_recovery_error(quarantined, error),
-    };
-    if let Some(parsed) = marker.staged.as_ref() {
-        if parsed.version == StagedMarkerVersion::V3 && quarantined.mode & 0o7777 != 0o600 {
-            return restore_after_recovery_error(
-                quarantined,
-                eyre!("V3 apply recovery marker mode is not 0600"),
-            );
-        }
-        if matches!(
-            parsed.phase,
-            ApplyAttemptPhase::Preparing | ApplyAttemptPhase::Prepared
-        ) {
-            if let Err(error) = cleanup_staged_precommit_stage(parsed) {
-                return restore_after_recovery_error(quarantined, error);
-            }
-            match quarantined.read_contents() {
-                Ok(current) if current.digest == marker.digest => {}
-                Ok(_) => {
-                    return restore_after_recovery_error(
-                        quarantined,
-                        eyre!("staged apply marker changed while clear cleanup was in progress"),
-                    );
-                }
-                Err(error) => return restore_after_recovery_error(quarantined, error),
-            }
-        }
-        return unlink_quarantined_marker(quarantined);
-    }
-    unlink_quarantined_marker(quarantined)
-}
-
-fn apply_attempt_path(state_path: &Path) -> Result<PathBuf> {
-    let file_name = state_path.file_name().ok_or_else(|| {
-        eyre!(
-            "state file {} has no file name for apply recovery marker",
-            state_path.display()
-        )
-    })?;
-    Ok(state_path.with_file_name(format!(".{}.duet-apply", file_name.to_string_lossy())))
-}
-
-fn apply_attempt_contents(
-    side: &str,
-    state_path: &Path,
-    base: &Path,
-    actions: &[Action],
-    attempt_id: &str,
-) -> String {
-    let mut paths: Vec<_> = actions.iter().map(|action| action.path().clone()).collect();
-    paths.sort();
-    paths.dedup();
-    let operations = apply_attempt_operations(actions);
-    let unstaged_operations = apply_attempt_unstaged_operations(actions);
-
-    let mut contents = format!(
-        "{}side: {}\nbase: {}\nstate: {}\nphase: {}\npath-count: {}\noperation-count: {}\nunstaged-operation-count: {}\nattempt-id: {}\n",
-        STAGED_MARKER_V3_MAGIC,
-        side,
-        base.display(),
-        state_path.display(),
-        ApplyAttemptPhase::Preparing.as_str(),
-        paths.len(),
-        operations.len(),
-        unstaged_operations.len(),
-        attempt_id
-    );
-
-    for path in paths.iter().take(50) {
-        contents.push_str("path: ");
-        contents.push_str(&path.display().to_string());
-        contents.push('\n');
-    }
-    if paths.len() > 50 {
-        contents.push_str("paths-truncated: true\n");
-    }
-    for operation in operations.iter().take(50) {
-        contents.push_str("operation: ");
-        contents.push_str(operation);
-        contents.push('\n');
-    }
-    if operations.len() > 50 {
-        contents.push_str("operations-truncated: true\n");
-    }
-    for operation in unstaged_operations.iter().take(50) {
-        contents.push_str("unstaged-operation: ");
-        contents.push_str(operation);
-        contents.push('\n');
-    }
-    if unstaged_operations.len() > 50 {
-        contents.push_str("unstaged-operations-truncated: true\n");
-    }
-    for (sequence, phase) in V3_PHASES.iter().copied().enumerate() {
-        contents.push_str(&phase_slot_v3_pending_line(sequence as u64, phase));
-    }
-    contents
-}
-
-fn apply_attempt_operations(actions: &[Action]) -> Vec<String> {
-    let mut operations: Vec<_> = actions
-        .iter()
-        .map(|action| {
-            let change = action_change(action);
-            format!("{} {}", change_operation(change), change.path().display())
-        })
-        .collect();
-    operations.sort();
-    operations.dedup();
-    operations
-}
-
-fn apply_attempt_unstaged_operations(actions: &[Action]) -> Vec<String> {
-    let mut operations: Vec<_> = actions
-        .iter()
-        .filter_map(|action| {
-            unstaged_change_operation(action_change(action))
-                .map(|op| format!("{} {}", op, action.path().display()))
-        })
-        .collect();
-    operations.sort();
-    operations.dedup();
-    operations
 }
 
 fn action_change(action: &Action) -> &Change {
@@ -2731,820 +1627,13 @@ fn action_change(action: &Action) -> &Change {
     }
 }
 
-fn unstaged_change_operation(change: &Change) -> Option<&'static str> {
-    match change {
-        Change::Added(entry) => {
-            if entry.is_file() {
-                Some("metadata")
-            } else {
-                Some(entry_operation("add", entry))
-            }
-        }
-        Change::Removed(entry) => Some(entry_operation("remove", entry)),
-        Change::Modified(old, new) => {
-            if old.is_file() && new.is_file() && !old.same_contents(new) {
-                Some("metadata")
-            } else if old.is_file() == new.is_file()
-                && old.is_dir() == new.is_dir()
-                && old.is_symlink() == new.is_symlink()
-            {
-                Some(change_operation(change))
-            } else {
-                Some("replace")
-            }
-        }
-    }
-}
-
-fn change_operation(change: &Change) -> &'static str {
-    match change {
-        Change::Added(entry) => entry_operation("add", entry),
-        Change::Removed(entry) => entry_operation("remove", entry),
-        Change::Modified(old, new) => {
-            if old.is_file() && new.is_file() && !old.same_contents(new) {
-                "modify-file"
-            } else if old.is_dir() && new.is_dir() {
-                "modify-dir-metadata"
-            } else if old.is_symlink() && new.is_symlink() {
-                "modify-symlink"
-            } else if old.is_file() == new.is_file()
-                && old.is_dir() == new.is_dir()
-                && old.is_symlink() == new.is_symlink()
-            {
-                "modify-metadata"
-            } else {
-                "replace"
-            }
-        }
-    }
-}
-
-fn entry_operation(prefix: &'static str, entry: &Entry) -> &'static str {
-    match (prefix, entry.is_dir(), entry.is_symlink()) {
-        ("add", true, _) => "add-dir",
-        ("add", _, true) => "add-symlink",
-        ("add", _, _) => "add-file",
-        ("remove", true, _) => "remove-dir",
-        ("remove", _, true) => "remove-symlink",
-        ("remove", _, _) => "remove-file",
-        _ => prefix,
-    }
-}
-
-// Recovery retains bounded text and counters, not the journal's operation history.
-// The staged-entry identity index still scales with unique entries: it is needed
-// to reject duplicates and to authorize cleanup of only recorded files.
-#[derive(Debug, Default)]
-struct ApplyAttemptMarker {
-    phase: Option<String>,
-    unstaged_operations: u64,
-    staged_paths: u64,
-    existing_staged_paths: u64,
-    committed_operations: u64,
-    committed_steps: u64,
-    removes_paths: bool,
-    changes_metadata: bool,
-    changes_contents: bool,
-}
-
-impl ApplyAttemptMarker {
-    fn observe(&mut self, line: &str, inspect_paths: bool) {
-        if let Some(phase) = line.strip_prefix("phase: ") {
-            self.phase = Some(phase.to_string());
-        } else if let Some(operation) = line.strip_prefix("operation: ") {
-            self.removes_paths |=
-                operation.starts_with("remove-") || operation.starts_with("replace ");
-            self.changes_metadata |= operation.starts_with("modify-metadata")
-                || operation.starts_with("modify-dir-metadata")
-                || operation.starts_with("modify-symlink");
-            self.changes_contents |=
-                operation.starts_with("add-file") || operation.starts_with("modify-file");
-        } else if line.starts_with("unstaged-operation: ") {
-            self.unstaged_operations += 1;
-        } else if let Some(path) = line.strip_prefix("staged-file: ") {
-            self.staged_paths += 1;
-            if inspect_paths && Path::new(path).exists() {
-                self.existing_staged_paths += 1;
-            }
-        } else if line.starts_with("committed-operation: ") {
-            self.committed_operations += 1;
-        } else if line.starts_with("committed-step: ") {
-            self.committed_steps += 1;
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ApplyMarkerSnapshot {
-    staged: Option<V2ApplyAttemptMarker>,
-    summary: ApplyAttemptMarker,
-    preview: String,
-    preview_truncated: bool,
-    length: u64,
-    digest: [u8; 32],
-    inventory_digest: [u8; 32],
-}
-
-impl ApplyMarkerSnapshot {
-    fn staged(&self) -> Result<&V2ApplyAttemptMarker> {
-        self.staged
-            .as_ref()
-            .ok_or_else(|| eyre!("apply recovery marker is not a supported staged marker"))
-    }
-}
-
-struct MarkerLines<R> {
-    reader: R,
-    line: String,
-    offset: u64,
-}
-
-impl<R: BufRead> MarkerLines<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            line: String::new(),
-            offset: 0,
-        }
-    }
-
-    fn next(&mut self) -> Result<Option<&str>> {
-        self.line.clear();
-        // Take bounds allocation even for a corrupt file with no newline.
-        let bytes = self
-            .reader
-            .by_ref()
-            .take((MAX_STAGED_MARKER_LINE_BYTES + 2) as u64)
-            .read_line(&mut self.line)?;
-        if bytes == 0 {
-            return Ok(None);
-        }
-        if self.line.trim_end_matches('\n').len() > MAX_STAGED_MARKER_LINE_BYTES {
-            return Err(eyre!("apply recovery marker line exceeds the size limit"));
-        }
-        self.offset = self
-            .offset
-            .checked_add(bytes as u64)
-            .ok_or_else(|| eyre!("apply recovery marker length overflow"))?;
-        Ok(Some(&self.line))
-    }
-}
-
-fn marker_digest(hash: blake2_rfc::blake2b::Blake2b) -> [u8; 32] {
-    let mut digest = [0; 32];
-    digest.copy_from_slice(hash.finalize().as_bytes());
-    digest
-}
-
-#[derive(Debug)]
-struct V2ApplyAttemptMarker {
-    version: StagedMarkerVersion,
-    attempt_id: String,
-    phase: ApplyAttemptPhase,
-    stage_parent: Option<(PathBuf, DirectoryIdentity)>,
-    stage: Option<(String, DirectoryIdentity)>,
-    entries: HashMap<String, FileIdentity>,
-    applied_slots: u64,
-    applied_digest: [u8; 32],
-    slot_offsets: [u64; 5],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StagedMarkerVersion {
-    V2,
-    V3,
-}
-
-#[cfg(test)]
-fn parse_v2_apply_attempt(contents: &str) -> Result<V2ApplyAttemptMarker> {
-    if !contents.starts_with(STAGED_MARKER_V2_MAGIC) {
-        return Err(eyre!("apply recovery marker is not V2"));
-    }
-    parse_staged_apply_attempt(contents)
-}
-
-fn parse_staged_apply_attempt(contents: &str) -> Result<V2ApplyAttemptMarker> {
-    scan_apply_marker(contents.as_bytes(), false)?
-        .staged
-        .ok_or_else(|| eyre!("apply recovery marker is not a supported staged marker"))
-}
-
-fn scan_apply_marker(reader: impl BufRead, inspect_paths: bool) -> Result<ApplyMarkerSnapshot> {
-    let mut lines = MarkerLines::new(reader);
-    let magic = lines
-        .next()?
-        .ok_or_else(|| eyre!("empty apply recovery marker"))?;
-    let version = match magic {
-        "duet-apply-attempt-v1\n" => None,
-        STAGED_MARKER_V2_MAGIC => Some(StagedMarkerVersion::V2),
-        STAGED_MARKER_V3_MAGIC => Some(StagedMarkerVersion::V3),
-        _ => return Err(eyre!("unsupported or malformed apply recovery marker")),
-    };
-    let mut preview = magic.to_string();
-    let mut preview_truncated = false;
-    let mut digest = blake2_rfc::blake2b::Blake2b::new(32);
-    let mut inventory_digest = blake2_rfc::blake2b::Blake2b::new(32);
-    digest.update(magic.as_bytes());
-    inventory_digest.update(magic.as_bytes());
-    let mut summary = ApplyAttemptMarker::default();
-    let mut attempt_id = None;
-    let mut phase = None;
-    let mut stage_parent = None;
-    let mut stage = None;
-    let mut entries = HashMap::new();
-    let mut slots = Vec::with_capacity(V3_PHASES.len());
-    let mut slot_offsets = [0; 5];
-    let v3 = version == Some(StagedMarkerVersion::V3);
-    loop {
-        let offset = lines.offset;
-        let Some(raw) = lines.next()? else { break };
-        if v3 && !raw.ends_with('\n') {
-            return Err(eyre!("staged apply marker has an incomplete final line"));
-        }
-        let line = raw.trim_end_matches('\n');
-        if v3 && line.contains(['\r', '\0']) {
-            return Err(eyre!("apply recovery marker contains an invalid record"));
-        }
-        digest.update(raw.as_bytes());
-        if !line.starts_with(PHASE_SLOT_V3_PREFIX) {
-            inventory_digest.update(raw.as_bytes());
-        }
-        if !preview_truncated && preview.len() + raw.len() <= MAX_MARKER_PREVIEW_BYTES {
-            preview.push_str(raw);
-        } else {
-            preview_truncated = true;
-        }
-        // V1 serialized paths verbatim, including embedded CR/newlines. Its
-        // text is advisory only and never authorizes staged-file cleanup.
-        if version.is_none() {
-            summary.observe(line, inspect_paths);
-            continue;
-        }
-        if v3
-            && !slots.is_empty()
-            && slots.len() < V3_PHASES.len()
-            && !line.starts_with(PHASE_SLOT_V3_PREFIX)
-        {
-            return Err(eyre!("V3 apply marker has a gap in its phase slots"));
-        }
-        if let Some(value) = line.strip_prefix(PHASE_SLOT_V3_PREFIX) {
-            if !v3 || slots.len() == V3_PHASES.len() {
-                return Err(eyre!("staged apply marker has unexpected phase slots"));
-            }
-            slot_offsets[slots.len()] = offset;
-            slots.push(value.to_string());
-        } else if let Some(value) = line.strip_prefix("attempt-id: ") {
-            if v3 && !slots.is_empty() {
-                return Err(eyre!("V3 attempt ID appears after its phase slots"));
-            }
-            if attempt_id.is_some() || (v3 && value.is_empty()) {
-                return Err(eyre!("apply marker has duplicate or empty attempt IDs"));
-            }
-            attempt_id = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("phase: ") {
-            if v3 && !slots.is_empty() {
-                return Err(eyre!("V3 initial phase appears after its phase slots"));
-            }
-            if phase.is_some() {
-                return Err(eyre!("apply marker has duplicate phases"));
-            }
-            ApplyAttemptPhase::parse(value)
-                .ok_or_else(|| eyre!("staged apply marker has an invalid phase"))?;
-            phase = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("stage-parent: ") {
-            if version.is_none() || (v3 && slots.len() != V3_PHASES.len()) {
-                return Err(eyre!("unexpected staging inventory in apply marker"));
-            }
-            if stage_parent.is_some() {
-                return Err(eyre!("V2 apply marker has duplicate staging parents"));
-            }
-            let (path, identity) = parse_marker_path_identity(value)?;
-            stage_parent = Some((PathBuf::from(path), identity));
-        } else if let Some(value) = line.strip_prefix("stage: ") {
-            if version.is_none() || (v3 && slots.len() != V3_PHASES.len()) {
-                return Err(eyre!("unexpected staging inventory in apply marker"));
-            }
-            if stage.is_some() {
-                return Err(eyre!("V2 apply marker has duplicate staging directories"));
-            }
-            let (name, identity) = parse_marker_path_identity(value)?;
-            stage = Some((name.to_string(), identity));
-        } else if let Some(value) = line.strip_prefix("stage-entry: ") {
-            if version.is_none() || (v3 && slots.len() != V3_PHASES.len()) {
-                return Err(eyre!("unexpected staging inventory in apply marker"));
-            }
-            let (name, identity) = parse_marker_path_identity(value)?;
-            if entries
-                .insert(
-                    name.to_string(),
-                    FileIdentity {
-                        dev: identity.dev,
-                        ino: identity.ino,
-                    },
-                )
-                .is_some()
-            {
-                return Err(eyre!("V2 apply marker has duplicate staged entries"));
-            }
-        } else if v3 {
-            let valid = if slots.is_empty() {
-                valid_v3_base_inventory_line(line)
-            } else {
-                slots.len() == V3_PHASES.len() && valid_v3_dynamic_line(line)
-            };
-            if !valid {
-                return Err(eyre!(
-                    "apply marker contains an unknown, malformed, or misplaced line"
-                ));
-            }
-        }
-        summary.observe(line, inspect_paths);
-    }
-    let staged = if let Some(version) = version {
-        let phase = phase.ok_or_else(|| eyre!("apply marker has an invalid or missing phase"))?;
-        let attempt_id =
-            attempt_id.ok_or_else(|| eyre!("V2 apply marker is missing attempt ID"))?;
-        let initial_phase = ApplyAttemptPhase::parse(&phase).unwrap();
-        if v3 && initial_phase != ApplyAttemptPhase::Preparing {
-            return Err(eyre!("V3 apply marker initial phase is not preparing"));
-        }
-        if v3 && slots.len() != V3_PHASES.len() {
-            return Err(eyre!(
-                "V3 apply marker does not contain exactly five phase slots"
-            ));
-        }
-        let mut latest_phase = initial_phase;
-        let mut applied_digest = [0; 32];
-        let mut applied_slots = 0;
-        let mut pending_seen = false;
-        for (index, (slot, phase)) in slots.iter().zip(V3_PHASES).enumerate() {
-            let pending = phase_slot_v3_pending_value(index as u64, phase);
-            let applied =
-                phase_slot_v3_applied_value(index as u64, applied_digest, &attempt_id, phase);
-            if *slot == pending {
-                pending_seen = true;
-            } else if *slot == applied {
-                if pending_seen {
-                    return Err(eyre!("V3 applied phase slots are not a contiguous prefix"));
-                }
-                applied_digest =
-                    phase_slot_v3_digest(index as u64, applied_digest, &attempt_id, phase);
-                applied_slots += 1;
-                latest_phase = phase;
-            } else {
-                return Err(eyre!("invalid or torn V3 phase slot"));
-            }
-        }
-        summary.phase = Some(latest_phase.as_str().to_string());
-        Some(V2ApplyAttemptMarker {
-            version,
-            attempt_id,
-            phase: latest_phase,
-            stage_parent,
-            stage,
-            entries,
-            applied_slots,
-            applied_digest,
-            slot_offsets,
-        })
-    } else {
-        None
-    };
-    Ok(ApplyMarkerSnapshot {
-        staged,
-        summary,
-        preview,
-        preview_truncated,
-        length: lines.offset,
-        digest: marker_digest(digest),
-        inventory_digest: marker_digest(inventory_digest),
-    })
-}
-
-fn valid_v3_base_inventory_line(line: &str) -> bool {
-    for prefix in [
-        "side: ",
-        "base: ",
-        "state: ",
-        "path: ",
-        "operation: ",
-        "unstaged-operation: ",
-    ] {
-        if let Some(value) = line.strip_prefix(prefix) {
-            return !value.is_empty();
-        }
-    }
-    for prefix in [
-        "path-count: ",
-        "operation-count: ",
-        "unstaged-operation-count: ",
-    ] {
-        if let Some(value) = line.strip_prefix(prefix) {
-            return !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-        }
-    }
-    matches!(
-        line,
-        "paths-truncated: true"
-            | "operations-truncated: true"
-            | "unstaged-operations-truncated: true"
-    )
-}
-
-fn valid_v3_dynamic_line(line: &str) -> bool {
-    ["staged-file: ", "committed-operation: ", "committed-step: "]
-        .iter()
-        .any(|prefix| {
-            line.strip_prefix(prefix)
-                .map(|value| !value.is_empty())
-                .unwrap_or(false)
-        })
-}
-
-fn next_staged_phase(phase: ApplyAttemptPhase) -> Option<ApplyAttemptPhase> {
-    match phase {
-        ApplyAttemptPhase::Preparing => Some(ApplyAttemptPhase::Prepared),
-        ApplyAttemptPhase::Prepared => Some(ApplyAttemptPhase::Committing),
-        ApplyAttemptPhase::Committing => Some(ApplyAttemptPhase::Committed),
-        ApplyAttemptPhase::Committed => Some(ApplyAttemptPhase::StateSave),
-        ApplyAttemptPhase::StateSave => Some(ApplyAttemptPhase::Finished),
-        ApplyAttemptPhase::Finished => None,
-    }
-}
-
-fn phase_slot_v3_digest(
-    sequence: u64,
-    previous: [u8; 32],
-    attempt_id: &str,
-    next: ApplyAttemptPhase,
-) -> [u8; 32] {
-    let mut hash = blake2_rfc::blake2b::Blake2b::new(32);
-    hash.update(PHASE_SLOT_V3_DOMAIN);
-    hash.update(&sequence.to_be_bytes());
-    hash.update(&previous);
-    hash.update(attempt_id.as_bytes());
-    hash.update(next.as_str().as_bytes());
-    let digest = hash.finalize();
-    let mut bytes = [0; 32];
-    bytes.copy_from_slice(digest.as_bytes());
-    bytes
-}
-
-fn phase_slot_v3_pending_value(sequence: u64, phase: ApplyAttemptPhase) -> String {
-    format!(
-        "{sequence:016x} pending {} {}",
-        "0".repeat(64),
-        phase.as_str()
-    )
-}
-
-fn phase_slot_v3_pending_line(sequence: u64, phase: ApplyAttemptPhase) -> String {
-    format!(
-        "{PHASE_SLOT_V3_PREFIX}{}\n",
-        phase_slot_v3_pending_value(sequence, phase)
-    )
-}
-
-fn phase_slot_v3_applied_value(
-    sequence: u64,
-    previous: [u8; 32],
-    attempt_id: &str,
-    next: ApplyAttemptPhase,
-) -> String {
-    let digest = phase_slot_v3_digest(sequence, previous, attempt_id, next);
-    let digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{sequence:016x} applied {digest} {}", next.as_str())
-}
-
-fn phase_slot_v3_applied_line(
-    sequence: u64,
-    previous: [u8; 32],
-    attempt_id: &str,
-    next: ApplyAttemptPhase,
-) -> String {
-    format!(
-        "{PHASE_SLOT_V3_PREFIX}{}\n",
-        phase_slot_v3_applied_value(sequence, previous, attempt_id, next)
-    )
-}
-
-fn parse_marker_path_identity(value: &str) -> Result<(&str, DirectoryIdentity)> {
-    let mut parts = value.rsplitn(3, ' ');
-    let ino = parts.next().and_then(|value| value.parse().ok());
-    let dev = parts.next().and_then(|value| value.parse().ok());
-    let path = parts.next();
-    match (path, dev, ino) {
-        (Some(path), Some(dev), Some(ino)) if !path.is_empty() => {
-            Ok((path, DirectoryIdentity { dev, ino }))
-        }
-        _ => Err(eyre!("malformed staged identity in V2 apply marker")),
-    }
-}
-
-struct PreparingMarker {
-    path: PathBuf,
-    attempt_id: String,
-    file: fs::File,
-    identity: FileIdentity,
-    expected_length: u64,
-}
-
-impl PreparingMarker {
-    fn open(state_path: &Path, attempt_id: &str) -> Result<Self> {
-        let path = apply_attempt_path(state_path)?;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .wrap_err_with(|| format!("unable to open preparing marker {}", path.display()))?;
-        let metadata = file
-            .metadata()
-            .wrap_err_with(|| format!("unable to inspect preparing marker {}", path.display()))?;
-        if !metadata.is_file() {
-            return Err(eyre!(
-                "preparing marker {} is not a regular file",
-                path.display()
-            ));
-        }
-        let identity = FileIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        };
-        let expected_length = metadata.len();
-        let contents = read_staged_marker_descriptor(&mut file, expected_length)?;
-        let marker = contents.staged()?;
-        if marker.version != StagedMarkerVersion::V3 {
-            return Err(eyre!(
-                "preparing marker was written by another Duet version"
-            ));
-        }
-        if metadata.mode() & 0o7777 != 0o600 {
-            return Err(eyre!("V3 preparing marker mode is not 0600"));
-        }
-        if marker.attempt_id != attempt_id || marker.phase != ApplyAttemptPhase::Preparing {
-            return Err(eyre!(
-                "staged apply marker does not match active preparing attempt"
-            ));
-        }
-        let preparing = Self {
-            path,
-            attempt_id: attempt_id.to_string(),
-            file,
-            identity,
-            expected_length,
-        };
-        preparing.verify_identity()?;
-        Ok(preparing)
-    }
-
-    fn verify_identity(&self) -> Result<()> {
-        let retained = self.file.metadata().wrap_err_with(|| {
-            format!("unable to inspect preparing marker {}", self.path.display())
-        })?;
-        if !retained.is_file()
-            || retained.dev() != self.identity.dev
-            || retained.ino() != self.identity.ino
-            || retained.len() != self.expected_length
-            || retained.mode() & 0o7777 != 0o600
-        {
-            return Err(eyre!(
-                "preparing marker handle {} changed identity or length for attempt {}",
-                self.path.display(),
-                self.attempt_id
-            ));
-        }
-        let current = fs::symlink_metadata(&self.path).wrap_err_with(|| {
-            format!(
-                "unable to inspect preparing marker path {}",
-                self.path.display()
-            )
-        })?;
-        if !current.is_file()
-            || current.dev() != self.identity.dev
-            || current.ino() != self.identity.ino
-            || current.len() != self.expected_length
-            || current.mode() != retained.mode()
-        {
-            return Err(eyre!(
-                "preparing marker path {} no longer refers to the retained regular file",
-                self.path.display()
-            ));
-        }
-        Ok(())
-    }
-
-    fn read_validated_contents(&mut self) -> Result<ApplyMarkerSnapshot> {
-        self.verify_identity()?;
-        let contents = read_staged_marker_descriptor(&mut self.file, self.expected_length)?;
-        let marker = contents.staged()?;
-        if marker.version != StagedMarkerVersion::V3
-            || marker.attempt_id != self.attempt_id
-            || marker.phase != ApplyAttemptPhase::Preparing
-        {
-            return Err(eyre!(
-                "staged apply marker does not match active preparing attempt"
-            ));
-        }
-        self.verify_identity()?;
-        Ok(contents)
-    }
-
-    fn append(&mut self, line: &str) -> Result<()> {
-        if line
-            .lines()
-            .any(|line| line.len() > MAX_STAGED_MARKER_LINE_BYTES)
-            || !line.ends_with('\n')
-            || line.contains(['\r', '\0'])
-        {
-            return Err(eyre!("preparing marker append exceeds marker limits"));
-        }
-        self.verify_identity()?;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(line.as_bytes()).wrap_err_with(|| {
-            format!("unable to append preparing marker {}", self.path.display())
-        })?;
-        self.expected_length = self
-            .expected_length
-            .checked_add(line.len() as u64)
-            .ok_or_else(|| eyre!("preparing marker length overflow"))?;
-        Ok(())
-    }
-
-    fn sync(&mut self) -> Result<()> {
-        self.read_validated_contents()?;
-        self.file
-            .sync_all()
-            .wrap_err_with(|| format!("unable to sync preparing marker {}", self.path.display()))?;
-        self.read_validated_contents().map(|_| ())
-    }
-
-    fn transition_to_prepared(self) -> Result<()> {
-        self.transition_to_prepared_with_hook(|| Ok(()))
-    }
-
-    fn transition_to_prepared_with_hook(
-        mut self,
-        before_replace: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        self.read_validated_contents()?;
-        before_replace()?;
-        update_v3_phase_slot(
-            &self.path,
-            &self.attempt_id,
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-            Some(&mut self.file),
-        )
-        .map(|_| ())
-    }
-
-    fn record_stage(&mut self, staging: &StagingArea) -> Result<()> {
-        let shared = &staging.shared;
-        let metadata = shared.directory.metadata()?;
-        self.append(&format!(
-            "stage-parent: {} {} {}\nstage: {} {} {}\n",
-            shared.stage_parent_path.display(),
-            shared.stage_parent_identity.dev,
-            shared.stage_parent_identity.ino,
-            shared.name.to_string_lossy(),
-            metadata.dev(),
-            metadata.ino()
-        ))?;
-        self.sync()
-    }
-
-    fn record_stage_entry(&mut self, output: &TempOutput) -> Result<()> {
-        self.append(&format!(
-            "stage-entry: {} {} {}\n",
-            output.output_name.to_string_lossy(),
-            output.identity.dev,
-            output.identity.ino
-        ))
-    }
-}
-
-fn cleanup_staged_precommit_stage(marker: &V2ApplyAttemptMarker) -> Result<()> {
-    if !matches!(
-        marker.phase,
-        ApplyAttemptPhase::Preparing | ApplyAttemptPhase::Prepared
-    ) {
-        return Err(eyre!(
-            "refusing precommit cleanup for staged apply attempt {} in {} phase",
-            marker.attempt_id,
-            marker.phase.as_str()
-        ));
-    }
-    let entries = &marker.entries;
-    let (Some((parent_path, parent_identity)), Some((stage_name, stage_identity))) =
-        (&marker.stage_parent, &marker.stage)
-    else {
-        if entries.is_empty() && marker.stage_parent.is_none() && marker.stage.is_none() {
-            return Ok(());
-        }
-        return Err(eyre!(
-            "V2 apply marker has staged entries without a recorded stage"
-        ));
-    };
-    let parent_identity = *parent_identity;
-    let stage_identity = *stage_identity;
-    let parent = open_directory_for_access(&parent_path)?;
-    verify_directory_handle_identity(
-        &parent,
-        parent_identity,
-        &parent_path,
-        "staging parent directory",
-    )?;
-    verify_path_identity(&parent_path, &parent, "staging parent directory")?;
-    let stage_name = path_component_cstring(stage_name.as_ref(), "recorded stage name")?;
-    let stage_stat = match fstatat_nofollow(parent.as_raw_fd(), &stage_name) {
-        Ok(stage_stat) => stage_stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return sync_retained_directory(
-                &parent_path,
-                &parent,
-                Some(parent_identity),
-                "staging parent directory",
-            );
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if stage_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || stage_stat.st_dev as u64 != stage_identity.dev
-        || stage_stat.st_ino as u64 != stage_identity.ino
-    {
-        return Err(eyre!(
-            "refusing to remove substituted staging directory {}",
-            parent_path
-                .join(stage_name.to_string_lossy().as_ref())
-                .display()
-        ));
-    }
-    let stage = openat_file(
-        parent.as_raw_fd(),
-        &stage_name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0,
-    )?;
-    verify_directory_handle_identity(
-        &stage,
-        stage_identity,
-        &parent_path.join(stage_name.to_string_lossy().as_ref()),
-        "staging directory",
-    )?;
-
-    let names = directory_entry_names(&stage)?;
-    if names.iter().any(|name| !entries.contains_key(name)) {
-        return Err(eyre!(
-            "refusing to clean staged apply attempt: staging directory contains unexpected entries"
-        ));
-    }
-    for name in names {
-        let expected = entries[&name];
-        let name_c = path_component_cstring(name.as_ref(), "recorded staged entry")?;
-        let actual = fstatat_nofollow(stage.as_raw_fd(), &name_c)?;
-        if actual.st_mode & libc::S_IFMT != libc::S_IFREG
-            || actual.st_uid != unsafe { libc::geteuid() }
-            || actual.st_dev as u64 != expected.dev
-            || actual.st_ino as u64 != expected.ino
-        {
-            return Err(eyre!(
-                "refusing to remove substituted staged entry {}",
-                name
-            ));
-        }
-        unlinkat(stage.as_raw_fd(), &name_c, 0)?;
-    }
-    stage.sync_all()?;
-    let parent_guard = WritableDirGuard::from_retained(parent_path, &parent)?;
-    match unlinkat(parent.as_raw_fd(), &stage_name, libc::AT_REMOVEDIR) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    restore_parent_guard(parent_guard)?;
-    sync_retained_directory(
-        &parent_path,
-        &parent,
-        Some(parent_identity),
-        "staging parent directory",
-    )
-}
-
-fn directory_entry_names(directory: &fs::File) -> Result<Vec<String>> {
-    directory_names(directory)?
-        .into_iter()
-        .map(|name| {
-            name.into_string()
-                .map_err(|_| eyre!("staging directory contains a non-UTF-8 entry"))
-        })
-        .collect()
-}
-
 pub(crate) fn create_dir_all_durable(path: &Path) -> Result<()> {
+    // The parent of a bare name is empty.
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
     let mut missing = Vec::new();
     let mut current = path;
     while !current
@@ -3552,30 +1641,39 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> Result<()> {
         .wrap_err_with(|| format!("unable to check directory {}", current.display()))?
     {
         missing.push(current.to_path_buf());
-        current = current
-            .parent()
-            .ok_or_else(|| eyre!("directory {} has no existing ancestor", path.display()))?;
+        let parent = output_parent(current);
+        if parent == current {
+            return Err(eyre!(
+                "directory {} has no existing ancestor",
+                path.display()
+            ));
+        }
+        current = parent;
     }
     fs::create_dir_all(path)
         .wrap_err_with(|| format!("unable to create directory {}", path.display()))?;
     for directory in missing.iter().rev() {
-        let parent = directory
-            .parent()
-            .ok_or_else(|| eyre!("directory {} has no parent", directory.display()))?;
-        sync_directory(parent)?;
+        sync_directory(output_parent(directory))?;
     }
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirectoryIdentity {
-    dev: u64,
-    ino: u64,
+pub(crate) struct DirectoryIdentity {
+    pub dev: u64,
+    pub ino: u64,
 }
 
-struct MutationDurabilityLedger {
+pub(crate) struct MutationDurabilityLedger {
     root: SyncRoot,
+    /// Records the directory modes that recovery has to restore.
+    journal: Option<AttemptJournal>,
+    /// The modes that new directories get in the end.
+    planned_modes: HashMap<PathBuf, u32>,
     dirty: HashMap<PathBuf, DirectoryIdentity>,
+    /// The directory of the last changes, if it is read-only. Changes usually come in a row
+    /// for each directory, and every new temporary mode has to be recorded durably.
+    writable: Option<WritableDirGuard>,
     #[cfg(test)]
     sync_hook: Option<Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>>,
     #[cfg(test)]
@@ -3594,8 +1692,6 @@ struct MutationDurabilityToken {
     identity: DirectoryIdentity,
     directory: fs::File,
     name: std::ffi::CString,
-    // Keeps a read-only parent writable until the mutation is armed.
-    parent_guard: Option<WritableDirGuard>,
 }
 
 struct DirectoryRetirementToken {
@@ -3619,10 +1715,14 @@ fn mutation_name(mutated_path: &Path) -> Result<std::ffi::CString> {
 }
 
 impl MutationDurabilityLedger {
-    fn new(root: SyncRoot) -> Self {
+    /// Create a ledger that does not record anything in a journal.
+    pub(crate) fn new(root: SyncRoot) -> Self {
         Self {
             root,
+            journal: None,
+            planned_modes: HashMap::new(),
             dirty: HashMap::new(),
+            writable: None,
             #[cfg(test)]
             sync_hook: None,
             #[cfg(test)]
@@ -3636,25 +1736,106 @@ impl MutationDurabilityLedger {
         }
     }
 
-    /// Prepare to add, remove, or rename `mutated_path`, making its parent
-    /// writable until the token is armed or dropped.
+    pub(crate) fn with_journal(
+        root: SyncRoot,
+        journal: AttemptJournal,
+        actions: &[Action],
+    ) -> Self {
+        let planned_modes = actions
+            .iter()
+            .filter_map(applied_change)
+            .filter_map(|change| match change {
+                Change::Added(new) => Some(new),
+                Change::Modified(old, new) if !old.is_dir() => Some(new),
+                _ => None,
+            })
+            .filter(|new| new.is_dir())
+            .map(|new| (new.path().clone(), synced_mode(new.mode())))
+            .collect();
+        Self {
+            journal: Some(journal),
+            planned_modes,
+            ..Self::new(root)
+        }
+    }
+
+    fn record_restored_mode(&self, path: &Path, identity: DirectoryIdentity) -> Result<()> {
+        record_dir_mode_restored(self.journal.as_ref(), self.root.path(), path, identity)
+    }
+
+    /// Record the mode that a new directory gets in the end. Losing the record along
+    /// with the directory in a power failure does no harm.
+    fn record_new_directory(
+        &self,
+        path: &Path,
+        identity: DirectoryIdentity,
+        private_mode: u32,
+    ) -> Result<()> {
+        let root = self.root.path();
+        let intended = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|path| self.planned_modes.get(path));
+        let Some(intended) = intended else {
+            return Ok(());
+        };
+        let mode = DirMode {
+            identity,
+            temporary: private_mode,
+            intended: *intended,
+        };
+        record_dir_mode(self.journal.as_ref(), root, path, mode, false)
+    }
+
+    /// Open a directory to change what is in it. If it is read-only, it stays writable
+    /// until another directory takes its place here, or `release_writable`.
+    fn make_writable(
+        &mut self,
+        path: &Path,
+        expected: Option<DirectoryIdentity>,
+    ) -> Result<fs::File> {
+        self.release_writable_unless(path)?;
+        let (directory, guard) =
+            WritableDirGuard::new_with_expected(&self.root, path, expected, self.journal.as_ref())?;
+        if let Some(guard) = guard {
+            // Somebody made the directory read-only again: that is its mode now.
+            if let Some(mut previous) = self.writable.take() {
+                if same_directory(&previous.directory, &guard.directory)? {
+                    previous.path.clear();
+                }
+            }
+            self.writable = Some(guard);
+        }
+        Ok(directory)
+    }
+
+    fn release_writable(&mut self) -> Result<()> {
+        restore_parent_guard(self.writable.take())
+    }
+
+    /// Release any directory but this one, whose own mode does not matter now.
+    fn release_writable_unless(&mut self, path: &Path) -> Result<()> {
+        match &self.writable {
+            Some(guard) if guard.path != path => self.release_writable(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Prepare to add, remove, or rename `mutated_path` in its parent.
     fn prepare_parent(&mut self, mutated_path: &Path) -> Result<MutationDurabilityToken> {
         let parent = output_parent(mutated_path);
-        let (directory, parent_guard) =
-            WritableDirGuard::new(&self.root, parent).wrap_err_with(|| {
-                format!(
-                    "unable to open mutation parent directory {}",
-                    parent.display()
-                )
-            })?;
-        let mut token = self.prepare_retained(
+        let directory = self.make_writable(parent, None).wrap_err_with(|| {
+            format!(
+                "unable to open mutation parent directory {}",
+                parent.display()
+            )
+        })?;
+        self.prepare_retained(
             parent,
             directory,
             mutation_name(mutated_path)?,
             mutated_path.to_path_buf(),
-        )?;
-        token.parent_guard = parent_guard;
-        Ok(token)
+        )
     }
 
     /// Prepare to change only the metadata of `mutated_path`, which its parent
@@ -3703,7 +1884,6 @@ impl MutationDurabilityLedger {
             identity,
             directory,
             name,
-            parent_guard: None,
         })
     }
 
@@ -3716,7 +1896,7 @@ impl MutationDurabilityLedger {
         )?;
         verify_path_identity(&token.path, &token.directory, "mutation parent directory")?;
         self.dirty.insert(token.path, token.identity);
-        restore_parent_guard(token.parent_guard)
+        Ok(())
     }
 
     fn before_namespace_mutation(&self, _path: &Path) -> Result<()> {
@@ -3852,11 +2032,9 @@ impl MutationDurabilityLedger {
 
     fn mkdir_private_staged_with_creation_mode(
         &mut self,
-        mut token: MutationDurabilityToken,
+        token: MutationDurabilityToken,
         creation_mode: u32,
     ) -> Result<fs::File> {
-        // The new directory is still inspected through its parent after arming.
-        let parent_guard = token.parent_guard.take();
         self.before_namespace_mutation(&token.mutation_path)?;
         cvt(unsafe {
             libc::mkdirat(
@@ -3910,6 +2088,14 @@ impl MutationDurabilityLedger {
             )
         })?;
         verify_stat_identity(&created, &normalized, libc::S_IFDIR, &path, "new directory")?;
+        self.record_new_directory(
+            &path,
+            DirectoryIdentity {
+                dev: created.st_dev as u64,
+                ino: created.st_ino as u64,
+            },
+            normalized.st_mode as u32 & 0o7777,
+        )?;
         // Some filesystems clear an inherited setgid bit when the caller is
         // not a member of the inherited group. The private permission bits
         // must still be exact; either setgid state is safe.
@@ -3936,7 +2122,6 @@ impl MutationDurabilityLedger {
                 path.display()
             ));
         }
-        restore_parent_guard(parent_guard)?;
         Ok(directory)
     }
 
@@ -4019,7 +2204,8 @@ impl MutationDurabilityLedger {
         }
     }
 
-    fn sync_remaining(&mut self) -> Result<()> {
+    pub(crate) fn sync_remaining(&mut self) -> Result<()> {
+        self.release_writable()?;
         let mut dirty = Vec::new();
         dirty
             .try_reserve(self.dirty.len())
@@ -4041,11 +2227,93 @@ impl MutationDurabilityLedger {
             if let Some(hook) = &self.sync_hook {
                 hook(&path)?;
             }
-            sync_recorded_directory(&self.root, &path, identity)?;
+            self.sync_directory(&path, identity)?;
             self.mark_synced(&path, identity);
         }
         Ok(())
     }
+
+    fn sync_directory(&self, path: &Path, expected: DirectoryIdentity) -> Result<()> {
+        let access = self.root.open_directory(path).wrap_err_with(|| {
+            format!(
+                "unable to reopen published destination parent {}",
+                path.display()
+            )
+        })?;
+        sync_retained_directory(
+            path,
+            &access,
+            Some(expected),
+            self.journal
+                .as_ref()
+                .map(|journal| (journal, self.root.path())),
+            "published destination parent",
+        )
+    }
+}
+
+/// Record a directory mode in the journal, if there is one.
+fn record_dir_mode(
+    journal: Option<&AttemptJournal>,
+    root: &Path,
+    path: &Path,
+    mode: DirMode,
+    durable: bool,
+) -> Result<()> {
+    let Some(journal) = journal else {
+        return Ok(());
+    };
+    let path = path
+        .strip_prefix(root)
+        .wrap_err_with(|| format!("{} is not inside of the sync root", path.display()))?;
+    journal.write(|journal| journal.record_dir_mode(path, mode, durable))
+}
+
+fn same_directory(left: &fs::File, right: &fs::File) -> Result<bool> {
+    let (left, right) = (left.metadata()?, right.metadata()?);
+    Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+}
+
+/// Forget about a recorded mode if the directory does not have the temporary one, because
+/// setting it failed or someone has set another. Recovery must not mistake that mode for
+/// Duet's if someone chooses it later. In doubt, the record stays.
+pub(crate) fn retire_dir_mode(
+    journal: Option<&AttemptJournal>,
+    root: &Path,
+    path: &Path,
+    mode: DirMode,
+) {
+    let retired = fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir()
+            && (metadata.dev(), metadata.ino()) == (mode.identity.dev, mode.identity.ino)
+            && !mode.is_temporary(metadata.mode())
+    });
+    if retired && record_dir_mode_restored(journal, root, path, mode.identity).is_ok() {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path);
+        // This is not possible for all modes, and changing them again is what just failed.
+        if let Ok(directory) = directory {
+            let _ = directory.sync_all();
+        }
+    }
+}
+
+/// Note that a directory has its intended mode again.
+fn record_dir_mode_restored(
+    journal: Option<&AttemptJournal>,
+    root: &Path,
+    path: &Path,
+    identity: DirectoryIdentity,
+) -> Result<()> {
+    let Some(journal) = journal else {
+        return Ok(());
+    };
+    let path = path
+        .strip_prefix(root)
+        .wrap_err_with(|| format!("{} is not inside of the sync root", path.display()))?;
+    journal.write(|journal| journal.record_dir_mode_restored(path, identity))
 }
 
 impl DirectoryRetirementToken {
@@ -4210,7 +2478,7 @@ fn directory_identity(
     })
 }
 
-fn directory_path_identity(
+pub(crate) fn directory_path_identity(
     root: &SyncRoot,
     path: &Path,
     description: &str,
@@ -4248,35 +2516,19 @@ fn verify_directory_handle_identity(
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     let access = open_directory_for_access(path)
         .wrap_err_with(|| format!("unable to open directory for syncing {}", path.display()))?;
-    sync_retained_directory(path, &access, None, "directory being synced")
+    sync_retained_directory(path, &access, None, None, "directory being synced")
 }
 
-fn sync_recorded_directory(
-    root: &SyncRoot,
-    path: &Path,
-    expected: DirectoryIdentity,
-) -> Result<()> {
-    let access = root.open_directory(path).wrap_err_with(|| {
-        format!(
-            "unable to reopen published destination parent {}",
-            path.display()
-        )
-    })?;
-    sync_retained_directory(
-        path,
-        &access,
-        Some(expected),
-        "published destination parent",
-    )
-}
-
-fn sync_retained_directory(
+/// Sync a directory that may not be readable, which needs a temporary mode. That is
+/// recorded in the given journal, together with its sync root.
+pub(crate) fn sync_retained_directory(
     path: &Path,
     access: &fs::File,
     expected: Option<DirectoryIdentity>,
+    journal: Option<(&AttemptJournal, &Path)>,
     description: &str,
 ) -> Result<()> {
     verify_path_identity(path, access, description)?;
@@ -4295,51 +2547,9 @@ fn sync_retained_directory(
         }
     }
 
-    let original_mode = access
-        .metadata()
-        .wrap_err_with(|| format!("unable to inspect directory for syncing {}", path.display()))?
-        .permissions()
-        .mode()
-        & 0o7777;
+    let (journal, root) = journal.unzip();
     verify_path_identity(path, access, description)?;
-    set_retained_mode(&access, original_mode | 0o500, path).wrap_err_with(|| {
-        format!(
-            "unable to temporarily make directory readable for syncing {}",
-            path.display()
-        )
-    })?;
-
-    let readable = open_listing_of(access);
-    let readable = match readable {
-        Ok(readable) => readable,
-        Err(error) => {
-            let restore = set_retained_mode(&access, original_mode, path);
-            return match restore {
-                Ok(()) => Err(error).wrap_err_with(|| {
-                    format!("unable to reopen directory for syncing {}", path.display())
-                }),
-                Err(restore) => Err(eyre!(
-                    "unable to reopen directory for syncing {}: {}; additionally failed to restore mode {:04o}: {}",
-                    path.display(),
-                    error,
-                    original_mode,
-                    restore
-                )),
-            };
-        }
-    };
-
-    // Restore immediately through the readable inode handle. If the process exits
-    // before this point, the still-durable apply marker blocks normal recovery.
-    if let Err(error) = set_retained_mode(&access, original_mode, path) {
-        let _ = set_retained_mode(&access, original_mode, path);
-        return Err(error).wrap_err_with(|| {
-            format!(
-                "unable to restore directory mode after opening it for syncing {}",
-                path.display()
-            )
-        });
-    }
+    let readable = reopen_readable(journal, root.unwrap_or(path), path, access)?;
     verify_same_directory_handles(&access, &readable, path, "directory being synced")?;
     if let Some(expected) = expected {
         verify_directory_handle_identity(&readable, expected, path, description)?;
@@ -4351,128 +2561,70 @@ fn sync_retained_directory(
     verify_path_identity(path, &readable, description)
 }
 
-fn sync_apply_recovery_records(state_path: &Path) -> Result<()> {
-    let marker_path = apply_attempt_path(state_path)?;
-    fs::OpenOptions::new()
-        .read(true)
-        .open(&marker_path)
-        .and_then(|file| file.sync_all())
-        .wrap_err_with(|| {
-            format!(
-                "unable to sync accumulated apply recovery records {}",
-                marker_path.display()
-            )
-        })
-}
-
-fn apply_attempt_description(
-    state_path: &Path,
-    marker_path: &Path,
-    marker: &ApplyMarkerSnapshot,
-) -> String {
-    format!(
-        "previous Duet apply attempt did not finish: {}\n{}\nEffective phase: {}\nJournal records: staged-file={}, committed-operation={}, committed-step={}, stage-entry={}\nRecovery marker {} ({} bytes total):\n{}{}",
-        marker_path.display(),
-        apply_attempt_recovery_advice(state_path, marker_path, marker),
-        marker.summary.phase.as_deref().unwrap_or("unknown"),
-        marker.summary.staged_paths, marker.summary.committed_operations,
-        marker.summary.committed_steps, marker.staged.as_ref().map_or(0, |staged| staged.entries.len()),
-        if marker.preview_truncated { "preview" } else { "contents" },
-        marker.length, marker.preview.trim_end(),
-        if marker.preview_truncated { "\n[Preview truncated; all journal records were scanned and validated. Inspect the marker file for the remaining paths.]" } else { "" },
-    )
-}
-
-fn apply_attempt_recovery_advice(
-    state_path: &Path,
-    marker_path: &Path,
-    snapshot: &ApplyMarkerSnapshot,
-) -> String {
-    let staged_precommit = snapshot.staged.as_ref().is_some_and(|marker| {
-        matches!(
-            marker.phase,
-            ApplyAttemptPhase::Preparing | ApplyAttemptPhase::Prepared
-        )
-    });
-    let marker = &snapshot.summary;
-    let mut advice = if staged_precommit {
-        "Recovery: this staged apply did not begin committing, so synchronized target paths were not changed. `duet recover --clear` can identity-check and remove the recorded Duet staging directory before clearing the marker."
-            .to_string()
-    } else if marker.phase.as_deref() == Some("state-save") {
-        "Recovery: filesystem changes were applied, but Duet state may not have been saved on this side. Inspect and reconcile both synchronized trees and snapshots before explicitly clearing the markers; do not rerun sync against stale snapshots."
-            .to_string()
-    } else {
-        "Recovery: filesystem changes may have been partially applied on this side. Inspect and reconcile the listed paths and snapshots on both sides before explicitly clearing the markers."
-            .to_string()
+/// Open a directory for reading. If its mode does not allow that, it gets another one for
+/// a moment.
+fn reopen_readable(
+    journal: Option<&AttemptJournal>,
+    root: &Path,
+    path: &Path,
+    access: &fs::File,
+) -> Result<fs::File> {
+    let context = || format!("unable to reopen directory {}", path.display());
+    let error = match open_listing_of(access) {
+        Ok(readable) => return Ok(readable),
+        Err(error) => error,
     };
+    let metadata = Stat::of(access).wrap_err_with(context)?;
+    let original_mode = metadata.mode() & 0o7777;
+    let mode = DirMode {
+        identity: DirectoryIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        },
+        temporary: original_mode | 0o500,
+        intended: original_mode,
+    };
+    if error.kind() != io::ErrorKind::PermissionDenied || mode.temporary == mode.intended {
+        return Err(error).wrap_err_with(context);
+    }
 
-    if staged_precommit {
-        advice.push_str(&format!(
-            " Inspect and safely clean this marker with `duet recover --clear {}`; do not remove the marker directly because it owns the recorded staging directory.",
-            state_path.display()
-        ));
-    } else if snapshot.staged.is_some() {
-        advice.push_str(&format!(
-            " Inspect this marker with `duet recover {}`. After the required inspection and reconciliation, use `duet recover --clear {}`; do not remove the marker directly because it may own recorded staging.",
-            state_path.display(),
-            state_path.display()
-        ));
-    } else {
-        advice.push_str(&format!(
-            " Inspect this marker with `duet recover {}`. After inspection and reconciliation, remove it with `duet recover --clear {}` or manually with `rm {}`.",
-            state_path.display(),
-            state_path.display(),
-            marker_path.display()
-        ));
+    record_dir_mode(journal, root, path, mode, true)?;
+    let set_mode = |step: ReopenStep, mode| {
+        step.check()?;
+        set_retained_mode(access, mode, path)
+    };
+    let readable = set_mode(ReopenStep::Widen, mode.temporary).and_then(|()| {
+        ReopenStep::Open.check()?;
+        Ok(open_listing_of(access)?)
+    });
+    let restored = set_mode(ReopenStep::Restore, mode.intended)
+        .or_else(|error| set_retained_mode(access, mode.intended, path).map_err(|_| error));
+    let readable = readable.and_then(|readable| restored.map(|()| readable));
+    if readable.is_err() {
+        retire_dir_mode(journal, root, path, mode);
     }
-    advice.push_str(" Run recovery commands on the side where this state file exists; for remote-side markers, SSH to the remote host first.");
+    let readable = readable.wrap_err_with(context)?;
+    record_dir_mode_restored(journal, root, path, mode.identity)?;
+    readable.sync_all().wrap_err_with(context)?;
+    Ok(readable)
+}
 
-    if marker.removes_paths {
-        advice.push_str(" Removed or replaced paths may need to be restored or reconciled before removing the marker.");
-    }
-    if marker.changes_metadata {
-        advice.push_str(" Metadata operations may have changed modes, mtimes, or symlink targets without matching state.");
-    }
-    if marker.changes_contents {
-        advice.push_str(
-            " File contents may have changed even if the matching state save did not finish.",
-        );
-    }
-    if marker.committed_operations != 0 {
-        advice.push_str(&format!(
-            " The marker records {} committed operation(s); inspect those paths first before removing the marker.",
-            marker.committed_operations
-        ));
-    }
-    if marker.committed_steps != 0 {
-        advice.push_str(&format!(
-            " The marker records {} committed apply step(s); inspect those step paths before removing the marker.",
-            marker.committed_steps
-        ));
-    }
-    if marker.staged_paths != 0 {
-        let existing_staged_paths = marker.existing_staged_paths;
-        if existing_staged_paths == 0 {
-            advice.push_str(&format!(
-                " The marker lists {} staged temporary path(s), but none still exist; they were likely published or already cleaned up.",
-                marker.staged_paths
-            ));
-        } else {
-            advice.push_str(&format!(
-                " The marker lists {} staged temporary path(s), and {} still exist; inspect them before removing leftover temporary paths.",
-                marker.staged_paths,
-                existing_staged_paths
-            ));
+/// Where tests can make `reopen_readable` fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenStep {
+    Widen,
+    Open,
+    Restore,
+}
+
+impl ReopenStep {
+    fn check(self) -> Result<()> {
+        #[cfg(test)]
+        if tests::FAILING_REOPEN_STEP.with(|step| step.get()) == Some(self) {
+            return Err(eyre!("injected failure"));
         }
+        Ok(())
     }
-    if marker.unstaged_operations != 0 {
-        advice.push_str(&format!(
-            " The marker lists {} unstaged operation(s) that commit directly; inspect those paths for partial changes.",
-            marker.unstaged_operations
-        ));
-    }
-
-    advice
 }
 
 fn preflight_directory_writable_or_creatable(path: &Path, description: &str) -> Result<()> {
@@ -4772,14 +2924,13 @@ impl RemovalBlockerPolicy {
             });
         };
 
-        use fnmatch_regex::glob_to_regex;
         let compile_patterns =
             |patterns: &[String], kind: &str| -> Result<Vec<(String, regex::Regex)>> {
                 let mut compiled = Vec::new();
                 for pattern in patterns {
                     compiled.push((
                         pattern.clone(),
-                        glob_to_regex(pattern)
+                        crate::scan::compile_glob(pattern)
                             .wrap_err_with(|| format!("invalid {kind} pattern {pattern}"))?,
                     ));
                 }
@@ -5071,7 +3222,6 @@ fn prune_ignored_removal_blockers(
     dirname: &Path,
     removed_paths: &HashSet<PathBuf>,
     policy: &RemovalBlockerPolicy,
-    recorder: &mut ApplyRecorder,
     durability: &mut MutationDurabilityLedger,
 ) -> Result<()> {
     let root = durability.root.clone();
@@ -5089,7 +3239,7 @@ fn prune_ignored_removal_blockers(
         })?;
         if removed_paths.contains(relative_path) {
             if is_dir {
-                prune_ignored_removal_blockers(&path, removed_paths, policy, recorder, durability)?;
+                prune_ignored_removal_blockers(&path, removed_paths, policy, durability)?;
             }
             continue;
         }
@@ -5097,23 +3247,16 @@ fn prune_ignored_removal_blockers(
         let kind = policy.classify(relative_path);
         if policy.should_prune(&kind) {
             if is_dir {
-                remove_ignored_dir_all_same_device(
-                    &path,
-                    root.device()?,
-                    policy,
-                    recorder,
-                    durability,
-                )
-                .wrap_err_with(|| {
-                    format!("failed to prune ignored directory {}", path.display())
-                })?;
+                remove_ignored_dir_all_same_device(&path, root.device()?, policy, durability)
+                    .wrap_err_with(|| {
+                        format!("failed to prune ignored directory {}", path.display())
+                    })?;
             } else {
                 let token = durability.prepare_parent(&path)?;
                 durability
                     .unlink_staged(token, 0)
                     .wrap_err_with(|| format!("failed to prune file {}", path.display()))?;
             }
-            recorder.record_committed_step("prune-blocker", relative_path)?;
         } else {
             return Err(removal_blocker_error(
                 dirname,
@@ -5217,7 +3360,6 @@ fn remove_ignored_dir_all_same_device(
     path: &Path,
     base_dev: u64,
     policy: &RemovalBlockerPolicy,
-    recorder: &mut ApplyRecorder,
     durability: &mut MutationDurabilityLedger,
 ) -> Result<()> {
     preflight_prunable_ignored_dir(&durability.root, path, base_dev, policy)?;
@@ -5231,7 +3373,10 @@ fn remove_ignored_dir_all_same_device(
     )?;
     let token = durability.prepare_parent(path)?;
     let retirement = durability.prepare_retirement(path)?;
-    recorder.record_staged_file(&temp_path)?;
+    if let Some(journal) = &durability.journal {
+        let temp_path = temp_path.strip_prefix(durability.root.path())?;
+        journal.write(|journal| journal.record_prune(temp_path, retirement.identity))?;
+    }
     durability.before_retirement(path)?;
     retirement.verify_source()?;
     durability
@@ -5254,17 +3399,12 @@ fn ignored_prune_temp_path(root: &SyncRoot, path: &Path) -> Result<PathBuf> {
             path.display()
         )
     })?;
-    let filename = path
-        .file_name()
-        .ok_or_else(|| eyre!("ignored path {} has no file name", path.display()))?
-        .to_string_lossy();
+    // Names that contain the original one could become too long.
     for _ in 0..100 {
-        let counter = TEMP_OUTPUT_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let temp_path = parent.join(format!(
-            ".duet-prune-{}-{}-{}",
+            "{PRUNE_PREFIX}{}-{:016x}",
             std::process::id(),
-            counter,
-            filename
+            temp_nonce()
         ));
         match root.stat(&temp_path) {
             Ok(_) => {}
@@ -5283,7 +3423,7 @@ fn ignored_prune_temp_path(root: &SyncRoot, path: &Path) -> Result<PathBuf> {
     ))
 }
 
-fn remove_quarantined_ignored_path(
+pub(crate) fn remove_quarantined_ignored_path(
     path: &Path,
     base_dev: u64,
     durability: &mut MutationDurabilityLedger,
@@ -5672,6 +3812,7 @@ fn stream_diff_frames(
 
 struct StagingState {
     root: SyncRoot,
+    journal: Option<AttemptJournal>,
     stage_parent_path: PathBuf,
     stage_parent_identity: DirectoryIdentity,
     path: PathBuf,
@@ -6093,20 +4234,27 @@ struct StagingArea {
 }
 
 impl StagingArea {
-    fn new(root: &SyncRoot) -> Result<Self> {
+    /// Create a staging directory. If the attempt has a journal, recovery removes it
+    /// together with the journal. Otherwise it disappears when this is dropped.
+    fn new(root: &SyncRoot, journal: Option<AttemptJournal>) -> Result<Self> {
         let stage_parent = root.path();
         let (stage_parent_directory, stage_parent_guard) =
-            WritableDirGuard::new(root, stage_parent)?;
+            WritableDirGuard::new(root, stage_parent, journal.as_ref())?;
         let stage_parent_identity = directory_identity(
             &stage_parent_directory,
             stage_parent,
             "temporary directory parent",
         )?;
+        let name = format!("{STAGE_PREFIX}{}-{:016x}", std::process::id(), temp_nonce());
+        if let Some(journal) = &journal {
+            journal.write(|journal| journal.record_stage_name(&name))?;
+        }
         let (path, name, directory) =
-            create_staging_directory(stage_parent, &stage_parent_directory)?;
-        let area = Self {
+            create_staging_directory(stage_parent, &stage_parent_directory, &name)?;
+        let mut area = Self {
             shared: Arc::new(StagingState {
                 root: root.clone(),
+                journal: journal.clone(),
                 stage_parent_path: stage_parent.to_path_buf(),
                 stage_parent_identity,
                 path,
@@ -6120,6 +4268,15 @@ impl StagingArea {
         if let Some(guard) = stage_parent_guard {
             guard.restore()?;
         }
+        if let Some(journal) = &journal {
+            let identity = directory_identity(
+                &area.shared.directory,
+                &area.shared.path,
+                "staging directory",
+            )?;
+            journal.write(|journal| journal.record_stage(identity))?;
+            area.cleanup_on_drop = false;
+        }
         Ok(area)
     }
 
@@ -6130,10 +4287,6 @@ impl StagingArea {
 
     fn shared(&self) -> Arc<StagingState> {
         Arc::clone(&self.shared)
-    }
-
-    fn retain_for_recovery(&mut self) {
-        self.cleanup_on_drop = false;
     }
 
     fn seal(&self) -> Result<()> {
@@ -6152,6 +4305,7 @@ impl StagingArea {
         let stage_parent_guard = WritableDirGuard::from_retained(
             &self.shared.stage_parent_path,
             &self.shared.stage_parent_directory,
+            self.shared.journal.as_ref(),
         )?;
         self.shared.verify_stage_path_identity()?;
         self.shared.directory.sync_all().wrap_err_with(|| {
@@ -6182,6 +4336,10 @@ impl StagingArea {
             &self.shared.stage_parent_path,
             &self.shared.stage_parent_directory,
             Some(self.shared.stage_parent_identity),
+            self.shared
+                .journal
+                .as_ref()
+                .map(|journal| (journal, self.shared.stage_parent_path.as_path())),
             "temporary directory parent",
         )?;
         ledger.mark_synced(
@@ -6198,6 +4356,7 @@ impl Drop for StagingArea {
             let guard = WritableDirGuard::from_retained(
                 &self.shared.stage_parent_path,
                 &self.shared.stage_parent_directory,
+                self.shared.journal.as_ref(),
             )
             .ok()
             .flatten();
@@ -6236,12 +4395,22 @@ struct TempOutput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
+pub(crate) struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
 }
 
-fn output_parent(path: &Path) -> &Path {
+/// Whether a file in a staging directory has a name that Duet chose.
+pub(crate) fn is_staged_output_name(name: &str) -> bool {
+    name.strip_prefix("o-").map_or(false, |number| {
+        !number.is_empty()
+            && number
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn output_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
@@ -6499,7 +4668,7 @@ impl TempOutput {
         final_entry: Entry,
         expected: &Entry,
         durability: &mut MutationDurabilityLedger,
-        on_commit: impl FnOnce(&Entry) -> Result<()>,
+        on_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Entry> {
         self.reopen_and_verify_contents(&final_entry, "staged output")?;
         let final_entry = self.prepare_metadata(&final_entry)?;
@@ -6513,6 +4682,7 @@ impl TempOutput {
             expected,
             "rename target",
         )?;
+        durability.make_writable(&self.parent_path, self.parent_identity)?;
         self.with_publication_parent(|parent_directory| {
             let token = durability.prepare_retained(
                 &self.parent_path,
@@ -6538,7 +4708,7 @@ impl TempOutput {
                 )
             })?;
             durability.arm(token)?;
-            on_commit(&final_entry)?;
+            on_commit()?;
             verify_path_identity(
                 &self.parent_path,
                 parent_directory,
@@ -6554,7 +4724,7 @@ impl TempOutput {
         final_entry: Entry,
         description: &str,
         durability: &mut MutationDurabilityLedger,
-        on_commit: impl FnOnce(&Entry) -> Result<()>,
+        on_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Entry> {
         self.reopen_and_verify_contents(&final_entry, "staged output")?;
         let final_entry = self.prepare_metadata(&final_entry)?;
@@ -6562,6 +4732,7 @@ impl TempOutput {
         // has to become durable before a name can refer to it.
         self.sync_all()?;
         self.prepare_publication_parent()?;
+        durability.make_writable(&self.parent_path, self.parent_identity)?;
         self.with_publication_parent(|parent_directory| {
             let token = durability.prepare_retained(
                 &self.parent_path,
@@ -6599,7 +4770,7 @@ impl TempOutput {
                 }
             }
             durability.arm(token)?;
-            on_commit(&final_entry)?;
+            on_commit()?;
             verify_path_identity(
                 &self.parent_path,
                 parent_directory,
@@ -6726,6 +4897,7 @@ impl TempOutput {
             &self.staging.root,
             &self.parent_path,
             Some(parent_identity),
+            self.staging.journal.as_ref(),
         )?;
         verify_directory_handle_identity(
             &parent_directory,
@@ -6801,7 +4973,7 @@ fn set_final_metadata(file: &fs::File, path: &Path, entry: &Entry) -> Result<fs:
     Ok(final_meta)
 }
 
-fn restore_parent_guard(parent_guard: Option<WritableDirGuard>) -> Result<()> {
+pub(crate) fn restore_parent_guard(parent_guard: Option<WritableDirGuard>) -> Result<()> {
     if let Some(guard) = parent_guard {
         guard.restore()?;
     }
@@ -6953,7 +5125,7 @@ impl FilePublicationBatch {
     fn seal_into(
         &mut self,
         prepared_outputs: &mut [Option<PreparedOutput>],
-        preparing_marker: Option<&mut PreparingMarker>,
+        journal: Option<&AttemptJournal>,
     ) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
@@ -7021,12 +5193,11 @@ impl FilePublicationBatch {
                 }
             }
         }
-        let marker_owned = preparing_marker.is_some();
-        if let Some(marker) = preparing_marker {
-            marker.sync()?;
+        if let Some(journal) = journal {
+            journal.write(|journal| journal.sync())?;
         }
         for mut item in pending {
-            if marker_owned {
+            if journal.is_some() {
                 item.prepared.output.cleanup_on_drop = false;
             }
             item.prepared.output.close_after_sync()?;
@@ -7047,157 +5218,135 @@ impl FilePublicationBatch {
 fn create_staging_directory(
     stage_parent: &Path,
     stage_parent_directory: &fs::File,
+    name: &str,
 ) -> Result<(PathBuf, std::ffi::CString, fs::File)> {
-    for _ in 0..128 {
-        let stage_component = format!(
-            ".duet-stage-{}-{:016x}-{}",
-            std::process::id(),
-            temp_nonce(),
-            TEMP_OUTPUT_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-        );
-        let stage_name = path_component_cstring(stage_component.as_ref(), "stage directory name")?;
-        let stage_dir = stage_parent.join(&stage_component);
-        match cvt(unsafe {
-            libc::mkdirat(
+    let stage_name = path_component_cstring(name.as_ref(), "stage directory name")?;
+    let stage_dir = stage_parent.join(name);
+    cvt(unsafe {
+        libc::mkdirat(
+            stage_parent_directory.as_raw_fd(),
+            stage_name.as_ptr(),
+            0o700,
+        )
+    })
+    .wrap_err_with(|| {
+        format!(
+            "failed to create temporary directory {}",
+            stage_dir.display()
+        )
+    })?;
+    let created_stat = match fstatat_nofollow(stage_parent_directory.as_raw_fd(), &stage_name) {
+        Ok(stat) => stat,
+        Err(error) => {
+            if let Ok(directory) = openat_file(
                 stage_parent_directory.as_raw_fd(),
-                stage_name.as_ptr(),
-                0o700,
-            )
-        }) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).wrap_err_with(|| {
-                    format!(
-                        "failed to create temporary directory {}",
-                        stage_dir.display()
-                    )
-                });
+                &stage_name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            ) {
+                cleanup_stage_at(stage_parent_directory, &stage_name, &directory);
             }
+            return Err(error).wrap_err_with(|| {
+                format!(
+                    "failed to inspect new temporary directory {}",
+                    stage_dir.display()
+                )
+            });
         }
-        let created_stat = match fstatat_nofollow(stage_parent_directory.as_raw_fd(), &stage_name) {
-            Ok(stat) => stat,
-            Err(error) => {
-                if let Ok(directory) = openat_file(
-                    stage_parent_directory.as_raw_fd(),
-                    &stage_name,
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0,
-                ) {
-                    cleanup_stage_at(stage_parent_directory, &stage_name, &directory);
-                }
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "failed to inspect new temporary directory {}",
-                        stage_dir.display()
-                    )
-                });
-            }
-        };
-        if created_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || created_stat.st_uid != unsafe { libc::geteuid() }
-        {
+    };
+    if created_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || created_stat.st_uid != unsafe { libc::geteuid() }
+    {
+        cleanup_unopened_stage_at(stage_parent_directory, &stage_name, &created_stat);
+        return Err(eyre!(
+            "new temporary directory path {} was replaced before it could be opened",
+            stage_dir.display()
+        ));
+    }
+    let access_directory = match open_new_stage_for_access(
+        stage_parent_directory,
+        &stage_name,
+        &created_stat,
+        &stage_dir,
+    ) {
+        Ok(directory) => directory,
+        Err(error) => {
             cleanup_unopened_stage_at(stage_parent_directory, &stage_name, &created_stat);
+            return Err(error).wrap_err_with(|| {
+                format!(
+                    "failed to retain temporary directory {}",
+                    stage_dir.display()
+                )
+            });
+        }
+    };
+    if let Err(error) = verify_retained_directory_at_identity(
+        stage_parent_directory,
+        &stage_name,
+        &access_directory,
+        &created_stat,
+        &stage_dir,
+        "new temporary directory",
+    ) {
+        cleanup_stage_at(stage_parent_directory, &stage_name, &access_directory);
+        return Err(error);
+    }
+    if let Err(error) = normalize_stage_directory_mode(
+        stage_parent_directory,
+        &stage_name,
+        &access_directory,
+        &created_stat,
+        &stage_dir,
+    ) {
+        cleanup_stage_at(stage_parent_directory, &stage_name, &access_directory);
+        return Err(error);
+    }
+    let directory = match openat_file(
+        stage_parent_directory.as_raw_fd(),
+        &stage_name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    ) {
+        Ok(directory) => directory,
+        Err(e) => {
+            cleanup_unopened_stage_at(stage_parent_directory, &stage_name, &created_stat);
+            return Err(e).wrap_err_with(|| {
+                format!("failed to open temporary directory {}", stage_dir.display())
+            });
+        }
+    };
+    let secure_result = (|| -> Result<()> {
+        verify_directory_at_identity(stage_parent_directory, &stage_name, &directory, &stage_dir)?;
+        let opened_meta = directory.metadata().wrap_err_with(|| {
+            format!(
+                "failed to inspect temporary directory {}",
+                stage_dir.display()
+            )
+        })?;
+        if created_stat.st_dev as u64 != opened_meta.dev()
+            || created_stat.st_ino as u64 != opened_meta.ino()
+        {
             return Err(eyre!(
                 "new temporary directory path {} was replaced before it could be opened",
                 stage_dir.display()
             ));
         }
-        let access_directory = match open_new_stage_for_access(
-            stage_parent_directory,
-            &stage_name,
-            &created_stat,
-            &stage_dir,
-        ) {
-            Ok(directory) => directory,
-            Err(error) => {
-                cleanup_unopened_stage_at(stage_parent_directory, &stage_name, &created_stat);
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "failed to retain temporary directory {}",
-                        stage_dir.display()
-                    )
-                });
-            }
-        };
-        if let Err(error) = verify_retained_directory_at_identity(
-            stage_parent_directory,
-            &stage_name,
-            &access_directory,
-            &created_stat,
-            &stage_dir,
-            "new temporary directory",
-        ) {
-            cleanup_stage_at(stage_parent_directory, &stage_name, &access_directory);
-            return Err(error);
+        if opened_meta.mode() & 0o7777 != 0o700 {
+            return Err(eyre!(
+                "temporary directory {} mode was not normalized to 0700",
+                stage_dir.display()
+            ));
         }
-        if let Err(error) = normalize_stage_directory_mode(
-            stage_parent_directory,
-            &stage_name,
-            &access_directory,
-            &created_stat,
-            &stage_dir,
-        ) {
-            cleanup_stage_at(stage_parent_directory, &stage_name, &access_directory);
-            return Err(error);
-        }
-        let directory = match openat_file(
-            stage_parent_directory.as_raw_fd(),
-            &stage_name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
-        ) {
-            Ok(directory) => directory,
-            Err(e) => {
-                cleanup_unopened_stage_at(stage_parent_directory, &stage_name, &created_stat);
-                return Err(e).wrap_err_with(|| {
-                    format!("failed to open temporary directory {}", stage_dir.display())
-                });
-            }
-        };
-        let secure_result = (|| -> Result<()> {
-            verify_directory_at_identity(
-                stage_parent_directory,
-                &stage_name,
-                &directory,
-                &stage_dir,
-            )?;
-            let opened_meta = directory.metadata().wrap_err_with(|| {
-                format!(
-                    "failed to inspect temporary directory {}",
-                    stage_dir.display()
-                )
-            })?;
-            if created_stat.st_dev as u64 != opened_meta.dev()
-                || created_stat.st_ino as u64 != opened_meta.ino()
-            {
-                return Err(eyre!(
-                    "new temporary directory path {} was replaced before it could be opened",
-                    stage_dir.display()
-                ));
-            }
-            if opened_meta.mode() & 0o7777 != 0o700 {
-                return Err(eyre!(
-                    "temporary directory {} mode was not normalized to 0700",
-                    stage_dir.display()
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = secure_result {
-            cleanup_stage_at(stage_parent_directory, &stage_name, &directory);
-            return Err(error);
-        }
-        return Ok((stage_dir, stage_name, directory));
+        Ok(())
+    })();
+    if let Err(error) = secure_result {
+        cleanup_stage_at(stage_parent_directory, &stage_name, &directory);
+        return Err(error);
     }
-
-    Err(eyre!(
-        "failed to create a unique temporary directory in {}",
-        stage_parent.display()
-    ))
+    Ok((stage_dir, stage_name, directory))
 }
 
-fn path_component_cstring(
+pub(crate) fn path_component_cstring(
     component: &std::ffi::OsStr,
     description: &str,
 ) -> Result<std::ffi::CString> {
@@ -7335,7 +5484,11 @@ fn verify_retained_directory_at_identity(
     verify_stat_identity(created, &current, libc::S_IFDIR, path, description)
 }
 
-fn unlinkat(directory: RawFd, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<()> {
+pub(crate) fn unlinkat(
+    directory: RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<()> {
     cvt(unsafe { libc::unlinkat(directory, name.as_ptr(), flags) })
 }
 
@@ -7369,7 +5522,11 @@ fn verify_directory_at_identity(
 /// Fail if `path` no longer leads to the directory that `retained` refers to. This looks
 /// up the whole path again, unlike everything that reads or changes the directory: only
 /// that notices if something above it was moved, even the sync root itself.
-fn verify_path_identity(path: &Path, retained: &fs::File, description: &str) -> Result<()> {
+pub(crate) fn verify_path_identity(
+    path: &Path,
+    retained: &fs::File,
+    description: &str,
+) -> Result<()> {
     verify_path_identity_and_get(path, retained, description).map(|_| ())
 }
 
@@ -7462,7 +5619,7 @@ fn cleanup_unopened_stage_at(
     }
 }
 
-fn temp_nonce() -> u64 {
+pub(crate) fn temp_nonce() -> u64 {
     let mut bytes = [0u8; 8];
     if fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -7479,21 +5636,28 @@ fn temp_nonce() -> u64 {
     nanos ^ TEMP_OUTPUT_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
-struct WritableDirGuard {
+pub(crate) struct WritableDirGuard {
     path: PathBuf,
     directory: fs::File,
     original_mode: u32,
+    /// Remembers the original mode in case of a crash, together with the sync root.
+    journal: Option<(AttemptJournal, PathBuf)>,
 }
 
 impl WritableDirGuard {
-    fn new(root: &SyncRoot, path: &Path) -> Result<(fs::File, Option<Self>)> {
-        Self::new_with_expected(root, path, None)
+    fn new(
+        root: &SyncRoot,
+        path: &Path,
+        journal: Option<&AttemptJournal>,
+    ) -> Result<(fs::File, Option<Self>)> {
+        Self::new_with_expected(root, path, None, journal)
     }
 
     fn new_with_expected(
         root: &SyncRoot,
         path: &Path,
         expected: Option<DirectoryIdentity>,
+        journal: Option<&AttemptJournal>,
     ) -> Result<(fs::File, Option<Self>)> {
         let path_meta = root.stat(path).wrap_err_with(|| {
             format!("failed to read directory metadata for {}", path.display())
@@ -7525,13 +5689,38 @@ impl WritableDirGuard {
             }
             return Ok((directory, None));
         }
+        let mode = DirMode {
+            identity: DirectoryIdentity {
+                dev: path_meta.dev(),
+                ino: path_meta.ino(),
+            },
+            temporary: (original_mode | 0o700) & 0o7777,
+            intended: original_mode & 0o7777,
+        };
+        record_dir_mode(journal, root.path(), path, mode, true)?;
+        let widened = Self::widen_recorded(root, path, &path_meta, expected, journal);
+        if widened.is_err() {
+            retire_dir_mode(journal, root.path(), path, mode);
+        }
+        let (directory, guard) = widened?;
+        Ok((directory, Some(guard)))
+    }
+
+    fn widen_recorded(
+        root: &SyncRoot,
+        path: &Path,
+        path_meta: &Stat,
+        expected: Option<DirectoryIdentity>,
+        journal: Option<&AttemptJournal>,
+    ) -> Result<(fs::File, Self)> {
+        let original_mode = path_meta.mode();
         let directory = match root.open_directory(path) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 open_directory_after_bootstrap_widening(
                     root,
                     path,
-                    &path_meta,
+                    path_meta,
                     expected,
                     original_mode,
                 )?
@@ -7581,15 +5770,21 @@ impl WritableDirGuard {
         };
         Ok((
             directory,
-            Some(Self {
+            Self {
                 path: path.to_path_buf(),
                 directory: guard_directory,
                 original_mode,
-            }),
+                journal: journal.map(|journal| (journal.clone(), root.path().to_path_buf())),
+            },
         ))
     }
 
-    fn from_retained(path: &Path, directory: &fs::File) -> Result<Option<Self>> {
+    /// Make the sync root itself writable.
+    pub(crate) fn from_retained(
+        path: &Path,
+        directory: &fs::File,
+        journal: Option<&AttemptJournal>,
+    ) -> Result<Option<Self>> {
         verify_path_identity(path, directory, "temporary directory parent")?;
         let metadata = Stat::of(directory).wrap_err_with(|| {
             format!(
@@ -7604,32 +5799,80 @@ impl WritableDirGuard {
         let guard_directory = directory.try_clone().wrap_err_with(|| {
             format!("failed to retain directory handle for {}", path.display())
         })?;
-        set_retained_mode(directory, original_mode | 0o700, path).wrap_err_with(|| {
-            format!(
-                "failed to make directory writable for sync {}",
-                path.display()
-            )
-        })?;
-        if let Err(error) = verify_path_identity(path, directory, "temporary directory parent") {
+        let mode = DirMode {
+            identity: DirectoryIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            temporary: original_mode | 0o700,
+            intended: original_mode,
+        };
+        record_dir_mode(journal, path, path, mode, true)?;
+        let widened = set_retained_mode(directory, original_mode | 0o700, path)
+            .wrap_err_with(|| {
+                format!(
+                    "failed to make directory writable for sync {}",
+                    path.display()
+                )
+            })
+            .and_then(|()| verify_path_identity(path, directory, "temporary directory parent"));
+        if let Err(error) = widened {
             let _ = set_retained_mode(directory, original_mode, path);
+            retire_dir_mode(journal, path, path, mode);
             return Err(error);
         }
         Ok(Some(Self {
             path: path.to_path_buf(),
             directory: guard_directory,
             original_mode,
+            journal: journal.map(|journal| (journal.clone(), path.to_path_buf())),
         }))
     }
 
     fn restore(mut self) -> Result<()> {
+        self.restore_mode()?;
+        verify_path_identity(&self.path, &self.directory, "output parent directory")?;
+        self.path.clear();
+        Ok(())
+    }
+
+    fn restore_mode(&self) -> Result<()> {
+        // The original mode may not allow this.
+        let readable = self
+            .journal
+            .as_ref()
+            .map(|_| open_listing_of(&self.directory));
+        let metadata = Stat::of(&self.directory)
+            .wrap_err_with(|| format!("failed to inspect directory {}", self.path.display()))?;
+        let mode = DirMode {
+            identity: DirectoryIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            temporary: (self.original_mode | 0o700) & 0o7777,
+            intended: self.original_mode & 0o7777,
+        };
+        if !mode.is_temporary(metadata.mode()) {
+            // Someone has set another mode in the meantime, which is the one to keep.
+            if let Some((journal, root)) = &self.journal {
+                retire_dir_mode(Some(journal), root, &self.path, mode);
+            }
+            return Ok(());
+        }
         set_retained_mode(&self.directory, self.original_mode, &self.path).wrap_err_with(|| {
             format!(
                 "failed to restore directory permissions after sync {}",
                 self.path.display()
             )
         })?;
-        verify_path_identity(&self.path, &self.directory, "output parent directory")?;
-        self.path.clear();
+        if let (Some((journal, root)), Some(readable)) = (&self.journal, readable) {
+            let directory = readable
+                .wrap_err_with(|| format!("failed to reopen directory {}", self.path.display()))?;
+            record_dir_mode_restored(Some(journal), root, &self.path, mode.identity)?;
+            directory
+                .sync_all()
+                .wrap_err_with(|| format!("failed to sync directory {}", self.path.display()))?;
+        }
         Ok(())
     }
 }
@@ -7759,7 +6002,7 @@ fn open_permission_independent_directory_at(
     ))
 }
 
-fn open_directory_for_access(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_directory_for_access(path: &Path) -> Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
         .custom_flags(
@@ -7897,7 +6140,7 @@ fn set_retained_mode(directory: &fs::File, mode: u32, _path: &Path) -> Result<()
 impl Drop for WritableDirGuard {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
-            let _ = set_retained_mode(&self.directory, self.original_mode, &self.path);
+            let _ = self.restore_mode();
         }
     }
 }
@@ -7916,7 +6159,12 @@ impl Drop for TempOutput {
 
 fn probe_cow_clone(root: &SyncRoot) -> Result<bool> {
     let base = root.path();
-    let staging = StagingArea::new(root)?;
+    let writable = directory_is_writable(&root.stat(base)?, || root.open_directory(base));
+    if !writable {
+        // There is no journal yet that could remember its mode.
+        return Ok(false);
+    }
+    let staging = StagingArea::new(root, None)?;
     let shared = staging.shared();
     let source_path = base.join(".duet-cow-probe-source");
     let mut source = TempOutput::new(source_path, Arc::clone(&shared))?;
@@ -7930,96 +6178,6 @@ fn probe_cow_clone(root: &SyncRoot) -> Result<bool> {
     let clone_path = base.join(".duet-cow-probe-clone");
     let cloned = TempOutput::clone_from(clone_path, shared, source_file)?;
     Ok(cloned.is_some())
-}
-
-struct ApplyRecorder {
-    state_path: PathBuf,
-    marker: Option<(PathBuf, fs::File)>,
-}
-
-impl ApplyRecorder {
-    fn new(state_path: PathBuf) -> Self {
-        Self {
-            state_path,
-            marker: None,
-        }
-    }
-
-    /// Stop appending to the marker, which is about to change phase.
-    fn close(&mut self) {
-        self.marker = None;
-    }
-
-    fn record_staged_file(&mut self, path: &Path) -> Result<()> {
-        self.write_line(
-            "record staged path",
-            format!("staged-file: {}\n", path.display()),
-        )
-    }
-
-    fn record_committed_step(&mut self, operation: &str, path: &Path) -> Result<()> {
-        self.write_line(
-            "record committed step",
-            format!("committed-step: {} {}\n", operation, path.display()),
-        )
-    }
-
-    fn record_committed_action(&mut self, action: &Action) -> Result<()> {
-        let Some(change) = applied_change(action) else {
-            return Ok(());
-        };
-        self.write_line(
-            "record committed operation",
-            format!(
-                "committed-operation: {} {}\n",
-                change_operation(change),
-                action.path().display()
-            ),
-        )
-    }
-
-    fn record_regular_publication(&mut self, action: &Action, entry: &Entry) -> Result<()> {
-        let Some(change) = applied_change(action) else {
-            return Ok(());
-        };
-        self.write_line(
-            "record regular file publication",
-            format!(
-                "committed-step: rename-file {}\ncommitted-step: update-metadata {}\ncommitted-operation: {} {}\n",
-                entry.path().display(),
-                entry.path().display(),
-                change_operation(change),
-                action.path().display()
-            ),
-        )
-    }
-
-    fn write_line(&mut self, operation: &str, line: String) -> Result<()> {
-        let (marker_path, file) = match &mut self.marker {
-            Some(marker) => marker,
-            marker => {
-                let marker_path = apply_attempt_path(&self.state_path)?;
-                let file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&marker_path)
-                    .wrap_err_with(|| {
-                        format!(
-                            "unable to {} in apply recovery marker {}",
-                            operation,
-                            marker_path.display()
-                        )
-                    })?;
-                marker.insert((marker_path, file))
-            }
-        };
-        file.write_all(line.as_bytes()).wrap_err_with(|| {
-            format!(
-                "unable to {} in apply recovery marker {}",
-                operation,
-                marker_path.display()
-            )
-        })
-    }
 }
 
 fn ensure_parent_directory_staged(
@@ -8096,7 +6254,9 @@ fn update_directory_meta_staged(
     entry: &Entry,
     ledger: &mut MutationDurabilityLedger,
 ) -> Result<Entry> {
-    let directory = open_directory_for_metadata_staged(&ledger.root, path)?;
+    // Otherwise it would get its old mode back later.
+    ledger.release_writable()?;
+    let directory = open_directory_for_metadata_staged(ledger, path)?;
     let identity = directory_identity(&directory, path, "metadata target directory")?;
     verify_path_identity(path, &directory, "metadata target directory")?;
     if ledger
@@ -8117,13 +6277,17 @@ fn update_directory_meta_staged(
     let update = (|| {
         set_retained_mode(&directory, desired_mode, path)
             .wrap_err_with(|| format!("failed to set permissions for {}", path.display()))?;
+        // It may be a new directory, which was private until now.
+        ledger.record_restored_mode(path, identity)?;
         filetime::set_file_handle_times(
             &directory,
             Some(filetime::FileTime::from_unix_time(metadata.atime(), 0)),
             Some(filetime::FileTime::from_unix_time(entry.mtime(), 0)),
         )
         .wrap_err_with(|| format!("failed to set time for {}", path.display()))?;
-        sync_exact_directory_descriptor(&directory, path, identity, desired_mode)
+        directory
+            .sync_all()
+            .wrap_err_with(|| format!("failed to sync metadata for {}", path.display()))
     })();
     let restore = ledger.after_namespace_mutation(path);
     update?;
@@ -8139,87 +6303,19 @@ fn update_directory_meta_staged(
     Ok(result)
 }
 
-fn open_directory_for_metadata_staged(root: &SyncRoot, path: &Path) -> Result<fs::File> {
-    let access = root
+fn open_directory_for_metadata_staged(
+    ledger: &MutationDurabilityLedger,
+    path: &Path,
+) -> Result<fs::File> {
+    let access = ledger
+        .root
         .open_directory(path)
         .wrap_err_with(|| format!("failed to open metadata target {}", path.display()))?;
-    let metadata = access
-        .metadata()
-        .wrap_err_with(|| format!("failed to inspect metadata target {}", path.display()))?;
-    let original_mode = metadata.permissions().mode() & 0o7777;
-    let readable = match open_listing_of(&access) {
-        Ok(readable) => readable,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            set_retained_mode(&access, original_mode | 0o500, path)?;
-            let readable = open_listing_of(&access);
-            let restore = set_retained_mode(&access, original_mode, path);
-            match (readable, restore) {
-                (Ok(readable), Ok(())) => readable,
-                (Err(error), Ok(())) => {
-                    return Err(error).wrap_err_with(|| {
-                        format!("failed to reopen metadata target {}", path.display())
-                    });
-                }
-                (_, Err(restore)) => {
-                    return Err(restore).wrap_err_with(|| {
-                        format!(
-                            "failed to restore metadata target mode for {}",
-                            path.display()
-                        )
-                    });
-                }
-            }
-        }
-        Err(error) => {
-            return Err(error)
-                .wrap_err_with(|| format!("failed to reopen metadata target {}", path.display()));
-        }
-    };
+    let readable = reopen_readable(ledger.journal.as_ref(), ledger.root.path(), path, &access)
+        .wrap_err_with(|| format!("failed to open metadata target {}", path.display()))?;
     verify_same_directory_handles(&access, &readable, path, "metadata target directory")?;
     verify_path_identity(path, &readable, "metadata target directory")?;
     Ok(readable)
-}
-
-fn sync_exact_directory_descriptor(
-    directory: &fs::File,
-    path: &Path,
-    identity: DirectoryIdentity,
-    desired_mode: u32,
-) -> Result<()> {
-    match directory.sync_all() {
-        Ok(()) => return Ok(()),
-        Err(error) if access_descriptor_needs_readable_sync(&error) => {}
-        Err(error) => {
-            return Err(error)
-                .wrap_err_with(|| format!("failed to sync metadata for {}", path.display()));
-        }
-    }
-
-    set_retained_mode(directory, desired_mode | 0o500, path)?;
-    let readable = match open_listing_of(directory) {
-        Ok(readable) => readable,
-        Err(error) => {
-            let restore = set_retained_mode(directory, desired_mode, path);
-            return match restore {
-                Ok(()) => Err(error).wrap_err_with(|| {
-                    format!("failed to reopen metadata directory {} for syncing", path.display())
-                }),
-                Err(restore) => Err(eyre!(
-                    "failed to reopen metadata directory {} for syncing: {}; additionally failed to restore mode {:04o}: {}",
-                    path.display(),
-                    error,
-                    desired_mode,
-                    restore
-                )),
-            };
-        }
-    };
-    set_retained_mode(directory, desired_mode, path)?;
-    verify_same_directory_handles(directory, &readable, path, "metadata target directory")?;
-    verify_directory_handle_identity(&readable, identity, path, "metadata target directory")?;
-    readable
-        .sync_all()
-        .wrap_err_with(|| format!("failed to sync metadata for {}", path.display()))
 }
 
 enum ApplyState {
@@ -8285,9 +6381,8 @@ pub struct DetailApplier {
     root: SyncRoot,
     actions: Vec<Action>,
     all_old: Vec<Entry>,
-    attempt_state: PathBuf,
     attempt_id: String,
-    recorder: ApplyRecorder,
+    journal: AttemptJournal,
     scan_policy: Option<ScanPolicy>,
     apply_options: ApplyOptions,
     action_index: usize,
@@ -8295,7 +6390,6 @@ pub struct DetailApplier {
     state: Option<ApplyState>,
     output_batch: FilePublicationBatch,
     prepared_outputs: Vec<Option<PreparedOutput>>,
-    preparing_marker: Option<PreparingMarker>,
     // Drop pending outputs before removing their shared staging directory.
     staging: Option<StagingArea>,
     staging_space_monitor: StagingSpaceMonitor,
@@ -8382,7 +6476,7 @@ pub struct StagedMarkerLifecycleProfile {
     pub(crate) marker_parent_sync_us: u64,
 }
 
-fn duration_us(duration: Duration) -> u64 {
+pub(crate) fn duration_us(duration: Duration) -> u64 {
     duration.as_micros().min(u64::MAX as u128) as u64
 }
 
@@ -8402,6 +6496,25 @@ fn test_pause_for_marker_observation(variable: &str) {
 
 #[cfg(not(debug_assertions))]
 fn test_pause_for_marker_observation(_variable: &str) {}
+
+/// Integration tests set this to `local:<n>` or `remote:<n>`, so that the process of that
+/// side dies after its nth change, without any chance to clean up.
+#[cfg(debug_assertions)]
+fn test_crash_after_change(changes: u64) {
+    let side = if std::env::args().any(|argument| argument == "--server") {
+        "remote"
+    } else {
+        "local"
+    };
+    if std::env::var("DUET_TEST_CRASH_AFTER_CHANGES")
+        .map_or(false, |crash| crash == format!("{side}:{changes}"))
+    {
+        unsafe { libc::_exit(99) };
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn test_crash_after_change(_changes: u64) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedApplyReport {
@@ -8437,8 +6550,7 @@ impl DetailApplier {
             root,
             actions,
             all_old,
-            recorder: ApplyRecorder::new(attempt_state.clone()),
-            attempt_state,
+            journal: AttemptJournal::new(attempt_state, attempt_id.clone()),
             attempt_id,
             scan_policy,
             apply_options,
@@ -8449,7 +6561,6 @@ impl DetailApplier {
             planned_hard_links,
             output_batch: FilePublicationBatch::new(),
             prepared_outputs,
-            preparing_marker: None,
             failed: None,
         }
     }
@@ -8620,19 +6731,10 @@ impl DetailApplier {
         )?;
         let mut marker_profile = StagedMarkerLifecycleProfile::default();
         let started = Instant::now();
-        if let Some(marker) = self.preparing_marker.take() {
-            marker.transition_to_prepared()?;
-        } else {
-            transition_staged_apply_attempt(
-                &self.attempt_state,
-                &self.attempt_id,
-                &[ApplyAttemptPhase::Preparing],
-                ApplyAttemptPhase::Prepared,
-            )?;
-        }
+        self.journal
+            .write(|journal| journal.advance(Phase::Preparing))?;
         marker_profile.preparing_to_prepared_us = duration_us(started.elapsed());
         test_pause_for_marker_observation("DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS");
-        self.recorder = ApplyRecorder::new(self.attempt_state.clone());
         Ok((
             PreparedApply {
                 inner: self,
@@ -8718,8 +6820,6 @@ impl DetailApplier {
                         verify_current_matches_entry(&self.root, &filename, e, "remove target")?;
                         let token = durability.prepare_parent(&filename)?;
                         durability.unlink_staged(token, 0)?;
-                        self.recorder
-                            .record_committed_step("remove-file", e.path())?;
                     }
                 }
                 Change::Added(e) => {
@@ -8728,8 +6828,6 @@ impl DetailApplier {
                     if let Some(p) = e.target() {
                         let token = durability.prepare_parent(&filename)?;
                         durability.symlink_staged(token, p)?;
-                        self.recorder
-                            .record_committed_step("create-symlink", e.path())?;
                         let result = update_meta_staged(&filename, e, durability)?;
                         assign_local_result(
                             &self.actions,
@@ -8737,12 +6835,8 @@ impl DetailApplier {
                             action_index,
                             result,
                         )?;
-                        self.recorder
-                            .record_committed_step("update-metadata", e.path())?;
                     } else if e.is_dir() {
                         create_private_directory_staged(&filename, durability)?;
-                        self.recorder
-                            .record_committed_step("create-dir", e.path())?;
                     } else {
                         return Err(eyre!("missing file detail for {}", e.path().display()));
                     }
@@ -8771,8 +6865,6 @@ impl DetailApplier {
                                 action_index,
                                 result,
                             )?;
-                            self.recorder
-                                .record_committed_step("update-metadata", e2.path())?;
                         } else {
                             verify_current_matches_entry(
                                 &self.root,
@@ -8782,13 +6874,9 @@ impl DetailApplier {
                             )?;
                             let token = durability.prepare_parent(&filename)?;
                             durability.unlink_staged(token, 0)?;
-                            self.recorder
-                                .record_committed_step("remove-file", e1.path())?;
                             if let Some(p) = e2.target() {
                                 let token = durability.prepare_parent(&filename)?;
                                 durability.symlink_staged(token, p)?;
-                                self.recorder
-                                    .record_committed_step("create-symlink", e2.path())?;
                                 let result = update_meta_staged(&filename, e2, durability)?;
                                 assign_local_result(
                                     &self.actions,
@@ -8796,12 +6884,8 @@ impl DetailApplier {
                                     action_index,
                                     result,
                                 )?;
-                                self.recorder
-                                    .record_committed_step("update-metadata", e2.path())?;
                             } else if e2.is_dir() {
                                 create_private_directory_staged(&filename, durability)?;
-                                self.recorder
-                                    .record_committed_step("create-dir", e2.path())?;
                             } else {
                                 return Err(eyre!(
                                     "unsupported new entry for {}",
@@ -8819,15 +6903,11 @@ impl DetailApplier {
                         if !update_in_place {
                             let token = durability.prepare_parent(&filename)?;
                             durability.unlink_staged(token, 0)?;
-                            self.recorder
-                                .record_committed_step("remove-symlink", e1.path())?;
                         }
                         if let Some(p) = e2.target() {
                             if !update_in_place {
                                 let token = durability.prepare_parent(&filename)?;
                                 durability.symlink_staged(token, p)?;
-                                self.recorder
-                                    .record_committed_step("create-symlink", e2.path())?;
                             }
                             let result = update_meta_staged(&filename, e2, durability)?;
                             assign_local_result(
@@ -8836,12 +6916,8 @@ impl DetailApplier {
                                 action_index,
                                 result,
                             )?;
-                            self.recorder
-                                .record_committed_step("update-metadata", e2.path())?;
                         } else if e2.is_dir() {
                             create_private_directory_staged(&filename, durability)?;
-                            self.recorder
-                                .record_committed_step("create-dir", e2.path())?;
                         }
                     } else if e1.is_dir() {
                         if e2.is_file() {
@@ -8855,13 +6931,21 @@ impl DetailApplier {
             Action::Remote(_) | Action::ResolvedRemote((_, _), _) | Action::Identical(_, _) => {}
             Action::Conflict(_, _) => {}
         }
-        if let Some(change) = applied_change(&self.actions[action_index]) {
-            if !change.is_dir() {
-                self.recorder
-                    .record_committed_action(&self.actions[action_index])?;
-            }
+        // Changes of directories are only done after the second pass.
+        if applied_change(&self.actions[action_index]).map_or(false, |change| !change.is_dir()) {
+            self.record_done(action_index)?;
         }
         Ok(())
+    }
+
+    fn record_done(&self, action_index: usize) -> Result<()> {
+        match applied_change(&self.actions[action_index]) {
+            Some(change) => self
+                .journal
+                .write(|journal| journal.record_done(change))
+                .map(test_crash_after_change),
+            None => Ok(()),
+        }
     }
 
     fn begin_file_detail(&mut self, action_index: usize) -> Result<()> {
@@ -8950,21 +7034,15 @@ impl DetailApplier {
 
     fn ensure_staging(&mut self) -> Result<()> {
         if self.staging.is_none() {
-            let mut staging = StagingArea::new(&self.root)?;
-            let mut marker = PreparingMarker::open(&self.attempt_state, &self.attempt_id)?;
-            marker.record_stage(&staging)?;
-            staging.retain_for_recovery();
-            self.preparing_marker = Some(marker);
-            self.staging = Some(staging);
+            self.staging = Some(StagingArea::new(&self.root, Some(self.journal.clone()))?);
         }
         Ok(())
     }
 
     fn record_new_output(&mut self, output: &TempOutput) -> Result<()> {
-        if let Some(marker) = &mut self.preparing_marker {
-            marker.record_stage_entry(output)?;
-        }
-        Ok(())
+        self.journal.write(|journal| {
+            journal.record_stage_entry(&output.output_name.to_string_lossy(), output.identity)
+        })
     }
 
     fn finish_file_detail(&mut self) -> Result<()> {
@@ -9021,7 +7099,7 @@ impl DetailApplier {
 
     fn seal_outputs(&mut self) -> Result<()> {
         self.output_batch
-            .seal_into(&mut self.prepared_outputs, self.preparing_marker.as_mut())?;
+            .seal_into(&mut self.prepared_outputs, Some(&self.journal))?;
         self.staging_space_monitor.recheck(self.root.path())?;
         Ok(())
     }
@@ -9039,13 +7117,10 @@ impl DetailApplier {
             .take()
             .ok_or_else(|| eyre!("missing prepared output for action {}", action_index))?;
         ensure_parent_directory_staged(&output.final_path, durability)?;
-        let actions = &self.actions;
-        let action = &actions[action_index];
-        let recorder = &mut self.recorder;
         #[cfg(test)]
         let post_commit_hook = self.output_batch.post_commit_hook.clone();
-        let on_commit = |entry: &Entry| -> Result<()> {
-            recorder.record_regular_publication(action, entry)?;
+        let on_commit = || -> Result<()> {
+            self.record_done(action_index)?;
             #[cfg(test)]
             if let Some(hook) = &post_commit_hook {
                 hook(action_index)?;
@@ -9082,6 +7157,9 @@ impl DetailApplier {
                     if !change.is_dir() {
                         continue;
                     }
+                    // The checks below need the original mode of the directory.
+                    let dirname = safe_join(self.root.path(), change.path())?;
+                    durability.release_writable_unless(output_parent(&dirname))?;
                     // Retire old directories only after every descendant has
                     // been processed, before publishing a replacement.
                     let removed_directory = match change {
@@ -9090,13 +7168,11 @@ impl DetailApplier {
                         _ => None,
                     };
                     if let Some(e) = removed_directory {
-                        let dirname = safe_join(self.root.path(), e.path())?;
                         verify_current_matches_entry(&self.root, &dirname, e, "remove target")?;
                         prune_ignored_removal_blockers(
                             &dirname,
                             &plan.removed_destination_paths,
                             &plan.removal_policy,
-                            &mut self.recorder,
                             durability,
                         )?;
                         let token = durability.prepare_parent(&dirname)?;
@@ -9107,8 +7183,6 @@ impl DetailApplier {
                         durability.unlink_staged_unarmed(&token, libc::AT_REMOVEDIR)?;
                         retirement.finish_removed(durability)?;
                         durability.arm(token)?;
-                        self.recorder
-                            .record_committed_step("remove-dir", e.path())?;
                     }
                     if is_directory_to_file(change) {
                         // This also records the action.
@@ -9118,7 +7192,6 @@ impl DetailApplier {
                     match change {
                         Change::Removed(_) => {}
                         Change::Added(e) => {
-                            let dirname = safe_join(self.root.path(), e.path())?;
                             let result = update_meta_staged(&dirname, e, durability)?;
                             assign_local_result(
                                 &self.actions,
@@ -9126,19 +7199,14 @@ impl DetailApplier {
                                 action_index,
                                 result,
                             )?;
-                            self.recorder
-                                .record_committed_step("update-metadata", e.path())?;
                         }
                         Change::Modified(e1, e2) => {
-                            let dirname = safe_join(self.root.path(), e2.path())?;
                             if e1.is_dir() && !e2.is_dir() {
                                 let target = e2.target().as_ref().ok_or_else(|| {
                                     eyre!("unsupported new entry for {}", e2.path().display())
                                 })?;
                                 let token = durability.prepare_parent(&dirname)?;
                                 durability.symlink_staged(token, target)?;
-                                self.recorder
-                                    .record_committed_step("create-symlink", e2.path())?;
                             }
                             if e1.is_dir() && e2.is_dir() {
                                 verify_current_matches_entry(
@@ -9155,12 +7223,9 @@ impl DetailApplier {
                                 action_index,
                                 result,
                             )?;
-                            self.recorder
-                                .record_committed_step("update-metadata", e2.path())?;
                         }
                     }
-                    self.recorder
-                        .record_committed_action(&self.actions[action_index])?;
+                    self.record_done(action_index)?;
                 }
                 _ => {}
             }
@@ -9616,15 +7681,15 @@ impl PreparedApply {
         let final_metadata_us = duration_us(started.elapsed());
 
         let started = Instant::now();
-        transition_staged_apply_attempt(
-            &self.inner.attempt_state,
-            &self.inner.attempt_id,
-            &[ApplyAttemptPhase::Prepared],
-            ApplyAttemptPhase::Committing,
-        )?;
-        self.inner.recorder = ApplyRecorder::new(self.inner.attempt_state.clone());
+        self.inner
+            .journal
+            .write(|journal| journal.advance(Phase::Prepared))?;
         profile.committing_marker_transition_us = duration_us(started.elapsed());
-        let mut durability = MutationDurabilityLedger::new(self.inner.root.clone());
+        let mut durability = MutationDurabilityLedger::with_journal(
+            self.inner.root.clone(),
+            self.inner.journal.clone(),
+            &self.inner.actions,
+        );
         #[cfg(test)]
         {
             durability.sync_hook = self.durability_sync_hook.clone();
@@ -9645,6 +7710,7 @@ impl PreparedApply {
             }
             self.inner.action_index = action_index + 1;
         }
+        durability.release_writable()?;
         profile.forward_apply_publication_us =
             final_metadata_us.saturating_add(duration_us(started.elapsed()));
 
@@ -9663,6 +7729,7 @@ impl PreparedApply {
 
         let started = Instant::now();
         if let Some(staging) = self.inner.staging.take() {
+            durability.release_writable()?;
             staging.finish_staged(&mut durability)?;
         }
         durability.sync_remaining()?;
@@ -9670,17 +7737,13 @@ impl PreparedApply {
         if let Some(hook) = &self.durability_marker_sync_hook {
             hook();
         }
-        sync_apply_recovery_records(&self.inner.attempt_state)?;
+        self.inner.journal.write(|journal| journal.sync())?;
         profile.durability_staging_cleanup_us = duration_us(started.elapsed());
 
         let started = Instant::now();
-        self.inner.recorder.close();
-        transition_staged_apply_attempt(
-            &self.inner.attempt_state,
-            &self.inner.attempt_id,
-            &[ApplyAttemptPhase::Committing],
-            ApplyAttemptPhase::Committed,
-        )?;
+        self.inner
+            .journal
+            .write(|journal| journal.advance(Phase::Committing))?;
         test_pause_for_marker_observation("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS");
         profile.committed_marker_transition_us = duration_us(started.elapsed());
         Ok((entries, profile))
@@ -10256,42 +8319,19 @@ pub(crate) fn synced_mode(mode: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{self, journal_path};
+    use crate::recovery;
     use rand::{RngCore, SeedableRng};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
 
-    fn staged_marker_contents(version: StagedMarkerVersion, attempt_id: &str) -> String {
-        let marker = apply_attempt_contents(
-            "local",
-            Path::new("/tmp/profile.snp"),
-            Path::new("/tmp/base"),
-            &[],
-            attempt_id,
-        );
-        match version {
-            StagedMarkerVersion::V3 => marker,
-            StagedMarkerVersion::V2 => without_phase_slots(&marker, "duet-apply-attempt-v2\n"),
-        }
-    }
-
-    /// Turns a current marker into one that an older release wrote.
-    fn without_phase_slots(marker: &str, magic: &str) -> String {
-        let records = marker.strip_prefix(STAGED_MARKER_V3_MAGIC).unwrap();
-        let slots = records.find(PHASE_SLOT_V3_PREFIX).unwrap();
-        format!("{magic}{}", &records[..slots])
-    }
-
-    /// Writes the marker that releases before staged applies left behind.
-    fn write_v1_marker(state: &Path, base: &Path, actions: &[Action]) {
-        let marker = apply_attempt_contents("local", state, base, actions, TEST_ATTEMPT_ID);
-        let marker = without_phase_slots(&marker, "duet-apply-attempt-v1\n")
-            .replace("phase: preparing\n", "phase: apply\n")
-            .replace(&format!("attempt-id: {TEST_ATTEMPT_ID}\n"), "");
-        write_test_staged_marker(&apply_attempt_path(state).unwrap(), &marker);
-    }
-
     const TEST_ATTEMPT_ID: &str = "attempt-1";
+
+    thread_local! {
+        pub(super) static FAILING_REOPEN_STEP: std::cell::Cell<Option<ReopenStep>> =
+            std::cell::Cell::new(None);
+    }
 
     /// Contains the temporary directories of all tests.
     fn test_root() -> SyncRoot {
@@ -10303,7 +8343,7 @@ mod tests {
     }
 
     fn test_staging(base: &Path) -> Result<StagingArea> {
-        StagingArea::new(&SyncRoot::open(base)?)
+        StagingArea::new(&SyncRoot::open(base)?, None)
     }
 
     fn update_meta(path: &Path, entry: &Entry) -> Result<Entry> {
@@ -10320,17 +8360,19 @@ mod tests {
         DIRECTORY.with(|directory| directory.path().join(name))
     }
 
-    fn test_recorder() -> ApplyRecorder {
-        let state = test_state_path();
-        start_test_attempt(&state, Path::new("/tmp/base"), &[]);
-        ApplyRecorder::new(state)
+    /// An applier for an attempt that the test started, or for one of its own.
+    fn start_attempt(state: &Path, base: &Path, actions: &[Action], attempt_id: &str) {
+        journal::create_for_test(state, base, actions, attempt_id, Phase::Preparing);
     }
 
     fn start_test_attempt(state: &Path, base: &Path, actions: &[Action]) {
-        start_staged_apply_attempt("local", state, base, actions, TEST_ATTEMPT_ID).unwrap();
+        start_attempt(state, base, actions, TEST_ATTEMPT_ID);
     }
 
-    /// An applier for an attempt that the test started, or for one of its own.
+    fn journal_of(state: &Path) -> journal::Contents {
+        journal::read(&journal_path(state).unwrap()).unwrap()
+    }
+
     fn test_applier(
         base: PathBuf,
         actions: Vec<Action>,
@@ -10413,10 +8455,10 @@ mod tests {
         }
 
         fn abort(self) -> Result<()> {
-            let state = self.inner.attempt_state.clone();
+            let journal = self.inner.journal.clone();
             let attempt_id = self.inner.attempt_id.clone();
             drop(self);
-            abort_staged_apply_attempt(&state, &attempt_id)
+            recovery::abort(journal.state(), &attempt_id)
         }
     }
 
@@ -10434,7 +8476,7 @@ mod tests {
                 prepared.final_entry,
                 description,
                 &mut test_ledger(),
-                |_| Ok(()),
+                || Ok(()),
             )
         }
     }
@@ -10521,25 +8563,6 @@ mod tests {
 
     fn preflight_apply(base: &PathBuf, actions: &Vec<Action>) -> Result<()> {
         preflight_apply_with_policy(base, actions, None, ApplyOptions::default())
-    }
-
-    fn write_test_staged_marker(path: &Path, contents: &str) {
-        fs::write(path, contents).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    fn append_test_transition(marker: &mut String, next: ApplyAttemptPhase) {
-        let parsed = parse_staged_apply_attempt(marker).unwrap();
-        let offset = parsed.slot_offsets[parsed.applied_slots as usize] as usize;
-        let pending = phase_slot_v3_pending_line(parsed.applied_slots, next);
-        let applied = phase_slot_v3_applied_line(
-            parsed.applied_slots,
-            parsed.applied_digest,
-            &parsed.attempt_id,
-            next,
-        );
-        assert_eq!(pending.len(), applied.len());
-        marker.replace_range(offset..offset + pending.len(), &applied);
     }
 
     fn filesystem_info(total_bytes: u64, available_bytes: u64) -> StagingFilesystemInfo {
@@ -11337,15 +9360,12 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & SYNCED_MODE_MASK
     }
 
-    /// The staging directory that the recovery marker names, if any.
+    /// The staging directory that the journal names, if any.
     fn marker_staged_paths(state: &Path) -> Vec<PathBuf> {
-        let marker = fs::read_to_string(apply_attempt_path(state).unwrap()).unwrap();
-        let marker = parse_staged_apply_attempt(&marker).unwrap();
-        let parent = marker.stage_parent.map(|parent| parent.0);
-        let stage = marker.stage.map(|stage| stage.0);
-        parent
-            .zip(stage)
-            .map(|(p, s)| p.join(s))
+        let journal = journal_of(state);
+        let stage = journal.stage_name.as_ref();
+        stage
+            .map(|stage| journal.root.join(stage))
             .into_iter()
             .collect()
     }
@@ -11470,7 +9490,7 @@ mod tests {
                 output.sync_all().unwrap();
 
                 // Edit after publication, but before the entry is recorded.
-                let on_commit = |_: &Entry| {
+                let on_commit = || {
                     edit(&final_path);
                     Ok(())
                 };
@@ -12047,7 +10067,7 @@ mod tests {
             333,
         );
         let actions = vec![Action::Local(Change::Modified(old.clone(), new))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let applier = test_applier(base, actions, vec![old], Some(state.clone()));
         let mut prepared = applier.prepare().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -12066,14 +10086,11 @@ mod tests {
         });
 
         let error = prepared.commit_entries().unwrap_err();
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
+        let marker = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
 
         assert!(error.to_string().contains("changed identity"));
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Committing
-        );
+        assert_eq!(journal::parse(&marker).unwrap().phase, Phase::Committing);
         assert_eq!(fs::read_link(&path).unwrap(), Path::new("replacement"));
         assert_eq!(fs::symlink_metadata(&path).unwrap().mtime(), 222);
         assert_eq!(fs::read_link(&saved).unwrap(), Path::new("original"));
@@ -12158,9 +10175,11 @@ mod tests {
         let parent = dir.path().join("parent");
         fs::create_dir(&parent).unwrap();
         fs::write(parent.join("removed"), b"x").unwrap();
-        let mut ledger = test_ledger();
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
         for mode_bits in [0o555, 0o500, 0o400, 0o000] {
             fs::set_permissions(&parent, fs::Permissions::from_mode(mode_bits)).unwrap();
+            let mut ledger = test_ledger();
 
             let name = parent.join(format!("directory-{mode_bits:o}"));
             if mode_bits & 0o100 == 0 && !cfg!(any(target_os = "linux", target_os = "android")) {
@@ -12170,21 +10189,44 @@ mod tests {
                 continue;
             }
             create_private_directory_staged(&name, &mut ledger).unwrap();
-            assert_eq!(mode(&parent), mode_bits);
+            // It stays writable for more changes.
+            assert_eq!(mode(&parent), mode_bits | 0o700);
             let token = ledger.prepare_parent(&name).unwrap();
             ledger.unlink_staged(token, libc::AT_REMOVEDIR).unwrap();
+            ledger.release_writable().unwrap();
             assert_eq!(mode(&parent), mode_bits);
             let token = ledger.prepare_parent(&name).unwrap();
             ledger.symlink_staged(token, Path::new("target")).unwrap();
+            // Changes elsewhere end that.
+            ledger.prepare_parent(&other.join("file")).unwrap();
             assert_eq!(mode(&parent), mode_bits);
 
             // Failures have to restore the mode, too.
             let token = ledger.prepare_parent(&parent.join("missing")).unwrap();
             assert!(ledger.unlink_staged(token, 0).is_err());
+            drop(ledger);
             assert_eq!(mode(&parent), mode_bits);
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn modes_that_others_set_on_a_writable_directory_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let chmod = |bits| fs::set_permissions(&parent, fs::Permissions::from_mode(bits)).unwrap();
+        chmod(0o555);
+        let mut ledger = test_ledger();
+        create_private_directory_staged(&parent.join("a"), &mut ledger).unwrap();
+        chmod(0o500);
+
+        create_private_directory_staged(&parent.join("b"), &mut ledger).unwrap();
+        assert_eq!(mode(&parent), 0o700);
+        create_private_directory_staged(&parent.join("c"), &mut ledger).unwrap();
         ledger.sync_remaining().unwrap();
+
+        assert_eq!(mode(&parent), 0o500);
     }
 
     #[test]
@@ -12265,14 +10307,7 @@ mod tests {
             inspected.clone(),
         );
 
-        prune_ignored_removal_blockers(
-            &parent,
-            &HashSet::new(),
-            &policy,
-            &mut test_recorder(),
-            &mut ledger,
-        )
-        .unwrap();
+        prune_ignored_removal_blockers(&parent, &HashSet::new(), &policy, &mut ledger).unwrap();
 
         assert!(!path.exists());
         assert_eq!(fs::read(inspected.join("ignored.tmp")).unwrap(), b"b");
@@ -12603,14 +10638,8 @@ mod tests {
         let expected = ledger.dirty[&target];
         install_retirement_swap(&mut ledger, target.clone(), saved);
 
-        let error = remove_ignored_dir_all_same_device(
-            &target,
-            base_dev,
-            &policy,
-            &mut test_recorder(),
-            &mut ledger,
-        )
-        .unwrap_err();
+        let error = remove_ignored_dir_all_same_device(&target, base_dev, &policy, &mut ledger)
+            .unwrap_err();
 
         assert!(format!("{error:#}").contains("retiring directory"));
         assert_eq!(ledger.dirty.get(&target), Some(&expected));
@@ -12655,14 +10684,7 @@ mod tests {
         .unwrap();
         let mut ledger = MutationDurabilityLedger::new(SyncRoot::open(&base).unwrap());
 
-        prune_ignored_removal_blockers(
-            &gone,
-            &HashSet::new(),
-            &policy,
-            &mut test_recorder(),
-            &mut ledger,
-        )
-        .unwrap();
+        prune_ignored_removal_blockers(&gone, &HashSet::new(), &policy, &mut ledger).unwrap();
         let token = ledger.prepare_parent(&gone).unwrap();
         let retirement = ledger.prepare_retirement(&gone).unwrap();
         retirement.verify_source().unwrap();
@@ -12701,20 +10723,17 @@ mod tests {
             "deep/file",
             b"contents",
         )))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let mut prepared = applier.prepare().unwrap();
         prepared.durability_sync_hook = Some(Arc::new(|_| Err(eyre!("injected sync failure"))));
 
         let error = prepared.commit_entries().unwrap_err();
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
+        let marker = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
 
         assert!(error.to_string().contains("injected sync failure"));
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Committing
-        );
+        assert_eq!(journal::parse(&marker).unwrap().phase, Phase::Committing);
     }
 
     #[test]
@@ -12727,7 +10746,7 @@ mod tests {
             "deep/file",
             b"contents",
         )))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let mut prepared = applier.prepare().unwrap();
@@ -12743,11 +10762,7 @@ mod tests {
             let events = Arc::clone(&events);
             let state = state.clone();
             Arc::new(move || {
-                let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-                assert_eq!(
-                    parse_staged_apply_attempt(&marker).unwrap().phase,
-                    ApplyAttemptPhase::Committing
-                );
+                assert_eq!(journal_of(&state).phase, Phase::Committing);
                 events.lock().unwrap().push("marker");
             })
         });
@@ -12755,11 +10770,7 @@ mod tests {
         prepared.commit_entries().unwrap();
 
         assert_eq!(*events.lock().unwrap(), vec!["directory", "marker"]);
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Committed
-        );
+        assert_eq!(journal_of(&state).phase, Phase::Committed);
     }
 
     #[test]
@@ -12960,7 +10971,7 @@ mod tests {
         let mut ledger = test_ledger();
 
         output
-            .publish_without_replacing(final_entry, "test target", &mut ledger, |_| Ok(()))
+            .publish_without_replacing(final_entry, "test target", &mut ledger, || Ok(()))
             .unwrap();
         assert_eq!(ledger.dirty.get(base), Some(&expected_parent));
 
@@ -12984,7 +10995,7 @@ mod tests {
             .unwrap();
         prepared
             .output
-            .publish_replacing(prepared.final_entry, &old, &mut ledger, |_| Ok(()))
+            .publish_replacing(prepared.final_entry, &old, &mut ledger, || Ok(()))
             .unwrap();
         assert_eq!(ledger.dirty.get(base), Some(&expected_parent));
     }
@@ -13328,11 +11339,9 @@ mod tests {
         assert!(error.to_string().contains("already exists"), "{}", error);
         assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(base.join("b.txt")).unwrap(), b"racing destination");
-        let marker = fs::read_to_string(apply_attempt_path(&state_path).unwrap()).unwrap();
-        assert!(marker.contains("committed-step: rename-file a.txt"));
-        assert!(marker.contains("committed-step: update-metadata a.txt"));
-        assert!(marker.contains("committed-operation: add-file a.txt"));
-        assert!(!marker.contains("committed-operation: add-file b.txt"));
+        let marker = fs::read_to_string(journal_path(&state_path).unwrap()).unwrap();
+        assert!(marker.contains("done: add-file \"a.txt\""));
+        assert!(!marker.contains("done: add-file \"b.txt\""));
     }
 
     #[test]
@@ -13376,9 +11385,9 @@ mod tests {
         assert!(!base.join("a.txt").exists());
         assert_eq!(fs::read(base.join("b.txt")).unwrap(), b"racing destination");
         assert_eq!(fs::read(&state_path).unwrap(), b"old snapshot");
-        let marker = fs::read_to_string(apply_attempt_path(&state_path).unwrap()).unwrap();
-        assert!(!marker.contains("committed-operation: add-file a.txt"));
-        assert!(!marker.contains("committed-operation: add-file b.txt"));
+        let marker = fs::read_to_string(journal_path(&state_path).unwrap()).unwrap();
+        assert!(!marker.contains("done: add-file \"a.txt\""));
+        assert!(!marker.contains("done: add-file \"b.txt\""));
     }
 
     #[test]
@@ -13417,10 +11426,8 @@ mod tests {
         );
         assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(&state_path).unwrap(), b"old snapshot");
-        let marker = fs::read_to_string(apply_attempt_path(&state_path).unwrap()).unwrap();
-        assert!(marker.contains("committed-step: rename-file a.txt"));
-        assert!(marker.contains("committed-step: update-metadata a.txt"));
-        assert!(marker.contains("committed-operation: add-file a.txt"));
+        let marker = fs::read_to_string(journal_path(&state_path).unwrap()).unwrap();
+        assert!(marker.contains("done: add-file \"a.txt\""));
     }
 
     #[test]
@@ -13770,28 +11777,24 @@ mod tests {
         stream_file(&mut applier, 1, b"b").unwrap();
 
         assert_eq!(worker.state.lock().unwrap().1, vec![1, 0]);
-        let marker = fs::read_to_string(apply_attempt_path(&state_path).unwrap()).unwrap();
+        let marker = fs::read_to_string(journal_path(&state_path).unwrap()).unwrap();
         let committed = marker
             .lines()
-            .filter(|line| line.starts_with("committed-operation: "))
+            .filter(|line| line.starts_with("done: "))
             .collect::<Vec<_>>();
         assert!(committed.is_empty());
         assert!(applier.local_results.iter().all(Option::is_none));
         let entries = applier.finish().unwrap();
         assert_eq!(entries[0].path(), Path::new("a.txt"));
         assert_eq!(entries[1].path(), Path::new("b.txt"));
-        let marker = fs::read_to_string(apply_attempt_path(&state_path).unwrap()).unwrap();
+        let marker = fs::read_to_string(journal_path(&state_path).unwrap()).unwrap();
         let committed = marker
             .lines()
-            .filter(|line| line.starts_with("committed-operation: "))
+            .filter(|line| line.starts_with("done: "))
             .collect::<Vec<_>>();
-        assert_eq!(
-            committed,
-            vec![
-                "committed-operation: add-file a.txt",
-                "committed-operation: add-file b.txt",
-            ]
-        );
+        assert_eq!(committed.len(), 2);
+        assert!(committed[0].starts_with("done: add-file \"a.txt\" "));
+        assert!(committed[1].starts_with("done: add-file \"b.txt\" "));
     }
 
     #[test]
@@ -13831,7 +11834,7 @@ mod tests {
         assert_eq!(fs::read(base.join("b.txt")).unwrap(), b"unchanged-b");
         assert!(applier.local_results.iter().all(Option::is_none));
         assert_eq!(fs::read(&state_path).unwrap(), b"old snapshot");
-        let marker_path = apply_attempt_path(&state_path).unwrap();
+        let marker_path = journal_path(&state_path).unwrap();
         assert!(marker_path.exists());
         let marker = fs::read_to_string(marker_path).unwrap();
         assert!(!marker.contains("committed-operation:"), "{}", marker);
@@ -13877,12 +11880,12 @@ mod tests {
         assert!(!base.join("c.txt").exists());
         assert!(!base.join("d.txt").exists());
         assert_eq!(fs::read(&state_path).unwrap(), b"old snapshot");
-        let marker_path = apply_attempt_path(&state_path).unwrap();
+        let marker_path = journal_path(&state_path).unwrap();
         assert!(marker_path.exists());
         let marker = fs::read_to_string(marker_path).unwrap();
-        assert!(!marker.contains("committed-operation: add-file first.txt"));
-        assert!(!marker.contains("committed-operation: add-file second.txt"));
-        assert!(!marker.contains("committed-operation: add-file c.txt"));
+        assert!(!marker.contains("done: add-file first.txt"));
+        assert!(!marker.contains("done: add-file second.txt"));
+        assert!(!marker.contains("done: add-file c.txt"));
     }
 
     #[test]
@@ -14201,7 +12204,7 @@ mod tests {
         );
         assert!(!parent.join("out.txt").exists());
         assert!(!moved_parent.join("out.txt").exists());
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
+        let marker = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
         assert!(marker.contains("stage-entry: "), "{}", marker);
         assert!(
             !marker.contains("committed-step: rename-file"),
@@ -14268,8 +12271,8 @@ mod tests {
         );
         assert!(!moved_parent.join("second.txt").exists());
         assert!(!swapped_parent.join("second.txt").exists());
-        assert!(apply_attempt_path(&state).unwrap().exists());
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
+        assert!(journal_path(&state).unwrap().exists());
+        let marker = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
         assert!(marker.contains("stage-entry: "), "{}", marker);
     }
 
@@ -14357,13 +12360,7 @@ mod tests {
         );
         assert!(!base.join("out.txt").exists());
         assert_eq!(marker_staged_paths(&state), vec![stage_path.clone()]);
-        let recovery = describe_apply_attempt(&state).unwrap().unwrap();
-        assert!(
-            recovery.contains(stage_path.file_name().unwrap().to_str().unwrap()),
-            "{}",
-            recovery
-        );
-        assert!(apply_attempt_path(&state).unwrap().exists());
+        assert!(journal_path(&state).unwrap().exists());
         // The marker keeps owning the output, wherever its directory went.
         assert_eq!(fs::read_dir(moved_stage).unwrap().count(), 1);
     }
@@ -15426,7 +13423,7 @@ mod tests {
 
         assert!(error.contains("already processed"), "{}", error);
         drop(applier);
-        abort_staged_apply_attempt(&state, TEST_ATTEMPT_ID).unwrap();
+        recovery::abort(&state, TEST_ATTEMPT_ID).unwrap();
         assert!(!stage_path.exists());
     }
 
@@ -16260,977 +14257,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_attempt_recovery_detects_leftover_empty_stage_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let base = dir.path().join("base");
-        let stage_dir = base.join(".duet-stage-leftover");
-        fs::create_dir(&base).unwrap();
-        fs::create_dir(&stage_dir).unwrap();
-        let actions = vec![Action::Local(Change::Added(Entry::test_file(
-            PathBuf::from("a.txt"),
-            0,
-        )))];
-        start_test_attempt(&state, &base, &actions);
-        ApplyRecorder::new(state.clone())
-            .record_staged_file(&stage_dir)
-            .unwrap();
-
-        let description = describe_apply_attempt(&state).unwrap().unwrap();
-
-        assert!(
-            description.contains("1 staged temporary path(s), and 1 still exist"),
-            "{}",
-            description
-        );
-    }
-
-    fn append_oversized_marker_history(path: &Path) -> u64 {
-        let file = fs::OpenOptions::new().append(true).open(path).unwrap();
-        let mut writer = std::io::BufWriter::new(file);
-        let line = format!("committed-operation: modify-file {}\n", "x".repeat(2100));
-        let count = 8300;
-        for _ in 0..count {
-            writer.write_all(line.as_bytes()).unwrap();
-        }
-        writer
-            .write_all(b"committed-step: rename-file final-path\n")
-            .unwrap();
-        writer.flush().unwrap();
-        assert!(fs::metadata(path).unwrap().len() > 16 * 1024 * 1024);
-        count
-    }
-
-    #[test]
-    fn oversized_staged_journals_append_transition_and_finish() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        let count = append_oversized_marker_history(&path);
-        let original = fs::metadata(&path).unwrap();
-        let mut preparing = PreparingMarker::open(&state, "attempt-1").unwrap();
-        preparing
-            .append("committed-step: rename-file after-limit\n")
-            .unwrap();
-        preparing.sync().unwrap();
-        preparing.transition_to_prepared().unwrap();
-        for (expected, next) in [
-            (ApplyAttemptPhase::Prepared, ApplyAttemptPhase::Committing),
-            (ApplyAttemptPhase::Committing, ApplyAttemptPhase::Committed),
-        ] {
-            transition_staged_apply_attempt(&state, "attempt-1", &[expected], next).unwrap();
-        }
-        mark_staged_apply_attempt_state_save(&state, "attempt-1").unwrap();
-        let description = describe_apply_attempt(&state).unwrap().unwrap();
-        assert!(description.len() < 128 * 1024);
-        assert!(description.contains("Effective phase: state-save"));
-        assert!(description.contains(&format!("committed-operation={count}, committed-step=2")));
-        assert!(!description.contains("this staged apply did not begin committing"));
-
-        let current = fs::metadata(&path).unwrap();
-        assert_eq!(
-            (original.dev(), original.ino()),
-            (current.dev(), current.ino())
-        );
-        finish_staged_apply_attempt(&state, "attempt-1").unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn oversized_retry_compares_late_bytes_and_rejects_mutation() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        write_v1_marker(&state, dir.path(), &[]);
-        let path = apply_attempt_path(&state).unwrap();
-        append_oversized_marker_history(&path);
-        let expected = fs::read_to_string(&path).unwrap();
-        finalize_existing_apply_marker(
-            &path,
-            dir.path(),
-            &expected,
-            |file| file.sync_all().map_err(Into::into),
-            || sync_directory(dir.path()),
-        )
-        .unwrap();
-        let error = finalize_existing_apply_marker(
-            &path,
-            dir.path(),
-            &expected,
-            |file| {
-                file.write_at(b"X", expected.len() as u64 - 2)?;
-                file.sync_all()?;
-                Ok(())
-            },
-            || sync_directory(dir.path()),
-        );
-        assert!(error.is_err());
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn oversized_precommit_cleanup_rejects_late_duplicates_before_deleting_stage() {
-        for version in [StagedMarkerVersion::V2, StagedMarkerVersion::V3] {
-            let dir = tempfile::tempdir().unwrap();
-            let state = dir.path().join("profile.snp");
-            let path = apply_attempt_path(&state).unwrap();
-            let stage = dir.path().join("stage");
-            fs::create_dir(&stage).unwrap();
-            let output = stage.join("output");
-            fs::write(&output, b"retain until the complete inventory is validated").unwrap();
-            let parent_meta = fs::metadata(dir.path()).unwrap();
-            let stage_meta = fs::metadata(&stage).unwrap();
-            let output_meta = fs::metadata(&output).unwrap();
-            let entry = format!(
-                "stage-entry: output {} {}\n",
-                output_meta.dev(),
-                output_meta.ino()
-            );
-            let mut marker = staged_marker_contents(version, "attempt-1");
-            marker.push_str(&format!(
-                "stage-parent: {} {} {}\nstage: stage {} {}\n{}",
-                dir.path().display(),
-                parent_meta.dev(),
-                parent_meta.ino(),
-                stage_meta.dev(),
-                stage_meta.ino(),
-                entry
-            ));
-            write_test_staged_marker(&path, &marker);
-            append_oversized_marker_history(&path);
-            let valid_length = fs::metadata(&path).unwrap().len();
-            fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap()
-                .write_all(entry.as_bytes())
-                .unwrap();
-            assert!(describe_apply_attempt(&state).is_err());
-            assert!(abort_staged_apply_attempt(&state, "attempt-1").is_err());
-            assert!(clear_apply_attempt(&state).is_err());
-            assert!(output.exists());
-            assert_eq!(
-                fs::metadata(&path).unwrap().len(),
-                valid_length + entry.len() as u64
-            );
-            // Removing only our injected duplicate leaves a valid oversized
-            // inventory that can safely authorize real staging cleanup.
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_len(valid_length)
-                .unwrap();
-            abort_staged_apply_attempt(&state, "attempt-1").unwrap();
-            assert!(!stage.exists());
-            assert!(!path.exists());
-        }
-    }
-
-    #[test]
-    fn oversized_marker_clear_fails_closed_on_late_corruption() {
-        for (magic, corrupt_record) in [
-            (
-                "duet-apply-attempt-v1\nphase: apply\n".to_string(),
-                format!("{}\n", "x".repeat(MAX_STAGED_MARKER_LINE_BYTES + 1)),
-            ),
-            (
-                staged_marker_contents(StagedMarkerVersion::V2, "attempt-1"),
-                "stage-entry: invalid-identity\n".to_string(),
-            ),
-            (
-                staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-                "unknown-record: do-not-ignore\n".to_string(),
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let state = dir.path().join("profile.snp");
-            let path = apply_attempt_path(&state).unwrap();
-            write_test_staged_marker(&path, &magic);
-            append_oversized_marker_history(&path);
-            fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap()
-                .write_all(corrupt_record.as_bytes())
-                .unwrap();
-            let length = fs::metadata(&path).unwrap().len();
-            assert!(describe_apply_attempt(&state).is_err());
-            assert!(clear_apply_attempt(&state).is_err());
-            assert_eq!(fs::metadata(&path).unwrap().len(), length);
-        }
-    }
-
-    #[test]
-    fn oversized_v3_transition_rejects_torn_slots_and_late_same_inode_mutation() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        append_oversized_marker_history(&path);
-        let length = fs::metadata(&path).unwrap().len();
-        assert!(update_v3_phase_slot_with_hook(
-            &path,
-            "attempt-1",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-            None,
-            || {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)?
-                    .write_at(b"X", length - 2)?;
-                Ok(())
-            }
-        )
-        .is_err());
-        let (snapshot, _) = read_staged_marker_snapshot(&path).unwrap();
-        let slot = snapshot.staged().unwrap().slot_offsets[1];
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .write_at(b"app", slot + PHASE_SLOT_V3_PREFIX.len() as u64 + 17)
-            .unwrap();
-        assert!(clear_apply_attempt(&state).is_err());
-        assert!(finish_staged_apply_attempt(&state, "attempt-1").is_err());
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn v1_marker_line_limit_applies_after_preview_cutoff() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let path = apply_attempt_path(&state).unwrap();
-        write_v1_marker(&state, dir.path(), &[]);
-        append_oversized_marker_history(&path);
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(b"staged-file: ").unwrap();
-        file.write_all(&vec![b'x'; MAX_STAGED_MARKER_LINE_BYTES])
-            .unwrap();
-        file.write_all(b"\n").unwrap();
-        assert!(describe_apply_attempt(&state).is_err());
-        assert!(clear_apply_attempt(&state).is_err());
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn v3_fixed_phase_slots_accept_only_the_hash_chained_lifecycle() {
-        let mut marker = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        let fixed_length = marker.len();
-        for phase in V3_PHASES {
-            append_test_transition(&mut marker, phase);
-            assert_eq!(marker.len(), fixed_length);
-            assert_eq!(parse_staged_apply_attempt(&marker).unwrap().phase, phase);
-        }
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().applied_slots,
-            5
-        );
-
-        let mut wrong_id = marker.clone();
-        wrong_id = wrong_id.replace("attempt-id: attempt-1", "attempt-id: attempt-2");
-        assert!(parse_staged_apply_attempt(&wrong_id).is_err());
-
-        let mut bad_checksum = marker.clone();
-        let checksum = parse_staged_apply_attempt(&marker).unwrap().slot_offsets[0] as usize
-            + PHASE_SLOT_V3_PREFIX.len()
-            + 25;
-        let replacement = if bad_checksum.as_bytes()[checksum] == b'0' {
-            "1"
-        } else {
-            "0"
-        };
-        bad_checksum.replace_range(checksum..checksum + 1, replacement);
-        assert!(parse_staged_apply_attempt(&bad_checksum).is_err());
-
-        let parsed = parse_staged_apply_attempt(&marker).unwrap();
-        let first = parsed.slot_offsets[0] as usize;
-        let second = parsed.slot_offsets[1] as usize;
-        let third = parsed.slot_offsets[2] as usize;
-        let mut deleted = marker.clone();
-        deleted.replace_range(first..second, "");
-        assert!(parse_staged_apply_attempt(&deleted).is_err());
-        let mut reordered = marker.clone();
-        let first_line = marker[first..second].to_string();
-        let second_line = marker[second..third].to_string();
-        reordered.replace_range(first..third, &(second_line + &first_line));
-        assert!(parse_staged_apply_attempt(&reordered).is_err());
-
-        let mut skipped = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        let parsed = parse_staged_apply_attempt(&skipped).unwrap();
-        let offset = parsed.slot_offsets[1] as usize;
-        let pending = phase_slot_v3_pending_line(1, ApplyAttemptPhase::Committing);
-        let applied =
-            phase_slot_v3_applied_line(1, [0; 32], "attempt-1", ApplyAttemptPhase::Committing);
-        skipped.replace_range(offset..offset + pending.len(), &applied);
-        assert!(parse_staged_apply_attempt(&skipped).is_err());
-    }
-
-    #[test]
-    fn v3_phase_slot_truncation_torn_writes_and_unknown_lines_fail_closed() {
-        let marker = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        let parsed = parse_staged_apply_attempt(&marker).unwrap();
-        let final_slot = parsed.slot_offsets[4] as usize;
-        for length in [marker.len() - 1, final_slot + 1, final_slot] {
-            assert!(parse_staged_apply_attempt(&marker[..length]).is_err());
-        }
-        let mut torn = marker.clone();
-        let first_slot = parsed.slot_offsets[0] as usize;
-        torn.replace_range(
-            first_slot + PHASE_SLOT_V3_PREFIX.len() + 17
-                ..first_slot + PHASE_SLOT_V3_PREFIX.len() + 20,
-            "app",
-        );
-        assert!(parse_staged_apply_attempt(&torn).is_err());
-        let damaged_prefix = marker.replacen("phase-slot-v3:", "phase-sl0t-v3:", 1);
-        assert!(parse_staged_apply_attempt(&damaged_prefix).is_err());
-        assert!(
-            parse_staged_apply_attempt(&(marker.clone() + "phase-slot-v3-extra: x\n")).is_err()
-        );
-        assert!(parse_staged_apply_attempt(&(marker + "phase-transition-v3: legacy\n")).is_err());
-    }
-
-    #[test]
-    fn v2_parser_preserves_unterminated_stage_and_stage_entry_cleanup_semantics() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("base");
-        let stage_name = "stage";
-        let stage = parent.join(stage_name);
-        fs::create_dir(&parent).unwrap();
-        fs::create_dir(&stage).unwrap();
-        let parent_meta = fs::metadata(&parent).unwrap();
-        let stage_meta = fs::metadata(&stage).unwrap();
-
-        let mut stage_tail = staged_marker_contents(StagedMarkerVersion::V2, "attempt-1");
-        stage_tail.push_str(&format!(
-            "stage-parent: {} {} {}\nstage: {} {} {}",
-            parent.display(),
-            parent_meta.dev(),
-            parent_meta.ino(),
-            stage_name,
-            stage_meta.dev(),
-            stage_meta.ino()
-        ));
-        assert_eq!(
-            parse_v2_apply_attempt(&stage_tail)
-                .unwrap()
-                .stage
-                .unwrap()
-                .0,
-            stage_name
-        );
-
-        let output = stage.join("output");
-        fs::write(&output, b"staged").unwrap();
-        let output_meta = fs::metadata(&output).unwrap();
-        let mut entry_tail = staged_marker_contents(StagedMarkerVersion::V2, "attempt-1");
-        entry_tail.push_str(&format!(
-            "stage-parent: {} {} {}\nstage: {} {} {}\nstage-entry: output {} {}",
-            parent.display(),
-            parent_meta.dev(),
-            parent_meta.ino(),
-            stage_name,
-            stage_meta.dev(),
-            stage_meta.ino(),
-            output_meta.dev(),
-            output_meta.ino()
-        ));
-        assert!(parse_v2_apply_attempt(&entry_tail)
-            .unwrap()
-            .entries
-            .contains_key("output"));
-        cleanup_staged_precommit_stage(&parse_v2_apply_attempt(&entry_tail).unwrap()).unwrap();
-        assert!(!stage.exists());
-    }
-
-    #[test]
-    fn legacy_v1_recovery_preserves_unescaped_path_compatibility() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let name = "a\rb\nc";
-        fs::write(dir.path().join(name), b"committed contents").unwrap();
-        let actions = vec![Action::Local(Change::Added(Entry::test_file(
-            PathBuf::from(name),
-            18,
-        )))];
-        write_v1_marker(&state, dir.path(), &actions);
-        ApplyRecorder::new(state.clone())
-            .record_committed_action(&actions[0])
-            .unwrap();
-        assert!(describe_apply_attempt(&state).unwrap().is_some());
-        clear_apply_attempt(&state).unwrap();
-        assert!(describe_apply_attempt(&state).unwrap().is_none());
-        assert_eq!(
-            fs::read(dir.path().join(name)).unwrap(),
-            b"committed contents"
-        );
-    }
-
-    #[test]
-    fn legacy_v2_recovery_accepts_unrecognized_append_tails() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let path = apply_attempt_path(&state).unwrap();
-        fs::write(dir.path().join("kept"), b"unchanged").unwrap();
-        for tail in ["committed-oper", "legacy-note: a\rb\n"] {
-            for abort in [false, true] {
-                let mut contents = staged_marker_contents(StagedMarkerVersion::V2, "attempt-1");
-                contents.push_str(tail);
-                fs::write(&path, &contents).unwrap();
-                assert!(describe_apply_attempt(&state).unwrap().is_some());
-                assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-                if abort {
-                    abort_staged_apply_attempt(&state, "attempt-1").unwrap();
-                } else {
-                    clear_apply_attempt(&state).unwrap();
-                }
-                assert!(!path.exists());
-                assert_eq!(fs::read(dir.path().join("kept")).unwrap(), b"unchanged");
-            }
-        }
-    }
-
-    #[test]
-    fn v3_magic_is_rejected_by_the_legacy_v2_parser() {
-        let marker = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        assert!(parse_v2_apply_attempt(&marker).is_err());
-    }
-
-    #[test]
-    fn identical_marker_retry_restores_mode_and_repeats_marker_and_parent_syncs() {
-        use std::cell::Cell;
-
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        let state = dir.path().join("profile.snp");
-        fs::create_dir(&base).unwrap();
-        start_staged_apply_attempt("local", &state, &base, &[], "attempt-1").unwrap();
-        let marker_path = apply_attempt_path(&state).unwrap();
-        fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o666)).unwrap();
-
-        start_staged_apply_attempt("local", &state, &base, &[], "attempt-1").unwrap();
-        assert_eq!(fs::metadata(&marker_path).unwrap().mode() & 0o7777, 0o600);
-
-        let contents = fs::read_to_string(&marker_path).unwrap();
-        let marker_syncs = Cell::new(0);
-        let parent_syncs = Cell::new(0);
-        let error = finalize_existing_apply_marker(
-            &marker_path,
-            marker_path.parent().unwrap(),
-            &contents,
-            |_| {
-                marker_syncs.set(marker_syncs.get() + 1);
-                Err(eyre!("injected marker sync failure"))
-            },
-            || {
-                parent_syncs.set(parent_syncs.get() + 1);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("injected marker sync failure"));
-        assert_eq!(marker_syncs.get(), 1);
-        assert_eq!(parent_syncs.get(), 0);
-
-        finalize_existing_apply_marker(
-            &marker_path,
-            marker_path.parent().unwrap(),
-            &contents,
-            |file| {
-                marker_syncs.set(marker_syncs.get() + 1);
-                file.sync_all().map_err(Into::into)
-            },
-            || {
-                parent_syncs.set(parent_syncs.get() + 1);
-                sync_directory(marker_path.parent().unwrap())
-            },
-        )
-        .unwrap();
-        assert_eq!(marker_syncs.get(), 2);
-        assert_eq!(parent_syncs.get(), 1);
-    }
-
-    #[test]
-    fn retry_finalization_rejects_same_inode_mutation_and_v1_path_substitution() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        fs::create_dir(&base).unwrap();
-
-        let v3_state = dir.path().join("v3.snp");
-        start_staged_apply_attempt("local", &v3_state, &base, &[], "attempt-1").unwrap();
-        let v3_path = apply_attempt_path(&v3_state).unwrap();
-        let v3_contents = fs::read_to_string(&v3_path).unwrap();
-        let mutation = v3_contents.find("side: local").unwrap() as u64 + "side: ".len() as u64;
-        let error = finalize_existing_apply_marker(
-            &v3_path,
-            v3_path.parent().unwrap(),
-            &v3_contents,
-            |file| {
-                write_all_at(file, b"remot", mutation)?;
-                file.sync_all().map_err(Into::into)
-            },
-            || Ok(()),
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("changed during retry finalization"));
-
-        let v1_state = dir.path().join("v1.snp");
-        write_v1_marker(&v1_state, &base, &[]);
-        let v1_path = apply_attempt_path(&v1_state).unwrap();
-        let v1_contents = fs::read_to_string(&v1_path).unwrap();
-        let displaced = v1_path.with_extension("displaced");
-        let replacement = b"replacement must remain unchanged\n";
-        let error = finalize_existing_apply_marker(
-            &v1_path,
-            v1_path.parent().unwrap(),
-            &v1_contents,
-            |file| {
-                fs::rename(&v1_path, &displaced)?;
-                fs::write(&v1_path, replacement)?;
-                file.sync_all().map_err(Into::into)
-            },
-            || Ok(()),
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("changed identity"));
-        assert_eq!(fs::read(&v1_path).unwrap(), replacement);
-        assert_eq!(fs::read_to_string(&displaced).unwrap(), v1_contents);
-    }
-
-    #[test]
-    fn active_markers_require_mode_0600() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let path = apply_attempt_path(&state).unwrap();
-        fs::write(
-            &path,
-            staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(PreparingMarker::open(&state, "attempt-1").is_err());
-        assert!(transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn markers_of_older_releases_can_only_be_inspected_and_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        for version in [1, 2] {
-            let state = dir.path().join(format!("v{version}.snp"));
-            let path = apply_attempt_path(&state).unwrap();
-            if version == 1 {
-                write_v1_marker(&state, dir.path(), &[]);
-            } else {
-                write_test_staged_marker(
-                    &path,
-                    &staged_marker_contents(StagedMarkerVersion::V2, "attempt-1"),
-                );
-            }
-            let contents = fs::read(&path).unwrap();
-
-            assert!(PreparingMarker::open(&state, "attempt-1").is_err());
-            assert!(transition_staged_apply_attempt(
-                &state,
-                "attempt-1",
-                &[ApplyAttemptPhase::Preparing],
-                ApplyAttemptPhase::Prepared,
-            )
-            .is_err());
-            assert_eq!(fs::read(&path).unwrap(), contents);
-            assert!(check_apply_attempt_clear(&state).is_err());
-            clear_apply_attempt(&state).unwrap();
-            check_apply_attempt_clear(&state).unwrap();
-        }
-    }
-
-    #[test]
-    fn v3_phase_slots_keep_fixed_file_identity_and_reject_path_substitution_after_update() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &marker_path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        let original = fs::symlink_metadata(&marker_path).unwrap();
-        transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-        )
-        .unwrap();
-        assert!(transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-        )
-        .is_err());
-        assert!(transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Prepared],
-            ApplyAttemptPhase::Committed,
-        )
-        .is_err());
-        assert!(transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Prepared],
-            ApplyAttemptPhase::Preparing,
-        )
-        .is_err());
-        let appended = fs::symlink_metadata(&marker_path).unwrap();
-        assert_eq!(
-            (original.dev(), original.ino()),
-            (appended.dev(), appended.ino())
-        );
-        assert_eq!(original.len(), appended.len());
-
-        let displaced = marker_path.with_extension("displaced");
-        let error = update_v3_phase_slot_with_hook(
-            &marker_path,
-            "attempt-1",
-            &[ApplyAttemptPhase::Prepared],
-            ApplyAttemptPhase::Committing,
-            None,
-            || {
-                fs::rename(&marker_path, &displaced)?;
-                fs::write(&marker_path, b"replacement must remain unchanged\n")?;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("changed identity"));
-        assert_eq!(
-            fs::read(&marker_path).unwrap(),
-            b"replacement must remain unchanged\n"
-        );
-        assert_eq!(
-            parse_staged_apply_attempt(&fs::read_to_string(&displaced).unwrap())
-                .unwrap()
-                .phase,
-            ApplyAttemptPhase::Committing
-        );
-    }
-
-    #[test]
-    fn v3_all_phase_slot_updates_preserve_marker_length_and_inode() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &marker_path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        let original = fs::metadata(&marker_path).unwrap();
-        let mut expected = ApplyAttemptPhase::Preparing;
-        for next in V3_PHASES {
-            transition_staged_apply_attempt(&state, "attempt-1", &[expected], next).unwrap();
-            let current = fs::metadata(&marker_path).unwrap();
-            assert_eq!(current.len(), original.len());
-            assert_eq!(
-                (current.dev(), current.ino()),
-                (original.dev(), original.ino())
-            );
-            assert_eq!(
-                parse_staged_apply_attempt(&fs::read_to_string(&marker_path).unwrap())
-                    .unwrap()
-                    .phase,
-                next
-            );
-            expected = next;
-        }
-    }
-
-    #[test]
-    fn malformed_v3_marker_refuses_clear_and_identity_checked_finish_refuses_substitution() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        let mut marker = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        append_test_transition(&mut marker, ApplyAttemptPhase::Prepared);
-        marker.push_str("phase-transition-v3: invalid\n");
-        fs::write(&marker_path, marker).unwrap();
-        assert!(clear_apply_attempt(&state).is_err());
-        assert!(marker_path.exists());
-
-        fs::write(
-            &marker_path,
-            staged_marker_contents(StagedMarkerVersion::V3, "attempt-2"),
-        )
-        .unwrap();
-        let (_, identity) = read_staged_marker_snapshot(&marker_path).unwrap();
-        fs::remove_file(&marker_path).unwrap();
-        fs::write(&marker_path, b"replacement must remain unchanged\n").unwrap();
-        assert!(finish_apply_attempt_identity(
-            &state,
-            identity,
-            &mut StagedMarkerLifecycleProfile::default()
-        )
-        .is_err());
-        assert_eq!(
-            fs::read(&marker_path).unwrap(),
-            b"replacement must remain unchanged\n"
-        );
-    }
-
-    #[test]
-    fn committing_v3_marker_fails_closed_when_pending_suffix_is_deleted_or_corrupted() {
-        let mut marker = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        append_test_transition(&mut marker, ApplyAttemptPhase::Prepared);
-        append_test_transition(&mut marker, ApplyAttemptPhase::Committing);
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Committing
-        );
-        let parsed = parse_staged_apply_attempt(&marker).unwrap();
-        let suffix = parsed.slot_offsets[4] as usize;
-        assert!(parse_staged_apply_attempt(&marker[..suffix]).is_err());
-        let mut corrupted = marker;
-        let offset = parsed.slot_offsets[3] as usize + PHASE_SLOT_V3_PREFIX.len() + 25;
-        corrupted.replace_range(offset..offset + 1, "1");
-        assert!(parse_staged_apply_attempt(&corrupted).is_err());
-    }
-
-    #[test]
-    fn exact_marker_quarantine_removal_restores_substitution_and_removes_only_exact_inode() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &marker_path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        let (_, identity) = read_staged_marker_snapshot(&marker_path).unwrap();
-        let displaced = dir.path().join("expected-marker");
-        let mut profile = StagedMarkerLifecycleProfile::default();
-        let error = finish_apply_attempt_identity_with_hook(
-            &state,
-            identity,
-            &mut profile,
-            |_, quarantine| {
-                fs::rename(quarantine, &displaced)?;
-                fs::write(quarantine, b"substituted marker\n")?;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("changed identity"));
-        assert_eq!(fs::read(&marker_path).unwrap(), b"substituted marker\n");
-        assert_eq!(
-            (
-                fs::metadata(&displaced).unwrap().dev(),
-                fs::metadata(&displaced).unwrap().ino()
-            ),
-            (identity.dev, identity.ino)
-        );
-
-        fs::remove_file(&marker_path).unwrap();
-        fs::rename(&displaced, &marker_path).unwrap();
-        finish_apply_attempt_identity(&state, identity, &mut profile).unwrap();
-        assert!(!marker_path.exists());
-        assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".duet-q-")
-        }));
-    }
-
-    #[test]
-    fn quarantine_restore_reports_parent_sync_failure_after_canonical_rename() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        write_test_staged_marker(
-            &marker_path,
-            &staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        );
-        let expected = fs::metadata(&marker_path).unwrap();
-        let quarantined = quarantine_apply_marker_with_hook(&state, None, |_, _| Ok(())).unwrap();
-        let error = quarantined
-            .restore_with_parent_sync(|_| Err(eyre!("injected parent sync failure")))
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("injected parent sync failure"));
-        let restored = fs::metadata(&marker_path).unwrap();
-        assert_eq!(
-            (restored.dev(), restored.ino(), restored.len()),
-            (expected.dev(), expected.ino(), expected.len())
-        );
-    }
-
-    #[test]
-    fn quarantined_prepared_marker_blocks_retained_committing_transition_before_abort() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        let mut contents = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        append_test_transition(&mut contents, ApplyAttemptPhase::Prepared);
-        write_test_staged_marker(&marker_path, &contents);
-        let mut retained = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&marker_path)
-            .unwrap();
-        let mut transition_error = None;
-
-        abort_staged_apply_attempt_with_hook(&state, "attempt-1", || {
-            transition_error = Some(
-                update_v3_phase_slot(
-                    &marker_path,
-                    "attempt-1",
-                    &[ApplyAttemptPhase::Prepared],
-                    ApplyAttemptPhase::Committing,
-                    Some(&mut retained),
-                )
-                .unwrap_err(),
-            );
-            Ok(())
-        })
-        .unwrap();
-
-        assert!(format!("{:#}", transition_error.unwrap()).contains("No such file"));
-        assert!(!marker_path.exists());
-    }
-
-    #[test]
-    fn abort_restores_commit_authoritative_marker_and_clear_preserves_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let marker_path = apply_attempt_path(&state).unwrap();
-        let mut committing = staged_marker_contents(StagedMarkerVersion::V3, "attempt-1");
-        append_test_transition(&mut committing, ApplyAttemptPhase::Prepared);
-        append_test_transition(&mut committing, ApplyAttemptPhase::Committing);
-        write_test_staged_marker(&marker_path, &committing);
-
-        assert!(abort_staged_apply_attempt(&state, "attempt-1").is_err());
-        assert_eq!(
-            parse_staged_apply_attempt(&fs::read_to_string(&marker_path).unwrap())
-                .unwrap()
-                .phase,
-            ApplyAttemptPhase::Committing
-        );
-
-        let replacement = b"replacement must remain unchanged\n";
-        let error = clear_apply_attempt_with_hook(&state, || {
-            fs::write(&marker_path, replacement)?;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("failed to restore quarantined marker"));
-        assert_eq!(fs::read(&marker_path).unwrap(), replacement);
-        assert!(fs::read_dir(dir.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".duet-q-")
-        }));
-    }
-
-    #[test]
-    fn marker_snapshot_rejects_concurrent_growth() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker_path = dir.path().join("marker");
-        fs::write(
-            &marker_path,
-            staged_marker_contents(StagedMarkerVersion::V3, "attempt-1"),
-        )
-        .unwrap();
-        let error = read_staged_marker_snapshot_with_hook(&marker_path, || {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&marker_path)?
-                .set_len(16 * 1024 * 1024 + 2)?;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("changed length"));
-    }
-
-    #[test]
-    fn staged_marker_rejects_line_breaking_action_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let base = dir.path().join("base");
-        fs::create_dir(&base).unwrap();
-        let actions = vec![Action::Local(Change::Added(Entry::test_file(
-            PathBuf::from("bad\nphase: committed"),
-            0,
-        )))];
-
-        let error =
-            start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap_err();
-
-        assert!(error.to_string().contains("single-line"), "{}", error);
-        assert!(!apply_attempt_path(&state).unwrap().exists());
-    }
-
-    #[test]
-    fn conflicting_staged_marker_advice_uses_state_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("profile.snp");
-        let base = dir.path().join("base");
-        fs::create_dir(&base).unwrap();
-        start_staged_apply_attempt("local", &state, &base, &[], "attempt-1").unwrap();
-
-        let error =
-            start_staged_apply_attempt("local", &state, &base, &[], "attempt-2").unwrap_err();
-        let rendered = format!("{:#}", error);
-
-        assert!(
-            rendered.contains(&format!("duet recover --clear {}", state.display())),
-            "{}",
-            rendered
-        );
-        let marker_path = apply_attempt_path(&state).unwrap();
-        assert!(
-            !rendered.contains(&format!("duet recover {}", marker_path.display())),
-            "{}",
-            rendered
-        );
-    }
-
-    #[test]
-    fn preparing_marker_requires_matching_preparing_attempt() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        fs::create_dir(&base).unwrap();
-
-        let state = dir.path().join("profile.snp");
-        start_staged_apply_attempt("local", &state, &base, &[], "attempt-1").unwrap();
-        PreparingMarker::open(&state, "attempt-1").unwrap();
-        assert!(PreparingMarker::open(&state, "wrong-attempt").is_err());
-        transition_staged_apply_attempt(
-            &state,
-            "attempt-1",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-        )
-        .unwrap();
-        assert!(PreparingMarker::open(&state, "attempt-1").is_err());
-    }
-
-    #[test]
     fn preparing_marker_retains_one_identity_across_entries_and_batches() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
@@ -17246,7 +14272,7 @@ mod tests {
             .cloned()
             .map(|entry| Action::Local(Change::Added(entry)))
             .collect::<Vec<_>>();
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         applier.output_batch = FilePublicationBatch::with_worker(
             OutputBatchConfig {
@@ -17257,46 +14283,43 @@ mod tests {
             Arc::new(NoopSyncWorker),
         );
 
-        let mut retained = None;
+        let journal_identity = || {
+            let metadata = fs::symlink_metadata(journal_path(&state).unwrap()).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let created = journal_identity();
         for (index, contents) in
             IntoIterator::into_iter([b"a".as_slice(), b"bb", b"ccc"]).enumerate()
         {
             stream_file(&mut applier, index, contents).unwrap();
-            let marker = applier.preparing_marker.as_ref().unwrap();
-            let current = (marker.file.as_raw_fd(), marker.identity);
-            assert_eq!(*retained.get_or_insert(current), current);
+            assert_eq!(journal_identity(), created);
         }
 
-        let marker_contents = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        let parsed = parse_staged_apply_attempt(&marker_contents).unwrap();
-        assert_eq!(parsed.attempt_id, "attempt-1");
-        assert_eq!(parsed.phase, ApplyAttemptPhase::Preparing);
+        let journal = journal_of(&state);
+        assert_eq!(journal.attempt_id, "attempt-1");
+        assert_eq!(journal.phase, Phase::Preparing);
         let staging = applier.staging.as_ref().unwrap();
         assert_eq!(
-            parsed.stage_parent,
-            Some((base.clone(), staging.shared.stage_parent_identity))
+            journal.stage_name.as_deref(),
+            Some(staging.shared.name.to_str().unwrap())
         );
         let stage_metadata = staging.shared.directory.metadata().unwrap();
         assert_eq!(
-            parsed.stage,
-            Some((
-                staging.shared.name.to_string_lossy().into_owned(),
-                DirectoryIdentity {
-                    dev: stage_metadata.dev(),
-                    ino: stage_metadata.ino(),
-                }
-            ))
+            journal.stage,
+            Some(DirectoryIdentity {
+                dev: stage_metadata.dev(),
+                ino: stage_metadata.ino(),
+            })
         );
-        assert_eq!(parsed.entries.len(), entries.len());
+        assert_eq!(journal.stage_entries.len(), entries.len());
         for output in applier.prepared_outputs.iter().flatten() {
             assert_eq!(
-                parsed.entries[output.output.output_name.to_str().unwrap()],
+                journal.stage_entries[output.output.output_name.to_str().unwrap()],
                 output.output.identity
             );
         }
 
         let prepared = applier.prepare().unwrap();
-        assert!(prepared.inner.preparing_marker.is_none());
         prepared.abort().unwrap();
     }
 
@@ -17315,7 +14338,7 @@ mod tests {
             .cloned()
             .map(|entry| Action::Local(Change::Added(entry)))
             .collect::<Vec<_>>();
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let synced = Arc::new(AtomicUsize::new(0));
         struct CountingSyncWorker(Arc<AtomicUsize>);
         impl OutputSyncWorker for CountingSyncWorker {
@@ -17347,7 +14370,7 @@ mod tests {
                 payload: DetailPayload::FileBytes(b"b".to_vec()),
             })
             .unwrap();
-        let marker_path = apply_attempt_path(&state).unwrap();
+        let marker_path = journal_path(&state).unwrap();
         let displaced = marker_path.with_extension("displaced");
         fs::rename(&marker_path, &displaced).unwrap();
         fs::write(&marker_path, b"replacement must remain unchanged\n").unwrap();
@@ -17361,7 +14384,7 @@ mod tests {
 
         assert_eq!(synced.load(AtomicOrdering::SeqCst), 2);
         assert!(
-            format!("{error:#}").contains("no longer refers"),
+            format!("{error:#}").contains("was changed or replaced during the sync"),
             "{:#}",
             error
         );
@@ -17375,9 +14398,9 @@ mod tests {
             .next()
             .is_none());
         fs::remove_file(marker_path).unwrap();
-        fs::rename(displaced, apply_attempt_path(&state).unwrap()).unwrap();
+        fs::rename(displaced, journal_path(&state).unwrap()).unwrap();
         drop(applier);
-        abort_staged_apply_attempt(&state, "attempt-1").unwrap();
+        recovery::abort(&state, "attempt-1").unwrap();
     }
 
     #[test]
@@ -17388,7 +14411,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let entry = test_file_entry("a.txt", b"a");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         applier.output_batch = FilePublicationBatch::with_worker(
             OutputBatchConfig {
@@ -17400,9 +14423,10 @@ mod tests {
         );
         stream_file(&mut applier, 0, b"a").unwrap();
 
-        let marker_path = apply_attempt_path(&state).unwrap();
+        let marker_path = journal_path(&state).unwrap();
         let original = fs::read_to_string(&marker_path).unwrap();
-        let corrupted = original.replace("phase: preparing", "phase: committed");
+        let corrupted = original.replace("0 pending", "0 applied");
+        assert_ne!(original, corrupted);
         assert_eq!(original.len(), corrupted.len());
         let before = fs::symlink_metadata(&marker_path).unwrap();
         let mut marker_file = fs::OpenOptions::new()
@@ -17414,61 +14438,13 @@ mod tests {
         let after = fs::symlink_metadata(&marker_path).unwrap();
         assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
 
-        let error = applier.seal_outputs().unwrap_err();
+        let error = applier.prepare().err().unwrap();
         assert!(
-            format!("{error:#}").contains("initial phase is not preparing"),
+            format!("{error:#}").contains("record of the current phase is damaged"),
             "{:#}",
             error
         );
-        assert!(applier.prepared_outputs.iter().all(Option::is_none));
-        assert!(fs::read_dir(applier.staging.as_ref().unwrap().path())
-            .unwrap()
-            .next()
-            .is_none());
-    }
-
-    #[test]
-    fn preparing_marker_v3_transition_rejects_path_substitution() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        let state = dir.path().join("profile.snp");
-        fs::create_dir(&base).unwrap();
-        let entry = test_file_entry("a.txt", b"a");
-        let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
-        let marker_path = apply_attempt_path(&state).unwrap();
-        let empty_inventory = fs::read_to_string(&marker_path).unwrap();
-        let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
-        stream_file(&mut applier, 0, b"a").unwrap();
-        applier.seal_outputs().unwrap();
-        let output_name = applier.prepared_outputs[0]
-            .as_ref()
-            .unwrap()
-            .output
-            .output_name
-            .to_string_lossy()
-            .into_owned();
-        let marker = applier.preparing_marker.take().unwrap();
-        let displaced = marker_path.with_extension("displaced");
-
-        let error = marker
-            .transition_to_prepared_with_hook(|| {
-                fs::rename(&marker_path, &displaced)?;
-                fs::write(&marker_path, empty_inventory.as_bytes())?;
-                Ok(())
-            })
-            .unwrap_err();
-
-        assert!(format!("{error:#}").contains("changed identity"));
-        assert_eq!(fs::read_to_string(&marker_path).unwrap(), empty_inventory);
-        fs::remove_file(&marker_path).unwrap();
-        fs::rename(&displaced, &marker_path).unwrap();
-        let retained = fs::read_to_string(&marker_path).unwrap();
-        let parsed = parse_staged_apply_attempt(&retained).unwrap();
-        assert!(parsed.stage.is_some());
-        assert!(parsed.entries.contains_key(&output_name));
-        abort_staged_apply_attempt(&state, "attempt-1").unwrap();
-        drop(applier);
+        assert_eq!(fs::read_to_string(&marker_path).unwrap(), corrupted);
     }
 
     #[test]
@@ -17478,7 +14454,7 @@ mod tests {
         let state = dir.path().join("profile.snp");
         fs::create_dir(&base).unwrap();
         let actions = vec![Action::Local(Change::Added(test_file_entry("a.txt", b"a")))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         applier.output_batch = FilePublicationBatch::with_worker(
             OutputBatchConfig {
@@ -17500,7 +14476,7 @@ mod tests {
                 payload: DetailPayload::FileBytes(b"a".to_vec()),
             })
             .unwrap();
-        let marker_path = apply_attempt_path(&state).unwrap();
+        let marker_path = journal_path(&state).unwrap();
         let displaced = marker_path.with_extension("displaced");
         fs::rename(&marker_path, &displaced).unwrap();
         fs::write(&marker_path, b"replacement must remain unchanged\n").unwrap();
@@ -17517,16 +14493,153 @@ mod tests {
             "{:#}",
             error
         );
-        assert!(!format!("{error:#}").contains("no longer refers"));
+        assert!(!format!("{error:#}").contains("changed or replaced"));
         assert_eq!(
             fs::read(&marker_path).unwrap(),
             b"replacement must remain unchanged\n"
         );
         assert!(applier.prepared_outputs.iter().all(Option::is_none));
         fs::remove_file(marker_path).unwrap();
-        fs::rename(displaced, apply_attempt_path(&state).unwrap()).unwrap();
+        fs::rename(displaced, journal_path(&state).unwrap()).unwrap();
         drop(applier);
-        abort_staged_apply_attempt(&state, "attempt-1").unwrap();
+        recovery::abort(&state, "attempt-1").unwrap();
+    }
+
+    /// Creating the staging directory makes a read-only root writable for a moment.
+    #[test]
+    fn restored_modes_are_left_to_the_user_after_a_crash() {
+        for changed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let state = dir.path().join("profile.snp");
+            fs::create_dir(&base).unwrap();
+            let actions = vec![Action::Local(Change::Added(test_file_entry("a.txt", b"a")))];
+            start_attempt(&state, &base, &actions, "attempt-1");
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+            let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
+            stream_file(&mut applier, 0, b"a").unwrap();
+            let prepared = applier.prepare().unwrap();
+            assert_eq!(mode(&base), 0o555);
+            let text = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
+            assert!(text.contains("\ndir-mode: "), "{}", text);
+            assert!(text.contains("\ndir-mode-restored: "), "{}", text);
+            assert!(journal_of(&state).dir_modes.is_empty());
+            // Recovery only has what the attempt left on disk.
+            drop(prepared);
+            assert_eq!(stage_directories(&base).len(), 1);
+            let expected = if changed { 0o755 } else { 0o555 };
+            fs::set_permissions(&base, fs::Permissions::from_mode(expected)).unwrap();
+
+            recovery::settle(&state, false).unwrap();
+
+            assert_eq!(mode(&base), expected);
+            assert!(stage_directories(&base).is_empty());
+            assert!(!journal_path(&state).unwrap().exists());
+        }
+    }
+
+    /// Start an attempt with a directory that has the given mode.
+    fn attempt_with_directory(bits: u32) -> (tempfile::TempDir, PathBuf, AttemptJournal, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let path = base.join("dir");
+        let state = dir.path().join("profile.snp");
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+        start_attempt(&state, &base, &[], TEST_ATTEMPT_ID);
+        let journal = AttemptJournal::new(state.clone(), TEST_ATTEMPT_ID.to_string());
+        (dir, path, journal, state)
+    }
+
+    #[test]
+    fn modes_that_users_set_on_a_writable_directory_are_kept() {
+        for chosen in [0o700, 0o711, 0o300, 0o755] {
+            let (_dir, path, journal, state) = attempt_with_directory(0o555);
+            let root = SyncRoot::open(path.parent().unwrap()).unwrap();
+            let mut ledger = MutationDurabilityLedger::with_journal(root, journal, &[]);
+            create_private_directory_staged(&path.join("new"), &mut ledger).unwrap();
+            assert_eq!(mode(&path), 0o755);
+            assert_eq!(journal_of(&state).dir_modes.len(), 1);
+            fs::set_permissions(&path, fs::Permissions::from_mode(chosen)).unwrap();
+
+            ledger.release_writable().unwrap();
+
+            // Nobody can tell that somebody chose the temporary mode.
+            let expected = if chosen == 0o755 { 0o555 } else { chosen };
+            assert_eq!(mode(&path), expected);
+            assert!(journal_of(&state).dir_modes.is_empty());
+        }
+    }
+
+    #[test]
+    fn modes_that_are_back_after_a_failure_are_not_left_recorded() {
+        for step in [ReopenStep::Widen, ReopenStep::Open, ReopenStep::Restore] {
+            let (_dir, path, journal, state) = attempt_with_directory(0o300);
+            let root = SyncRoot::open(path.parent().unwrap()).unwrap();
+            let access = root.open_directory(&path).unwrap();
+            FAILING_REOPEN_STEP.with(|failing| failing.set(Some(step)));
+
+            let journal = Some((&journal, root.path()));
+            let result = sync_retained_directory(&path, &access, None, journal, "directory");
+
+            FAILING_REOPEN_STEP.with(|failing| failing.set(None));
+            // The restoration gets another try, which works.
+            assert_eq!(result.is_ok(), step == ReopenStep::Restore, "{:?}", step);
+            assert_eq!(mode(&path), 0o300);
+            let text = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
+            assert!(text.contains("\ndir-mode: "), "{}", text);
+            assert!(journal_of(&state).dir_modes.is_empty(), "{}", text);
+        }
+    }
+
+    #[test]
+    fn readable_directories_are_synced_without_setting_their_mode() {
+        let (_dir, path, _, _) = attempt_with_directory(0o755);
+        let root = SyncRoot::open(path.parent().unwrap()).unwrap();
+        let access = root.open_directory(&path).unwrap();
+        let changed = || {
+            let metadata = fs::metadata(&path).unwrap();
+            (metadata.ctime(), metadata.ctime_nsec())
+        };
+        let before = changed();
+        std::thread::sleep(Duration::from_millis(20));
+
+        sync_retained_directory(&path, &access, None, None, "directory").unwrap();
+
+        assert_eq!(changed(), before);
+    }
+
+    #[test]
+    fn committing_leaves_no_mode_to_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let state = dir.path().join("profile.snp");
+        fs::create_dir_all(base.join("read-only")).unwrap();
+        fs::create_dir(base.join("unlistable")).unwrap();
+        for (path, mode) in [("read-only", 0o555), ("unlistable", 0o300)] {
+            fs::set_permissions(base.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let new_directory = Entry::test_dir(PathBuf::from("new"));
+        let files = ["new/a", "read-only/a", "read-only/b", "unlistable/a"];
+        let mut actions = vec![Action::Local(Change::Added(new_directory))];
+        for file in files {
+            actions.push(Action::Local(Change::Added(test_file_entry(file, b"a"))));
+        }
+        start_attempt(&state, &base, &actions, "attempt-1");
+        let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
+        for index in 1..=files.len() {
+            stream_file(&mut applier, index, b"a").unwrap();
+        }
+
+        applier.prepare().unwrap().commit_entries().unwrap();
+
+        let text = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
+        for path in ["new", "read-only", "unlistable"] {
+            assert!(text.contains(&format!(" \"{path}\" ")), "{}", text);
+        }
+        assert!(journal_of(&state).dir_modes.is_empty(), "{}", text);
+        assert_eq!(mode(&base.join("read-only")), 0o555);
+        assert_eq!(mode(&base.join("unlistable")), 0o300);
     }
 
     #[test]
@@ -17544,7 +14657,7 @@ mod tests {
                 )))
             })
             .collect::<Vec<_>>();
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         applier.output_batch = FilePublicationBatch::with_worker(
             OutputBatchConfig {
@@ -17559,36 +14672,26 @@ mod tests {
             stream_file(&mut applier, index, contents).unwrap();
         }
         let prepared = applier.prepare().unwrap();
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().entries.len(),
-            3
-        );
+        assert_eq!(journal_of(&state).stage_entries.len(), 3);
 
         prepared.abort().unwrap();
 
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
         assert!(stage_directories(&base).is_empty());
     }
 
     #[test]
-    fn staged_no_output_attempt_never_opens_preparing_marker() {
+    fn attempts_without_staged_files_can_be_aborted() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let state = dir.path().join("profile.snp");
         fs::create_dir(&base).unwrap();
-        start_staged_apply_attempt("local", &state, &base, &[], "attempt-1").unwrap();
+        start_attempt(&state, &base, &[], "attempt-1");
         let applier = test_applier(base, Vec::new(), Vec::new(), Some(state.clone()));
-        assert!(applier.preparing_marker.is_none());
 
         let prepared = applier.prepare().unwrap();
 
-        assert!(prepared.inner.preparing_marker.is_none());
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Prepared
-        );
+        assert_eq!(journal_of(&state).phase, Phase::Prepared);
         prepared.abort().unwrap();
     }
 
@@ -17608,7 +14711,7 @@ mod tests {
             Action::Local(Change::Added(added_link)),
             Action::Local(Change::Removed(removed.clone())),
         ];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, vec![removed], Some(state.clone()));
 
         stream_file(&mut applier, 1, b"new").unwrap();
@@ -17619,11 +14722,7 @@ mod tests {
         assert!(!base.join("b-file.txt").exists());
         assert!(!base.join("c-link").exists());
         assert_eq!(fs::read(base.join("z-remove.txt")).unwrap(), b"old");
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Prepared
-        );
+        assert_eq!(journal_of(&state).phase, Phase::Prepared);
         assert!(prepare_profile.preparing_to_prepared_us > 0);
 
         let (entries, profile) = prepared.commit().unwrap();
@@ -17639,23 +14738,15 @@ mod tests {
         for entry in &entries {
             assert_matches_disk(&base, entry);
         }
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::Committed
-        );
-        let state_save_profile = mark_staged_apply_attempt_state_save(&state, "attempt-1").unwrap();
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        assert_eq!(
-            parse_staged_apply_attempt(&marker).unwrap().phase,
-            ApplyAttemptPhase::StateSave
-        );
+        assert_eq!(journal_of(&state).phase, Phase::Committed);
+        let state_save_profile = journal::start_state_save(&state, "attempt-1").unwrap();
+        assert_eq!(journal_of(&state).phase, Phase::StateSave);
         assert!(state_save_profile.committed_to_state_save_us > 0);
-        let finish_profile = finish_staged_apply_attempt(&state, "attempt-1").unwrap();
+        let finish_profile = journal::finish(&state, "attempt-1").unwrap();
         assert!(finish_profile.state_save_to_finished_us > 0);
         assert!(finish_profile.marker_unlink_us > 0);
         assert!(finish_profile.marker_parent_sync_us > 0);
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
     }
 
     #[test]
@@ -17668,7 +14759,7 @@ mod tests {
             "file.txt",
             b"contents",
         )))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let mut prepared = applier.prepare().unwrap();
@@ -17684,7 +14775,7 @@ mod tests {
             error
         );
         prepared.abort().unwrap();
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
     }
 
     #[test]
@@ -17695,7 +14786,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let entry = test_file_entry("file.txt", b"contents");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let prepared = applier.prepare().unwrap();
@@ -17707,11 +14798,11 @@ mod tests {
             .path()
             .to_path_buf();
 
-        assert!(abort_staged_apply_attempt(&state, "wrong-attempt").is_err());
+        assert!(recovery::abort(&state, "wrong-attempt").is_err());
         assert!(stage.exists());
         prepared.abort().unwrap();
         assert!(!stage.exists());
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
         assert!(!base.join("file.txt").exists());
     }
 
@@ -17724,14 +14815,14 @@ mod tests {
         fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
         let entry = test_file_entry("file.txt", b"contents");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         applier.prepare().unwrap().abort().unwrap();
 
         assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
         assert_eq!(mode(&base), 0o555);
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
     }
 
     fn metadata_change(base: &Path, path: &str, contents: &[u8], mode: u32) -> Change {
@@ -17851,7 +14942,7 @@ mod tests {
             (HashSet::new(), true),
             (HashSet::from([PathBuf::from("file")]), false),
         ] {
-            start_staged_apply_attempt("local", &state, &base, &actions, "attempt").unwrap();
+            start_attempt(&state, &base, &actions, "attempt");
             let prepared = DetailApplier::new(
                 SyncRoot::open(&base).unwrap(),
                 actions.clone(),
@@ -17874,7 +14965,7 @@ mod tests {
                     assert!(error.to_string().contains("staging space"), "{}", error);
                     // Nothing was staged.
                     assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
-                    abort_staged_apply_attempt(&state, "attempt").unwrap();
+                    recovery::abort(&state, "attempt").unwrap();
                 }
             }
         }
@@ -17905,7 +14996,7 @@ mod tests {
         if let Some((path, _)) = parent("/tmp") {
             preflight(&path).unwrap();
             preflight_existing_writable_directory(&path, "directory").unwrap();
-            let (_, guard) = WritableDirGuard::new(&test_root(), &path).unwrap();
+            let (_, guard) = WritableDirGuard::new(&test_root(), &path, None).unwrap();
             assert!(guard.is_none());
         }
     }
@@ -17991,7 +15082,7 @@ mod tests {
             .unwrap();
 
         assert!(format!("{error:#}").contains("mismatch"), "{:#}", error);
-        abort_staged_apply_attempt(&state, TEST_ATTEMPT_ID).unwrap();
+        recovery::abort(&state, TEST_ATTEMPT_ID).unwrap();
         assert_eq!(fs::read_dir(base).unwrap().count(), 2);
     }
 
@@ -18207,13 +15298,13 @@ mod tests {
                     prepared.final_entry,
                     "target",
                     &mut test_ledger(),
-                    |_| Ok(()),
+                    || Ok(()),
                 ),
                 Some(expected) => prepared.output.publish_replacing(
                     prepared.final_entry,
                     expected,
                     &mut test_ledger(),
-                    |_| Ok(()),
+                    || Ok(()),
                 ),
             }
             .unwrap();
@@ -18292,14 +15383,10 @@ mod tests {
         let directory = fs::File::open(dir.path()).unwrap();
         // Repeated listings share one offset, and must not see an empty directory.
         for _ in 0..2 {
-            let mut names = directory_entry_names(&directory).unwrap();
+            let mut names = crate::root::directory_names(&directory).unwrap();
             names.sort();
             assert_eq!(names, ["a", "b"]);
         }
-
-        fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"\xff")), b"").unwrap();
-        let error = directory_entry_names(&directory).unwrap_err();
-        assert!(error.to_string().contains("non-UTF-8"), "{}", error);
     }
 
     #[test]
@@ -18355,7 +15442,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let entry = test_file_entry("file.txt", b"contents");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base, actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let mut prepared = applier.prepare().unwrap();
@@ -18382,7 +15469,7 @@ mod tests {
             Action::Local(Change::Added(test_file_entry("a.txt", b"a"))),
             Action::Local(Change::Added(test_file_entry("b.txt", b"b"))),
         ];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"a").unwrap();
         stream_file(&mut applier, 1, b"b").unwrap();
@@ -18404,11 +15491,11 @@ mod tests {
         fs::remove_file(first_output).unwrap();
         prepared.abort().unwrap();
         assert!(!stage.exists());
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(!journal_path(&state).unwrap().exists());
 
         let state2 = dir.path().join("profile2.snp");
         let actions = vec![Action::Local(Change::Added(test_file_entry("c.txt", b"c")))];
-        start_staged_apply_attempt("local", &state2, &base, &actions, TEST_ATTEMPT_ID).unwrap();
+        start_attempt(&state2, &base, &actions, TEST_ATTEMPT_ID);
         let mut applier = test_applier(base, actions, Vec::new(), Some(state2.clone()));
         stream_file(&mut applier, 0, b"c").unwrap();
         let prepared = applier.prepare().unwrap();
@@ -18429,7 +15516,7 @@ mod tests {
         fs::remove_dir(stage).unwrap();
 
         prepared.abort().unwrap();
-        assert!(!apply_attempt_path(&state2).unwrap().exists());
+        assert!(!journal_path(&state2).unwrap().exists());
     }
 
     #[test]
@@ -18440,7 +15527,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let entry = test_file_entry("file.txt", b"contents");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         stream_file(&mut applier, 0, b"contents").unwrap();
         let prepared = applier.prepare().unwrap();
@@ -18452,29 +15539,18 @@ mod tests {
             .clone();
         fs::remove_file(&output).unwrap();
         fs::write(&output, b"substitute").unwrap();
-        assert!(abort_staged_apply_attempt(&state, "attempt-1").is_err());
-        assert!(apply_attempt_path(&state).unwrap().exists());
+        assert!(recovery::abort(&state, "attempt-1").is_err());
+        assert!(journal_path(&state).unwrap().exists());
         drop(prepared);
 
         let state2 = dir.path().join("profile2.snp");
-        start_staged_apply_attempt("local", &state2, &base, &[], "attempt-2").unwrap();
-        transition_staged_apply_attempt(
-            &state2,
-            "attempt-2",
-            &[ApplyAttemptPhase::Preparing],
-            ApplyAttemptPhase::Prepared,
-        )
-        .unwrap();
-        transition_staged_apply_attempt(
-            &state2,
-            "attempt-2",
-            &[ApplyAttemptPhase::Prepared],
-            ApplyAttemptPhase::Committing,
-        )
-        .unwrap();
-        assert!(abort_staged_apply_attempt(&state2, "attempt-2").is_err());
-        clear_apply_attempt(&state2).unwrap();
-        assert!(!apply_attempt_path(&state2).unwrap().exists());
+        start_attempt(&state2, &base, &[], "attempt-2");
+        let mut journal = journal::Journal::open(&state2, "attempt-2").unwrap();
+        journal.advance(Phase::Preparing).unwrap();
+        journal.advance(Phase::Prepared).unwrap();
+        assert!(recovery::abort(&state2, "attempt-2").is_err());
+        recovery::clear(&state2).unwrap();
+        assert!(!journal_path(&state2).unwrap().exists());
     }
 
     #[test]
@@ -18485,7 +15561,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         let entry = test_file_entry("file.txt", b"contents");
         let actions = vec![Action::Local(Change::Added(entry))];
-        start_staged_apply_attempt("local", &state, &base, &actions, "attempt-1").unwrap();
+        start_attempt(&state, &base, &actions, "attempt-1");
         let mut applier = test_applier(base.clone(), actions, Vec::new(), Some(state.clone()));
         applier
             .apply_frame(DetailFrame {
@@ -18499,16 +15575,13 @@ mod tests {
                 payload: DetailPayload::FileBytes(b"partial".to_vec()),
             })
             .unwrap();
-        let marker = fs::read_to_string(apply_attempt_path(&state).unwrap()).unwrap();
-        let parsed = parse_staged_apply_attempt(&marker).unwrap();
-        let (stage_parent, _) = parsed.stage_parent.unwrap();
-        let (stage_name, _) = parsed.stage.unwrap();
+        let stage = marker_staged_paths(&state).remove(0);
 
         drop(applier);
 
-        assert!(stage_parent.join(stage_name).exists());
-        abort_staged_apply_attempt(&state, "attempt-1").unwrap();
-        assert!(!apply_attempt_path(&state).unwrap().exists());
+        assert!(stage.exists());
+        recovery::abort(&state, "attempt-1").unwrap();
+        assert!(!journal_path(&state).unwrap().exists());
         assert!(fs::read_dir(&base).unwrap().next().is_none());
     }
 
@@ -18573,7 +15646,7 @@ mod tests {
                 .is_err());
             assert!(ledger.prepare_retirement(parent).is_err());
             assert!(ledger.prepare_retirement(&parent.join("empty")).is_err());
-            assert!(WritableDirGuard::new(&ledger.root, parent).is_err());
+            assert!(WritableDirGuard::new(&ledger.root, parent, None).is_err());
             for path in ["added", "new/added"] {
                 assert!(ensure_parent_directory_staged(&parent.join(path), &mut ledger).is_err());
             }
@@ -18589,7 +15662,7 @@ mod tests {
         ] {
             assert!(update_meta_staged(&path, &entry, &mut ledger).is_err());
         }
-        let staging = StagingArea::new(&ledger.root).unwrap();
+        let staging = StagingArea::new(&ledger.root, None).unwrap();
         assert!(TempOutput::new(dir.join("added"), staging.shared()).is_err());
 
         assert_eq!(

@@ -13,7 +13,7 @@ use tokio::io::{
 };
 
 /// Both sides must speak exactly this version.
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 const MAGIC: &[u8; 8] = b"DUETRPC\0";
 const PREAMBLE_BYTES: usize = MAGIC.len() + std::mem::size_of::<u32>();
 

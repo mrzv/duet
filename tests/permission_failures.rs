@@ -155,18 +155,8 @@ fn wait_for_marker_phase_while_child_runs(path: &Path, phase: &str, child: &mut 
         if fs::read_to_string(path)
             .map(|contents| {
                 contents.lines().any(|line| {
-                    line == format!("phase: {phase}")
-                        || line
-                            .strip_prefix("phase-slot-v3: ")
-                            .map(|record| {
-                                let mut fields = record.split(' ');
-                                fields.next().is_some()
-                                    && fields.next() == Some("applied")
-                                    && fields.next().is_some()
-                                    && fields.next() == Some(phase)
-                                    && fields.next().is_none()
-                            })
-                            .unwrap_or(false)
+                    let fields: Vec<_> = line.split(' ').collect();
+                    matches!(fields[..], ["phase-slot:", _, "applied", _, name] if name == phase)
                 })
             })
             .unwrap_or(false)
@@ -470,50 +460,45 @@ fn unreadable_local_state_file_fails_without_remote_mutation() {
 }
 
 #[test]
-fn unfinished_local_apply_marker_blocks_next_sync() {
+fn unusable_recovery_journals_stop_the_next_sync() {
     let case = SyncCase::new(&["+a.txt"]);
     let local_file = case.local.join("a.txt");
     let remote_file = case.remote.join("a.txt");
     write(&local_file, "initial");
     assert_success(case.sync());
-
-    let marker = apply_marker_for(&case.local_state());
-    write(
-        &marker,
-        "duet-apply-attempt-v1\nside: local\nphase: apply\npath-count: 1\npath: a.txt\n",
-    );
     write(&local_file, "updated");
+    let states = [case.local_state(), remote_state_file(&case)];
+    let snapshots = states.clone().map(|state| fs::read(state).unwrap());
 
-    let output = case.sync();
+    for state in &states {
+        let marker = apply_marker_for(state);
+        for (contents, mode, problem) in [
+            (
+                "duet-apply-attempt-v1\nside: local\n",
+                0o600,
+                "another version of Duet wrote it",
+            ),
+            ("something else\n", 0o600, "it is damaged"),
+            ("something else\n", 0o644, "its mode is not 0600"),
+        ] {
+            write(&marker, contents);
+            chmod(&marker, mode);
 
-    assert_failure(&output);
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("previous Duet apply attempt did not finish"));
-    assert_eq!(read(&remote_file), "initial");
-}
+            let output = case.sync();
 
-#[test]
-fn unfinished_remote_apply_marker_blocks_next_sync() {
-    let case = SyncCase::new(&["+a.txt"]);
-    let local_file = case.local.join("a.txt");
-    let remote_file = case.remote.join("a.txt");
-    write(&local_file, "initial");
+            assert_failure(&output);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for expected in [problem, marker.to_str().unwrap(), "duet recover"] {
+                assert!(stderr.contains(expected), "{}", stderr);
+            }
+            assert_eq!(read(&marker), contents);
+            assert_eq!(read(&remote_file), "initial");
+        }
+        fs::remove_file(&marker).unwrap();
+    }
+    assert_eq!(states.map(|state| fs::read(state).unwrap()), snapshots);
     assert_success(case.sync());
-
-    let marker = apply_marker_for(&remote_state_file(&case));
-    write(
-        &marker,
-        "duet-apply-attempt-v1\nside: remote\nphase: state-save\npath-count: 1\npath: a.txt\n",
-    );
-    write(&local_file, "updated");
-
-    let output = case.sync();
-
-    assert_failure(&output);
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("previous Duet apply attempt did not finish"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("state may not have been saved"));
-    assert_eq!(read(&remote_file), "initial");
+    assert_eq!(read(&remote_file), "updated");
 }
 
 #[test]
@@ -542,6 +527,12 @@ fn staged_validation_catches_remote_permission_race_before_commit() {
     drop((guard, root_guard));
 
     assert_failure(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Sync stopped before modifying any files."),
+        "{}",
+        stderr
+    );
     assert!(
         !marker.exists(),
         "unexpected recovery marker at {}",
@@ -581,6 +572,12 @@ fn sigint_after_staged_prepare_aborts_without_mutating_targets() {
         Some(6),
         "stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Sync stopped before modifying any files."),
+        "{}",
+        stdout
     );
     assert_eq!(read(&remote_file), "initial");
     assert_eq!(fs::read(&local_state).unwrap(), local_snapshot);
@@ -717,7 +714,10 @@ fn replace_root_after_commit(symlinked: bool) {
 
         assert_failure(&output);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        for expected in ["was replaced during the sync", "Recovery: "] {
+        for expected in [
+            "was replaced during the sync",
+            "Sync was interrupted while applying changes. Run `duet --profile-file",
+        ] {
             assert!(stderr.contains(expected), "{}", stderr);
         }
         assert_eq!(fs::read(replaced_state).unwrap(), snapshot);
@@ -725,8 +725,27 @@ fn replace_root_after_commit(symlinked: bool) {
             assert!(marker.exists(), "missing {}", marker.display());
         }
         // The replacement must not be taken for a side that lost its files.
-        assert_failure(&case.sync());
+        let output = case.sync();
+        assert_failure(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let problem = if symlinked {
+            "sync root changed"
+        } else {
+            "is no longer the directory"
+        };
+        assert!(stderr.contains(problem), "{}", stderr);
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+
+        // Once it is back, nothing is left to do.
+        fs::remove_dir(root).unwrap();
+        fs::rename(root.with_extension("moved"), root).unwrap();
+        let output = case.sync();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_success(output);
+        assert!(stdout.contains("both sides match"), "{}", stdout);
+        for marker in &markers {
+            assert!(!marker.exists(), "left {}", marker.display());
+        }
     }
 }
 

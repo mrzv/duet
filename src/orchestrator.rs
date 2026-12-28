@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -13,11 +14,13 @@ use openssh::{ControlPersist, KnownHosts, Session, SessionBuilder};
 use crate::actions::{num_identical, num_unresolved_conflicts, reverse, Action, Actions};
 use crate::cli::SyncOptions;
 use crate::inbound;
+use crate::journal::{self, NewJournal};
 use crate::performance::{
     DetailTransferStats, PerformanceProfile, StagingProfile, StreamingProfile,
 };
 use crate::profile::{self, ProfileSource};
 use crate::progress;
+use crate::recovery;
 use crate::remote;
 use crate::resolution::{self, AllResolution};
 use crate::root::SyncRoot;
@@ -36,8 +39,7 @@ const CTRLC_CODE: u8 = 6;
 const TEST_PAUSE_AFTER_STAGED_PREPARE_MS: &str = "DUET_TEST_PAUSE_AFTER_STAGED_PREPARE_MS";
 const TEST_PAUSE_AFTER_STAGED_COMMIT_MS: &str = "DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS";
 const TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS: &str = "DUET_TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS";
-const POST_PREFLIGHT_RECOVERY_ADVICE: &str = "Recovery: filesystem changes may have been partially applied, but Duet state was not saved. Inspect and reconcile both synchronized trees and snapshots before explicitly clearing the recovery markers; do not rerun sync against stale snapshots.";
-const STATE_SAVE_RECOVERY_ADVICE: &str = "Recovery: filesystem changes were applied, but Duet state was not saved on both sides. Inspect and reconcile both synchronized trees and snapshots before explicitly clearing the recovery markers; do not rerun sync against stale snapshots.";
+const NOTHING_MODIFIED: &str = "Sync stopped before modifying any files.";
 const FILE_BYTE_CHUNK_RPC_THRESHOLD: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,10 +227,72 @@ fn apply_profile_staging_reserve(
     }
 }
 
+/// How far a sync got, which decides what to tell the user if it stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncProgress {
+    /// Errors speak for themselves.
+    Planning,
+    /// No files are being changed, but earlier waves may be complete.
+    Preparing {
+        completed_waves: usize,
+    },
+    Committing,
+}
+
+impl SyncProgress {
+    /// What this means for the synchronized files. `command` repeats the sync.
+    fn explain(self, command: &str) -> Option<String> {
+        match self {
+            Self::Planning => None,
+            Self::Preparing { completed_waves: 0 } => Some(NOTHING_MODIFIED.to_string()),
+            Self::Preparing { .. } => Some(format!(
+                "Sync stopped early. Everything applied so far is complete and saved. Run \
+                 {command} to continue."
+            )),
+            Self::Committing => Some(format!(
+                "Sync was interrupted while applying changes. Run {command} to automatically \
+                 recover and reconcile any remaining differences."
+            )),
+        }
+    }
+}
+
+/// The command that syncs a profile in full.
+fn sync_command(source: &ProfileSource) -> String {
+    sync_error::escape_control_chars(&match source {
+        ProfileSource::Named(name) => format!("`duet {name}`"),
+        ProfileSource::File(path) => format!("`duet --profile-file {}`", path.display()),
+    })
+}
+
 pub async fn sync(
     source: ProfileSource,
     path: Option<PathBuf>,
+    options: SyncOptions,
+) -> Result<SyncOutcome> {
+    let command = sync_command(&source);
+    let progress = Cell::new(SyncProgress::Planning);
+    let result = run_sync(source, path, options, &command, &progress).await;
+    match result {
+        Ok(SyncOutcome::Interrupted) => {
+            let explanation = progress.get().explain(&command);
+            println!("{}", explanation.as_deref().unwrap_or(NOTHING_MODIFIED));
+            Ok(SyncOutcome::Interrupted)
+        }
+        Ok(outcome) => Ok(outcome),
+        Err(error) => Err(match progress.get().explain(&command) {
+            Some(explanation) => error.wrap_err(explanation),
+            None => error,
+        }),
+    }
+}
+
+async fn run_sync(
+    source: ProfileSource,
+    path: Option<PathBuf>,
     mut options: SyncOptions,
+    command: &str,
+    progress: &Cell<SyncProgress>,
 ) -> Result<SyncOutcome> {
     let interrupt = InterruptState::new();
     install_ctrlc_handler(interrupt.clone())?;
@@ -242,7 +306,6 @@ pub async fn sync(
 
     let context = prepare_context(source, path, &options.excludes)?;
     let _state_lock = StateLock::acquire(&context.local_state)?;
-    sync_ops::check_apply_attempt_clear(&context.local_state)?;
     let local_root = session::open_root(&context.local_base)?;
     let local_session = StateSession::open(
         &context.local_state,
@@ -338,6 +401,28 @@ pub async fn sync(
         local: local_session,
         remote: remote_session,
     };
+    let recovery_plan = recovery::plan(&session.local, &session.remote)?;
+    let reconcile = recovery_plan == recovery::Plan::Reconcile;
+    let reason = if session.was_interrupted() {
+        "the previous sync was interrupted"
+    } else {
+        "the saved snapshots do not match each other"
+    };
+    if reconcile && !(scope.restrict.as_os_str().is_empty() && scope.excludes.is_empty()) {
+        return Err(eyre!(
+            "{reason}, so both sides have to be compared in full. Run \
+             {command} without a path or --exclude first"
+        ));
+    }
+    if recovery_plan != recovery::Plan::Nothing && !options.dry_run {
+        // Everything that could prevent the recovery has been checked on both sides.
+        recovery::settle(&local_state, reconcile)?;
+        remote.settle_interrupted(reconcile).await
+            .map_err(|e| remote_rpc_error("Couldn't recover the remote side", e))?;
+    }
+    if let Some(notice) = recovery_notice(recovery_plan, &session, options.dry_run) {
+        println!("{notice}");
+    }
     performance.record_phase("remote_setup", remote_setup_start.elapsed());
     if interrupt.is_cancel_requested() {
         return Ok(SyncOutcome::Interrupted);
@@ -345,7 +430,8 @@ pub async fn sync(
 
     let local_fut = async {
         let start = Instant::now();
-        let result = state::old_and_changes(&local_root, &scope, &locations, &scan_ignore, Some(&local_state)).await;
+        let baseline = Some(&local_state).filter(|_| !reconcile);
+        let result = state::old_and_changes(&local_root, &scope, &locations, &scan_ignore, baseline).await;
         (result, start.elapsed())
     };
     let remote_scope = scope.clone();
@@ -354,7 +440,7 @@ pub async fn sync(
     let remote_fut = async {
         let start = Instant::now();
         let result = remote
-            .scan_changes(remote_scope, remote_locations, remote_ignore)
+            .scan_changes(remote_scope, remote_locations, remote_ignore, reconcile)
             .await
             .map_err(|e| remote_rpc_error("Couldn't get remote changes", e));
         (result, start.elapsed())
@@ -376,12 +462,17 @@ pub async fn sync(
         return Ok(SyncOutcome::Interrupted);
     }
     let mut local_all_old = local_context.all_old;
-    let local_changes = local_context.changes;
-    let remote_changes = remote_context.changes;
+    let mut local_changes = local_context.changes;
+    let mut remote_changes = remote_context.changes;
     // The server decides what to report, so check that it kept to what was asked for.
     let filter = scan::ScanFilter::new(&scope, &locations, &scan_ignore)?;
     inbound::validate_changes(&filter, &remote_changes)
         .wrap_err("the remote reported invalid changes")?;
+    if reconcile {
+        // Without a baseline, there is no telling which side changed.
+        local_changes.clear();
+        remote_changes.clear();
+    }
 
     performance.counters.local_entries = local_all_old.len();
     performance.counters.local_changes = local_changes.len();
@@ -401,10 +492,12 @@ pub async fn sync(
     }
 
     let resolve_start = Instant::now();
-    let migration = local_context.migration_needed || remote_context.migration_needed;
+    // Both replace the baseline with what the sides have now.
+    let migration =
+        reconcile || local_context.migration_needed || remote_context.migration_needed;
     let mut actions = if migration {
         let remote_current = remote.prepare_migration().await
-            .map_err(|e| remote_rpc_error("Couldn't prepare remote strong-digest migration", e))?;
+            .map_err(|e| remote_rpc_error("Couldn't replace the remote baseline", e))?;
         inbound::validate_entries(&filter, &remote_current)
             .wrap_err("the remote reported invalid entries")?;
         build_migration_actions(
@@ -426,6 +519,8 @@ pub async fn sync(
     let resolution = if options.dry_run {
         show_dry_run_actions(&actions, options.verbose);
         AllResolution::Proceed
+    } else if reconcile && actions.is_empty() {
+        AllResolution::Proceed
     } else if migration && actions.is_empty() {
         println!("Migrating synchronized state to strong content digests");
         AllResolution::Proceed
@@ -444,6 +539,22 @@ pub async fn sync(
         return Ok(SyncOutcome::Interrupted);
     }
 
+    if reconcile && resolution == AllResolution::Abort {
+        if options.batch {
+            println!(
+                "Duet cannot tell which versions to keep, because {reason}. Run \
+                 {command} without -b to choose."
+            );
+        }
+        println!("Aborting");
+        return Ok(SyncOutcome::UserAbort);
+    }
+    if reconcile && performance.counters.unresolved_conflicts > 0 && !options.dry_run {
+        return Err(eyre!(
+            "{reason}, so every conflict has to be resolved before syncing \
+             again. Nothing was changed. Run {command} and choose which versions to keep"
+        ));
+    }
     if migration && performance.counters.unresolved_conflicts > 0 && !options.dry_run {
         return Err(eyre!(
             "strong-digest migration found divergent current files; resolve every conflict before migration can save a shared baseline"
@@ -460,7 +571,7 @@ pub async fn sync(
     if migration && !options.dry_run {
         let pending = state::pending_changes(&actions);
         remote.set_migration_baseline(pending.clone()).await
-            .map_err(|e| remote_rpc_error("Couldn't prepare remote strong-digest migration", e))?;
+            .map_err(|e| remote_rpc_error("Couldn't replace the remote baseline", e))?;
         state::set_migration_baseline(
             &mut local_all_old,
             &scope,
@@ -470,11 +581,16 @@ pub async fn sync(
     }
 
     if actions.is_empty() && !options.dry_run {
-        let save = session.unchanged_saves(migration, local_needs_save, remote_needs_save);
+        let save = if reconcile {
+            UnchangedSaves { local: true, remote: true }
+        } else {
+            session.unchanged_saves(migration, local_needs_save, remote_needs_save)
+        };
         if save != (UnchangedSaves { local: false, remote: false }) {
             if !interrupt.try_begin_commit() {
                 return Ok(SyncOutcome::Interrupted);
             }
+            progress.set(SyncProgress::Preparing { completed_waves: 0 });
             let start = Instant::now();
             // Neither snapshot may change unless both can.
             if save.remote {
@@ -485,7 +601,7 @@ pub async fn sync(
                 sync_ops::preflight_state_save(&local_state)?;
                 local_root.verify_in_place()?;
             }
-            let generation = session.pair.unchanged();
+            let generation = if reconcile { session.pair.next()? } else { session.pair.unchanged() };
             if save.remote {
                 remote.set_state_generation(generation.clone()).await
                     .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
@@ -496,11 +612,13 @@ pub async fn sync(
             if save.local {
                 // The remote calls took time, in which the root may have been replaced.
                 local_root.verify_in_place()?;
-                let header =
-                    generation.header(session.local.header(), local_root.path(), local_scan_started);
+                let header = generation.header(local_root.path(), local_scan_started);
                 state::save_snapshot(&local_state, &local_all_old, &header)?;
             }
             performance.record_phase("unchanged_state_save", start.elapsed());
+        }
+        if reconcile {
+            println!("Recovered from interrupted sync; both sides match.");
         }
         report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
@@ -569,6 +687,7 @@ pub async fn sync(
         return Ok(SyncOutcome::Success);
     }
 
+    progress.set(SyncProgress::Preparing { completed_waves: 0 });
     let preflight_start = Instant::now();
     let remote_actions: Actions = reverse(&actions);
     apply_options = resolve_removal_blockers(
@@ -709,8 +828,7 @@ pub async fn sync(
                 .set_state_generation(pair.clone())
                 .await
                 .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
-            let local_header =
-                pair.header(session.local.header(), local_root.path(), local_scan_started);
+            let local_header = pair.header(local_root.path(), local_scan_started);
             remote
                 .set_actions(remote_wave_actions)
                 .await
@@ -771,6 +889,7 @@ pub async fn sync(
                 attempt_id: &wave_attempt_id,
                 local_root: &local_root,
                 local_state: &local_state,
+                pair: &pair,
                 actions: &wave_actions,
                 tuning,
                 scan_policy: &scan_policy,
@@ -866,6 +985,7 @@ pub async fn sync(
                 return Ok(SyncOutcome::Interrupted);
             }
 
+            progress.set(SyncProgress::Committing);
             lifecycle_progress.set_message(staged_lifecycle_message(
                 "committing changes",
                 wave_index + 1,
@@ -899,7 +1019,16 @@ pub async fn sync(
                 Ok(profile) => (Ok(()), profile),
                 Err(error) => (Err(error), sync_ops::StagedCommitProfile::default()),
             };
-            checkpoint_entries = finish_staged_commit(local_commit, remote_commit)?;
+            checkpoint_entries = match finish_staged_commit(local_commit, remote_commit) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    // Both may have failed their last checks, before changing anything.
+                    if wave.abort(&remote).await.is_complete() {
+                        progress.set(SyncProgress::Preparing { completed_waves: wave_index });
+                    }
+                    return Err(error);
+                }
+            };
             record_phase_aggregate(
                 &mut performance,
                 "staged_local_commit",
@@ -932,18 +1061,14 @@ pub async fn sync(
                 wave_index + 1,
                 plan.waves.len(),
             ));
-            let local_marker_profile = sync_ops::mark_staged_apply_attempt_state_save(
-                &local_state,
-                &wave_attempt_id,
-            )?;
+            let local_marker_profile =
+                journal::start_state_save(&local_state, &wave_attempt_id)?;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_local_marker",
                 local_marker_profile,
             );
-            local_root
-                .verify_in_place()
-                .map_err(|e| e.wrap_err(STATE_SAVE_RECOVERY_ADVICE))?;
+            local_root.verify_in_place()?;
             let state_save_start = Instant::now();
             let local_state_display = local_state.display().to_string();
             let local_state_for_save = local_state.clone();
@@ -966,15 +1091,11 @@ pub async fn sync(
             );
             let (local_result, local_state_save_duration) =
                 local_result.wrap_err("local state save task failed")?;
-            local_result.wrap_err_with(|| {
-                format!(
-                    "failed to save local state {}\n{}",
-                    local_state_display, STATE_SAVE_RECOVERY_ADVICE
-                )
-            })?;
+            local_result
+                .wrap_err_with(|| format!("failed to save local state {local_state_display}"))?;
             let (remote_result, remote_state_save_duration) = remote_result;
             let remote_marker_profile = remote_result
-                .map_err(|e| post_state_save_rpc_error("failed to save remote state", e))?;
+                .map_err(|e| remote_rpc_error("failed to save remote state", e))?;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_remote_marker",
@@ -988,13 +1109,8 @@ pub async fn sync(
             let remote_marker_profile = remote
                 .complete_staged_apply(wave_attempt_id.clone())
                 .await
-                .map_err(|e| {
-                    post_state_save_rpc_error("failed to complete remote staged apply", e)
-                })?;
-            let local_marker_profile = sync_ops::finish_staged_apply_attempt(
-                &local_state,
-                &wave_attempt_id,
-            )?;
+                .map_err(|e| remote_rpc_error("failed to complete remote staged apply", e))?;
+            let local_marker_profile = journal::finish(&local_state, &wave_attempt_id)?;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_local_marker",
@@ -1022,6 +1138,7 @@ pub async fn sync(
                 state_save_start.elapsed(),
             );
 
+            progress.set(SyncProgress::Preparing { completed_waves: wave_index + 1 });
             if wave_index + 1 < plan.waves.len() && !interrupt.try_reset_after_checkpoint() {
                 return Ok(SyncOutcome::Interrupted);
             }
@@ -1051,6 +1168,32 @@ struct SyncSession {
     remote: StateSession,
 }
 
+/// Tell the user what recovering from an interrupted sync did, or would do.
+fn recovery_notice(
+    plan: recovery::Plan,
+    session: &SyncSession,
+    dry_run: bool,
+) -> Option<&'static str> {
+    use recovery::Plan;
+    match plan {
+        Plan::Nothing => None,
+        Plan::CleanUp if dry_run => {
+            Some("The previous sync was interrupted before it changed any files.")
+        }
+        Plan::CleanUp => Some("Cleaned up interrupted previous sync (no files were changed)."),
+        Plan::FinishCleanUp if dry_run => {
+            Some("The previous sync was interrupted after it had finished all changes.")
+        }
+        Plan::FinishCleanUp => Some("Cleaned up after the previous sync, which was complete."),
+        Plan::Reconcile if session.was_interrupted() => {
+            Some("The previous sync was interrupted. Comparing both sides in full.")
+        }
+        Plan::Reconcile => {
+            Some("The saved snapshots do not match each other. Comparing both sides in full.")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UnchangedSaves {
     local: bool,
@@ -1058,6 +1201,16 @@ struct UnchangedSaves {
 }
 
 impl SyncSession {
+    /// Whether an interrupted sync explains why the snapshots cannot be relied on.
+    fn was_interrupted(&self) -> bool {
+        [&self.local, &self.remote].iter().any(|side| {
+            !side.interrupted.is_empty()
+                || side
+                    .header()
+                    .map_or(false, state::SnapshotHeader::needs_reconciliation)
+        })
+    }
+
     /// Which snapshots to rewrite after finding nothing to synchronize.
     fn unchanged_saves(
         &self,
@@ -1142,27 +1295,21 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
             .await
             .map_err(|e| remote_rpc_error("Couldn't select remote state id", e))?;
 
-        match remote
-            .describe_apply_attempt(remote_id.clone())
+        let command = format!("`duet {}`", sync_error::escape_control_chars(profile_name));
+        let status = remote
+            .recovery_status(remote_id.clone())
             .await
-            .map_err(|e| remote_rpc_error("Failed to inspect remote recovery marker", e))?
-        {
-            Some(description) => {
-                println!("{}", sync_error::escape_lines(&description));
-                if clear && crate::commands::confirm_clear_recovery_marker(yes)? {
-                    remote.clear_apply_attempt(remote_id).await.map_err(|e| {
-                        remote_rpc_error("Failed to clear remote recovery marker", e)
-                    })?;
-                    println!(
-                        "Removed remote recovery marker for profile {}",
-                        sync_error::escape_control_chars(profile_name)
-                    );
-                }
-            }
-            None => println!(
-                "No unfinished remote Duet apply attempt for profile {}",
-                sync_error::escape_control_chars(profile_name)
-            ),
+            .map_err(|e| remote_rpc_error("Couldn't inspect the remote side", e))?;
+        println!(
+            "{}",
+            sync_error::escape_lines(&status.describe("remote", &command))
+        );
+        if clear && status.has_journals() && crate::commands::confirm_clear_recovery(yes)? {
+            let status = remote
+                .clear_interrupted(remote_id)
+                .await
+                .map_err(|e| remote_rpc_error("Couldn't clear the remote side", e))?;
+            println!("{}", status.describe_cleared());
         }
 
         Ok(())
@@ -1330,16 +1477,12 @@ fn finish_staged_commit(
 ) -> Result<state::Entries> {
     match (local, remote) {
         (Ok(entries), Ok(())) => Ok(entries),
-        (Err(local), Ok(())) => Err(local).wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE),
-        (Ok(_), Err(remote)) => Err(post_preflight_rpc_error(
-            "remote staged commit failed after preflight",
-            remote,
-        )),
+        (Err(local), Ok(())) => Err(local.wrap_err("local staged commit failed")),
+        (Ok(_), Err(remote)) => Err(remote_rpc_error("remote staged commit failed", remote)),
         (Err(local), Err(remote)) => Err(eyre!(
-            "local staged commit failed: {:#}\nremote staged commit failed: {}\n{}",
+            "local staged commit failed: {:#}\nremote staged commit failed: {}",
             local,
-            sync_error::render_rpc_error(&remote),
-            POST_PREFLIGHT_RECOVERY_ADVICE
+            sync_error::render_rpc_error(&remote)
         )),
     }
 }
@@ -1472,7 +1615,7 @@ fn handle_interrupt_request(interrupt: &InterruptState) {
             eprintln!("\nInterrupt received; finishing committed sync")
         }
         InterruptRequest::Force => {
-            eprintln!("\nSecond interrupt; forcing exit");
+            eprintln!("\nSecond interrupt; forcing exit. The next sync recovers from this.");
             interrupt.force_stop_local_server();
             std::process::exit(CTRLC_CODE.into());
         }
@@ -1557,29 +1700,13 @@ fn remote_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report 
     eyre!("{}: {}", context, sync_error::render_rpc_error(&error))
 }
 
-fn post_preflight_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
-    eyre!(
-        "{}: {}\n{}",
-        context,
-        sync_error::render_rpc_error(&error),
-        POST_PREFLIGHT_RECOVERY_ADVICE
-    )
-}
-
-fn post_state_save_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
-    eyre!(
-        "{}: {}\n{}",
-        context,
-        sync_error::render_rpc_error(&error),
-        STATE_SAVE_RECOVERY_ADVICE
-    )
-}
-
 /// What a wave needs to be prepared on both sides.
 struct StagedWave<'a> {
     attempt_id: &'a str,
     local_root: &'a SyncRoot,
     local_state: &'a PathBuf,
+    /// What the wave will be saved as.
+    pair: &'a PairGeneration,
     actions: &'a Actions,
     tuning: sync_ops::SyncTuning,
     scan_policy: &'a sync_ops::ScanPolicy,
@@ -1617,13 +1744,17 @@ struct WaveCleanup {
 }
 
 impl WaveCleanup {
+    fn is_complete(&self) -> bool {
+        self.local.is_none() && self.remote.is_none()
+    }
+
     fn explain(self, primary: color_eyre::eyre::Report) -> color_eyre::eyre::Report {
         add_staged_cleanup_context(primary, self.local, self.remote)
     }
 
     /// Fail, with the given reason for giving up, unless everything was cleaned up.
     fn result(self, reason: &'static str) -> Result<()> {
-        if self.local.is_none() && self.remote.is_none() {
+        if self.is_complete() {
             return Ok(());
         }
         Err(self.explain(eyre!(reason)))
@@ -1822,13 +1953,15 @@ impl StagedWave<'_> {
                 .result("sync interrupted while beginning staged preparation")?;
             return Ok(None);
         }
-        if let Err(error) = sync_ops::start_staged_apply_attempt(
-            "local",
-            self.local_state,
-            self.local_root.path(),
-            self.actions,
-            self.attempt_id,
-        ) {
+        let journal = NewJournal {
+            side: "local",
+            root: self.local_root,
+            state: self.local_state,
+            attempt_id: self.attempt_id,
+            pair: self.pair,
+            actions: self.actions,
+        };
+        if let Err(error) = journal.create() {
             return Err(self.abort_remote(remote).await.explain(error));
         }
 
@@ -1855,7 +1988,7 @@ impl StagedWave<'_> {
 
     /// Discard whatever either side has staged.
     async fn abort(&self, remote: &rpc::Client) -> WaveCleanup {
-        let local = sync_ops::abort_staged_apply_attempt(self.local_state, self.attempt_id).err();
+        let local = recovery::abort(self.local_state, self.attempt_id).err();
         WaveCleanup {
             local,
             ..self.abort_remote(remote).await
@@ -1994,9 +2127,7 @@ impl StagedWave<'_> {
                         self.tuning.detail_batch_payload_bytes() as u32,
                     )
                     .await
-                    .map_err(|e| {
-                        post_preflight_rpc_error("Couldn't read remote detail stream", e)
-                    })?;
+                    .map_err(|e| remote_rpc_error("Couldn't read remote detail stream", e))?;
                 transfer.remote_detail_duration += start.elapsed();
                 if self.interrupt.is_cancel_requested() {
                     return Ok(false);
@@ -2015,9 +2146,7 @@ impl StagedWave<'_> {
                     let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
                     let start = Instant::now();
                     for frame in frames {
-                        local_applier
-                            .apply_frame(frame)
-                            .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
+                        local_applier.apply_frame(frame)?;
                     }
                     advance_stream_progress(
                         progress,
@@ -2038,12 +2167,10 @@ impl StagedWave<'_> {
                     StreamActivity::ReadingLocal,
                 ));
                 let start = Instant::now();
-                let frames = local_producer
-                    .next_frames(
-                        self.tuning.detail_batch_frames(),
-                        self.tuning.detail_batch_payload_bytes(),
-                    )
-                    .wrap_err(POST_PREFLIGHT_RECOVERY_ADVICE)?;
+                let frames = local_producer.next_frames(
+                    self.tuning.detail_batch_frames(),
+                    self.tuning.detail_batch_payload_bytes(),
+                )?;
                 transfer.local_detail_duration += start.elapsed();
                 transfer.profile.local_to_remote.record_batch(&frames);
                 if frames.is_empty() {
@@ -2112,17 +2239,13 @@ async fn apply_detail_frames(
                 remote
                     .apply_detail_chunks(remote_apply_stream, frames)
                     .await
-                    .map_err(|e| {
-                        post_preflight_rpc_error("Couldn't apply remote detail stream", e)
-                    })?;
+                    .map_err(|e| remote_rpc_error("Couldn't apply remote detail stream", e))?;
             }
             ApplyDetailBatch::FileByteChunk(chunk) => {
                 remote
                     .apply_file_byte_chunk(remote_apply_stream, chunk)
                     .await
-                    .map_err(|e| {
-                        post_preflight_rpc_error("Couldn't apply remote file byte stream", e)
-                    })?;
+                    .map_err(|e| remote_rpc_error("Couldn't apply remote file byte stream", e))?;
             }
         }
         if interrupt.is_cancel_requested() {

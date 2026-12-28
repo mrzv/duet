@@ -10,6 +10,7 @@ use color_eyre::eyre::{eyre, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
+use crate::recovery::{self, Interrupted};
 use crate::root::SyncRoot;
 use crate::scan::{Change, DirEntryWithMeta};
 use crate::state::{self, SnapshotHeader, SnapshotSummary};
@@ -89,6 +90,16 @@ impl StateLock {
     }
 }
 
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough while a process that is just being started has a
+        // copy of its descriptor.
+        if let Some(file) = &self.file {
+            let _ = utils::flock(file, libc::LOCK_UN);
+        }
+    }
+}
+
 fn lock_path(state: &Path) -> Result<PathBuf> {
     let name = state
         .file_name()
@@ -122,6 +133,8 @@ pub struct StateSession {
     pub canonical_root: PathBuf,
     /// `None` if no snapshot was ever saved.
     pub snapshot: Option<SnapshotSummary>,
+    /// The syncs that did not get to their end.
+    pub interrupted: Vec<Interrupted>,
 }
 
 impl StateSession {
@@ -131,6 +144,7 @@ impl StateSession {
         Ok(Self {
             canonical_root: root.path().to_path_buf(),
             snapshot: state::load_summary(state)?,
+            interrupted: recovery::inspect(state)?,
         })
     }
 
@@ -192,42 +206,33 @@ pub struct PairGeneration {
 }
 
 impl PairGeneration {
-    /// Agree on the baseline shared by both snapshots, or fail if there is none. A
-    /// snapshot without a pair id, from an older release or an interrupted first
-    /// save, joins the other's pair.
+    /// Agree on the pair that both snapshots belong to, at the last generation of either.
+    /// A snapshot without a pair id, from an older release or an interrupted first save,
+    /// joins the other's pair.
     pub fn agree(local: &StateSession, remote: &StateSession) -> Result<Self> {
-        for (side, other, present, missing) in [
-            ("local", "remote", remote, local),
-            ("remote", "local", local, remote),
-        ] {
-            // Even a snapshot without entries records a sync that the other side forgot.
-            if missing.snapshot.is_none() && present.snapshot.is_some() {
-                return Err(eyre!(
-                    "the {side} side has no saved snapshot, but the {other} side does. The \
-                     profile may point at the wrong host or state directory. Restore the \
-                     {side} snapshot, or remove the {other} one to start over"
-                ));
-            }
-        }
-        let paired = |side: &StateSession| Self::of(side.header());
-        match (paired(local), paired(remote)) {
+        match (Self::of(local.header()), Self::of(remote.header())) {
             (Some(local), Some(remote)) if local.pair_id != remote.pair_id => Err(eyre!(
                 "the local and remote snapshots were not saved by the same pair of replicas. \
                  Restore the matching snapshot, or remove both to start over"
             )),
-            (Some(local), Some(remote)) if local.generation != remote.generation => Err(eyre!(
-                "the local snapshot is at generation {}, but the remote one is at {}, so they do \
-                 not describe the same sync. Restore the matching snapshot, or remove both to \
-                 start over",
-                local.generation,
-                remote.generation
-            )),
+            (Some(local), Some(remote)) if local.generation < remote.generation => Ok(remote),
             (Some(pair), _) | (None, Some(pair)) => Ok(pair),
             (None, None) => Ok(Self {
                 pair_id: utils::random_hex_id()?,
                 generation: 0,
             }),
         }
+    }
+
+    /// Whether the snapshots do not describe the same sync, so that a difference between
+    /// a side and its snapshot says nothing about which side changed.
+    pub fn out_of_step(local: &StateSession, remote: &StateSession) -> bool {
+        // Even a snapshot without entries records a sync that the other side forgot.
+        local.snapshot.is_some() != remote.snapshot.is_some()
+            || matches!(
+                (Self::of(local.header()), Self::of(remote.header())),
+                (Some(local), Some(remote)) if local.generation != remote.generation
+            )
     }
 
     fn of(header: Option<&SnapshotHeader>) -> Option<Self> {
@@ -264,20 +269,16 @@ impl PairGeneration {
         Self::of(side.header()).as_ref() == Some(self)
     }
 
-    /// The header that saves this generation over a previous snapshot.
-    pub fn header(
-        &self,
-        previous: Option<&SnapshotHeader>,
-        root: &Path,
-        saved_at: i64,
-    ) -> SnapshotHeader {
+    /// The header of a snapshot that both sides save with this generation. They agree
+    /// again from then on, whatever happened before.
+    pub fn header(&self, root: &Path, saved_at: i64) -> SnapshotHeader {
         SnapshotHeader {
             pair_id: self.pair_id.clone(),
             generation: self.generation,
             canonical_root: Some(root.to_path_buf()),
             saved_at,
-            pending_checkpoint: previous.and_then(|header| header.pending_checkpoint.clone()),
-            reconcile_required: previous.map_or(false, |header| header.reconcile_required),
+            pending_checkpoint: None,
+            reconcile_required: false,
         }
     }
 }
@@ -417,6 +418,7 @@ mod tests {
                     ..SnapshotHeader::default()
                 }),
             }),
+            interrupted: Vec::new(),
         }
     }
 
@@ -458,9 +460,38 @@ mod tests {
         assert_eq!(new.unchanged().generation, 1);
 
         assert!(agree(&saved, &session(Some(("b", 3)))).is_err());
-        assert!(agree(&saved, &session(Some(("a", 2)))).is_err());
-        assert!(agree(&saved, &missing()).is_err());
-        assert!(agree(&session(None), &missing()).is_err());
+        // Recovery continues after the last generation of either side.
+        assert_eq!(agree(&saved, &session(Some(("a", 2)))).unwrap(), pair);
+        assert_eq!(agree(&saved, &missing()).unwrap(), pair);
+        assert_eq!(agree(&session(None), &missing()).unwrap().generation, 0);
+    }
+
+    #[test]
+    fn snapshots_are_out_of_step_unless_they_describe_the_same_sync() {
+        let saved = session(Some(("a", 3)));
+        for (other, expected) in [
+            (session(Some(("a", 3))), false),
+            (session(Some(("a", 2))), true),
+            (missing(), true),
+            // One of the sides was saved by a release without generations.
+            (session(None), false),
+        ] {
+            assert_eq!(PairGeneration::out_of_step(&saved, &other), expected);
+            assert_eq!(PairGeneration::out_of_step(&other, &saved), expected);
+        }
+        assert!(!PairGeneration::out_of_step(&missing(), &missing()));
+        assert!(PairGeneration::out_of_step(&session(None), &missing()));
+    }
+
+    #[test]
+    fn saving_a_generation_settles_the_snapshot() {
+        let pair = PairGeneration {
+            pair_id: "a".to_string(),
+            generation: 3,
+        };
+        let header = pair.header(Path::new("/root"), 5);
+        assert!(!header.needs_reconciliation());
+        assert_eq!((header.generation, header.saved_at), (3, 5));
     }
 
     #[test]
