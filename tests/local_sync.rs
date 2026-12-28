@@ -884,13 +884,28 @@ fn dry_run_does_not_touch_either_root() {
     }
 }
 
+/// The size of the blocks that the filesystem allocates.
+#[allow(clippy::unnecessary_cast)]
+fn block_size(path: &Path) -> u64 {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    assert_eq!(
+        unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) },
+        0
+    );
+    unsafe { stats.assume_init() }.f_frsize as u64
+}
+
 /// Whether a filesystem can clone files is only known after creating some.
 #[test]
 fn dry_run_says_that_it_did_not_test_cloning() {
     let case = SyncCase::new();
-    write(&case.local.join("a.txt"), &"old".repeat(3000));
+    let block = block_size(&case.remote);
+    // More than is going to be available.
+    let contents = |byte: &str| byte.repeat(3 * block as usize);
+    write(&case.local.join("a.txt"), &contents("o"));
     assert_success(case.sync());
-    write(&case.local.join("a.txt"), &"new".repeat(3000));
+    write(&case.local.join("a.txt"), &contents("n"));
 
     let sync = |args: &[&str], available: u64| {
         let mut command = case.command(&[args, &["-b"]].concat());
@@ -904,7 +919,7 @@ fn dry_run_says_that_it_did_not_test_cloning() {
         assert_refused(sync(args, 0), "not enough free space");
     }
 
-    let output = sync(&["--dry-run"], 8192);
+    let output = sync(&["--dry-run"], 2 * block);
     let text = combined_output(&output);
     assert_success(output);
     let note = "Note: the remote side has too little space";

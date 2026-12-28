@@ -23,6 +23,7 @@
 - `--dry-run` now always lists what would be pruned from directories that are going to be removed, instead of only when something else prevents the removal.
 - Large modified files are compared much faster where they differ, because reading them no longer takes one system call per byte. Blocks that occur several times, such as long runs of zeros, are now matched at the same offset if possible, so that clones keep sharing them.
 - Files that a sync replaces, changes, or removes are hashed once before the commit, and only again if their identity, size, mode, or timestamps change afterwards, or if those are too recent or too coarse to show every change. Staged files are still hashed right before they are published.
+- Split the synchronization engine in `src/sync.rs` into modules under `src/sync/`, without changing what it does.
 - The number of files that scanning, hashing, staging, and validation open at the same time now depends on the open file limit (`ulimit -n`).
 - Errors now say either that the sync stopped before modifying any files, or that it was interrupted while applying changes and which command recovers from that.
 - Directories replaced with regular files now use staged synchronization, so they respect `--staging-limit` and `--staging-reserve`, and an interruption before the commit leaves the directory untouched.
