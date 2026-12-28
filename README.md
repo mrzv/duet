@@ -19,18 +19,23 @@ FLAGS:
     -f, --force         in batch mode, apply what's possible, even if there are conflicts
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
-        --debug-info    print protocol and capability negotiation details
+        --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
         --prune-ignored delete ignored files/directories that block removing a synced parent
-        --staging-limit <size>
-                         target maximum reconstructed bytes per staging wave
-        --staging-reserve <size|percent>
-                         preserve free space on each staging filesystem; defaults to 5%
+        --allow-bulk-delete
+                         let -b or -y delete everything tracked, or at least 10 files
+                         that are half or more of the tracked files, on either side
+        --allow-root-change
+                         use the saved snapshots although a sync root has moved
         --profile-performance
                          print sync phase timings and transfer counters
         --profile-performance-json <file>
                          write sync phase timings and transfer counters as JSON
+        --staging-limit <size>
+                         cap one staging wave (for example, 4GiB); unlimited by default
+        --staging-reserve <size|percent>
+                         preserve free staging space on each host; defaults to 5%
 
         --profile-file <file>
                          read profile from a local file and keep state next to it
@@ -40,14 +45,19 @@ FLAGS:
     -h, --help          prints help information
 
 RECOVERY:
+    A sync that was interrupted needs no special care: run `duet <profile>` again. If
+    files may have changed, that compares both sides in full, and asks about every
+    difference instead of guessing which side is right.
+
     recover <profile-or-statefile>
-        inspect an unfinished local apply marker for a profile or state file
+        explain whether a sync was interrupted on this side, and what to do
     recover --remote <profile>
-        inspect an unfinished remote apply marker for a named profile
+        explain the same about the remote side of a named profile
     recover --clear <profile-or-statefile>
-        inspect and then interactively remove the marker after manual recovery
+        clean up after it without syncing, for example if its recovery journal is
+        damaged; the next sync still compares both sides in full if necessary
     recover --clear --yes <profile-or-statefile>
-        remove the marker without prompting after manual recovery
+        do so without asking
 
     Local recovery accepts a profile name, such as `duet recover cole`, and falls
     back to treating the argument as an explicit state file path when no named
@@ -60,10 +70,13 @@ ARGS:
 
 DRY RUN:
     --dry-run checks what sync would do, reports directory removal blockers on
-    both sides, reports the staging wave and capacity plan when supported by the
-    peer, validates preflight checks, and exits without applying changes or
-    saving state.
+    both sides, validates preflight checks, and exits without applying changes
+    or saving state.
 
+COMPATIBILITY:
+    Both sides must run a duet with the same protocol version. Snapshots of older
+    releases are still read, and are saved in the current format after the next
+    sync.
 ```
 
 ## Profiles
@@ -83,24 +96,33 @@ ssh my_server duet ~
 [ignore]
 glob1*
 glob2*
+#*#
 
 [prune]
 __pycache__
 target
+
+[mountpoint]
+Path1/.mounted
 
 [staging]
 reserve = 10GiB
 ```
 The first two lines specify the directories to synchronize. Either both are
 local, or the second one can have the form `ssh server-name path/to/duet
-directory-to-synchronize`. After a blank line, there is a list of
+directory-to-synchronize`. `--profile-file` supports local remotes only; SSH
+remotes are rejected because the derived remote state directory would be local
+to the client. After a blank line, there is a list of
 inclusion-exclusion of paths under `directory-to-synchronize` (by default
 nothing is included). Remote commands and base paths are split on whitespace;
 paths containing spaces are not supported in remote profile entries.
 
 The most-specific matching path rule wins. For equivalent paths, the later rule
 in the profile wins. `+.` and a bare `+` are equivalent ways to include the
-entire synchronization root.
+entire synchronization root. Location rules (`+`/`-`) must be relative paths;
+absolute paths and `..` components are rejected when the profile is loaded.
+Lines starting with `#` are treated as comments everywhere except inside
+`[ignore]` and `[prune]`, where they are parsed as glob patterns.
 
 Subsequently, `duet my_profile` will synchronize the two directories.
 
@@ -108,7 +130,9 @@ Subsequently, `duet my_profile` will synchronize the two directories.
 
 An optional `[ignore]` section specifies glob patterns to ignore. Ignore globs
 match entry basenames, not full relative paths, so `*.tmp` matches
-`dir/file.tmp` but `dir/*.tmp` does not.
+`dir/file.tmp` but `dir/*.tmp` does not. `*` also matches filenames containing
+line breaks, and lines starting with `#` are treated as glob patterns (for
+example `#*#`) rather than comments.
 
 Ignored paths are not synchronized or tracked. They are also not deleted by
 default if they physically block removal of a synced parent directory. Use
@@ -118,40 +142,100 @@ when those ignored children should be deleted to allow the parent removal.
 Use `[prune]` for generated, disposable basename globs that should be ignored and
 automatically deleted when they are the only reason a synced parent directory
 cannot be removed. Excluded paths (`-path`) are never pruned automatically.
-Run `duet --dry-run <profile> [path]` to inspect blockers before applying a sync.
+Run `duet --dry-run <profile> [path]` to inspect blockers and list the ignored
+entries that would be pruned from directories scheduled for removal (a prunable
+directory is listed as one blocker without enumerating its contents).
+`--dry-run` does not write into synchronized targets or create staging files, so
+it works on read-only sync roots (state locks and server logs are still opened
+in the state directory).
 
-## Metadata And Permissions
+## Safety Guards
+
+Duet includes several safeguards to prevent accidental data loss:
+
+- **Mountpoint checks (`[mountpoint]`):** an optional `[mountpoint]` section
+  lists relative paths that must exist inside both sync roots before either side
+  is scanned. If any listed path is missing, Duet refuses to scan so an
+  unmounted volume cannot be mistaken for deleted files.
+- **Root-change guard:** V3 snapshots record the resolved canonical path of each
+  synchronization root. Between runs, if either root resolves to a different
+  path than the one its snapshot was saved for, Duet refuses to sync unless
+  `--allow-root-change` is passed. (Replacing a directory at the same canonical
+  path does not trigger this guard; use `[mountpoint]` and the bulk-deletion
+  guard to catch unmounted or swapped directories at the same path.)
+- **Bulk-deletion guard:** for unattended runs — `-b`, or `-y` when there are no
+  unresolved conflicts — Duet checks the resolved, dependency-filtered plan and
+  refuses to delete everything tracked in scope (including directory-only
+  trees), or at least 10 files that make up 50% or more of the tracked files, on
+  either side. Pass `--allow-bulk-delete` to override this guard. Interactive
+  prompts still ask as usual, and `--dry-run` prints a note when run with `-b`
+  or conflict-free `-y`.
+- **Concurrent-run locking:** each side takes an exclusive per-profile lock
+  next to its state file before reading state, so overlapping syncs or
+  recoveries stop immediately instead of overwriting each other's snapshots. On
+  filesystems that do not support `flock`, Duet prints a warning and continues
+  without exclusion.
+- **Root-anchored access:** each side opens its sync root once and performs file
+  operations relative to that handle without following symlinks inside the root.
+  If the root directory or a symlink leading to it is replaced mid-sync, Duet
+  stops without mutating the replacement or saving a mismatched snapshot.
+- **Fail-fast boundaries:** non-UTF-8 file names and symlink targets,
+  unsupported special files (such as FIFOs or sockets), and filesystem boundary
+  crossings inside the selected sync tree stop the sync with a path-specific
+  error rather than silently skipping entries.
+
+## Metadata, Permissions, and Type Transitions
 
 Duet synchronizes regular file contents, directory structure, symlink targets,
-Unix mode bits, and modification times.
+Unix mode bits, and whole-second modification times. V3 snapshots also record
+sub-second `mtime` and `ctime` timestamps for local change detection, catching
+same-size edits made within the same second.
 
 Duet does not synchronize file ownership, groups, ACLs, extended attributes, or
 platform-specific permission models. Symlink permissions are ignored; the symlink
 target is synchronized instead. When applying mode metadata, Duet applies only
-Unix permission and special bits, not file-type bits.
+Unix permission and special bits, not file-type bits. Changing the mode or
+modification time of a hard-linked file replaces only the synchronized name via
+a private staged copy (counted toward `--staging-limit` and `--staging-reserve`)
+rather than modifying its other hard links.
 
-Staged sync supports replacing a tracked directory with a symlink. It removes
-the selected, tracked descendants on the receiving side before replacing the
-empty directory; it never follows the new link to copy or delete its target.
-Excluded or untracked children block replacement, and ignored children retain
-the pruning rules above. Unresolved descendant conflicts keep the replacement
-pending. Restrict such a sync to a parent directory that includes the replacement
-and its old descendants, rather than a path beneath the symlink.
+Staged sync supports full type transitions in both directions, including:
+
+- replacing a file or symlink with a directory (including a non-empty subtree)
+- replacing a tracked directory with a symlink
+- replacing a tracked directory with a regular file
+
+When replacing a tracked directory with a file or symlink, Duet removes the
+selected, tracked descendants on the receiving side before replacing the empty
+directory, and never follows a symlink to copy or delete its target. Excluded or
+untracked children block replacement, ignored children follow the pruning rules
+above, and unresolved descendant conflicts keep the replacement pending.
+Restrict such a sync to a parent directory that includes the replacement and its
+old descendants.
 
 The symlink target text is copied unchanged, so make sure it makes sense on both
-machines. Update both Duet executables for staged directory-to-symlink support;
-older servers can reject the replacement during preflight or preparation.
-Staged directory-to-regular-file replacement remains unsupported.
+machines.
 
 Permission failures are treated as sync errors. Duet fails fast rather than
 silently skipping unreadable or unwritable paths, because skipping a path can be
 mistaken for a deletion or a legitimate update. Fix the reported permission
 problem and rerun the sync.
 
-## Caveat
+## Compatibility and SSH Caveat
 
-Duet uses [openssh](https://docs.rs/openssh/) crate, which only supports
-password-less authentication over SSH.
+Both sides must run a Duet binary speaking the same protocol version (currently
+protocol 5); upgrade both machines together. Snapshots from older releases (V1
+and V2) are still read and are upgraded to V3 on the next sync that saves state;
+older Duet releases cannot read V3 snapshots or V4 recovery journals.
+
+Duet uses the [openssh](https://docs.rs/openssh/) crate, which only supports
+password-less authentication over SSH. By default, Duet waits up to 30 seconds
+for the remote server to answer (`DUET_STARTUP_TIMEOUT_MS` overrides this in
+milliseconds). If the peer answers the handshake with a different protocol
+version, Duet reports the version mismatch immediately; older releases that do
+not send the new handshake can instead hit the startup timeout. If a shell
+startup file such as `.bashrc` prints unexpected text in a non-interactive SSH
+session, Duet stops immediately and quotes up to 256 bytes of that output.
 
 ## Comparison to Unison
 
@@ -166,7 +250,7 @@ Advantages of Duet:
 
 Restricted synchronization is perhaps the biggest advantage of Duet. Briefly,
 it's possible to restrict the directory scan to a specific path. Because the
-the scan typically dominates the running time, this can speed up the
+scan typically dominates the running time, this can speed up the
 synchronization by two orders of magnitude, making this a major boost for
 certain workflows. It is possible to achieve something similar in Unison by
 creating several profiles that share the same state, but in practice it's much
@@ -196,9 +280,13 @@ duet my_profile .
 duet --exclude build --exclude ./private/cache my_profile src
 ```
 
+In `--interactive` mode, press `s` to toggle between filename order and
+largest-first file size order, and `Shift+Up`/`Shift+Down` to move a page at a
+time.
+
 ## Staging Capacity
 
-Supported peers prepare changes in dependency-safe bilateral waves. Each wave is
+Every sync prepares changes in dependency-safe bilateral waves. Each wave is
 fully prepared and validated on both sides, committed, and saved as a canonical
 checkpoint before the next wave starts. This bounds private staging without
 making the complete invocation atomic: if a later wave is interrupted or fails,
@@ -206,25 +294,34 @@ earlier checkpoints remain synchronized and a normal rerun discovers the
 remaining changes.
 
 `--staging-limit` sets the target reconstructed bytes in one wave on each host.
-One regular file larger than that target is isolated in its own wave, but it may
-never consume the configured reserve. `--staging-reserve` accepts a byte size or
-percentage of total filesystem capacity and defaults to 5% independently on
-each host. Duet checks capacity before every wave, monitors materialized writes,
-and refreshes free space after output durability barriers and immediately before
-commit. A no-space or quota error during preparation aborts the current wave
-without changing synchronized targets. A concurrent writer can race the final
-check, and a later commit or state-save failure can leave a recovery marker and a
-partially applied wave.
+New directories (and directories replacing a file or symlink) are split across
+as many waves as their contents require; until the final wave finishes, the
+directory stays accessible only to its owner, then receives its final mode and
+modification time. Directories that are removed or replaced with a file or
+symlink, as well as new read-only directories with bidirectional contents, stay
+in one wave with their contents. One regular file larger than `--staging-limit`
+is isolated in its own wave, but it may never consume the configured reserve.
+
+`--staging-reserve` accepts a byte size or percentage of total filesystem
+capacity and defaults to 5% independently on each host. Duet checks capacity
+before every wave, monitors materialized writes, and refreshes free space after
+output durability barriers and immediately before commit. A no-space or quota
+error during preparation aborts the current wave without changing synchronized
+targets. A concurrent writer can race the final check, and a later commit or
+state-save failure can leave a recovery journal and a partially applied wave.
 
 For modified regular files, Duet uses APFS clones on macOS or reflinks on Linux
 when supported, applies the delta to the private clone, and publishes it
 atomically. This can make physical staging proportional to changed blocks rather
-than full logical file size. Additions and clone-unavailable modifications still
-require materialized staging. Explicit staging controls require a peer that can
-enforce them; default settings retain legacy fallback for older peers.
-On macOS, cloned staging files are normalized before opening them for writing,
-so read-only source permissions do not prevent delta application. Normalization
-changes only the private clone; synchronized output receives its planned metadata.
+than full logical file size (nonempty modified files still require at least one
+free filesystem block above the reserve to start). Additions and
+clone-unavailable modifications still require materialized staging. On macOS,
+cloned staging files are normalized before opening them for writing; unsupported
+cloning or normalization failures fall back to a full copy once the unusable
+clone is discarded, while unexpected clone creation or cleanup errors fail the
+wave. `--dry-run` does not write into synchronized targets or create staging
+files, so it does not probe clone support and notes when the plan depends on
+cloning.
 
 An optional `[staging]` section in the profile can set the minimum free-space
 reserve for this profile. `reserve` accepts the same absolute sizes or
@@ -234,66 +331,52 @@ specified, the reserve is 5% of each staging filesystem's total capacity.
 
 ## Recovery
 
-For peers supporting staged apply, the first Ctrl+C before a wave's commit safely
-removes that wave's private staging and exits with code 6 without changing its
-targets. If an intermediate wave commit has started, Duet finishes and saves that
-checkpoint, then exits with code 6 before the next wave. An interrupt after the
-final commit fence is deferred through finalization and a successful completed
-sync exits normally. Press Ctrl+C a second time to force an immediate code-6 exit;
-this can leave recovery markers or staging behind.
+The first Ctrl+C before a wave's commit safely removes that wave's private
+staging and exits with code 6 without changing its targets. If an intermediate
+wave commit has started, Duet finishes and saves that checkpoint, then exits
+with code 6 before the next wave. An interrupt after the final commit fence is
+deferred through finalization and a successful completed sync exits normally.
+Press Ctrl+C a second time to force an immediate code-6 exit; this can leave a
+recovery journal or staging behind.
 
-If Duet stops after applying filesystem changes but before saving state, it
-leaves an apply recovery marker next to the affected state file and blocks the
-next sync. Run `duet recover <profile>` or `duet recover <statefile>` to inspect
-the local marker, including the side, phase, affected paths, staged temporary
-files, and committed operations. Run `duet recover --remote <profile>` to inspect
-the remote-side marker for a named profile. After you have inspected both sides
-and reconciled any partial changes, add `--clear` to remove the marker and allow
-syncs to resume. For a valid V2 or V3 `preparing` or `prepared` marker, `--clear`
-first identity-checks and removes only Duet-owned private staging;
-commit-or-later markers still require manual inspection. V3 markers keep the
-human-readable inventory and five fixed-size checksum-chained phase slots.
-Malformed, truncated, or checksum-invalid staged markers are not cleared and
-recovery advice never suggests removing them directly. Because V3 magic is
-deliberately V2-prefixed, an older binary blocks on it but cannot inspect or clear
-it; use a V3-aware binary after downgrading. Marker inventory is line-oriented,
-so unsupported or non-UTF-8 path names can fail closed and require manual
-recovery. Exact-marker removal uses quarantine and verification within the marker
-parent, which is assumed to be a trusted user-owned directory. Automatic abort
-and clear quarantine before phase classification or staging cleanup, preventing
-an active same-inode phase transition from being mistaken for an abandoned
-precommit attempt. Use `--yes` with `--clear` only for non-interactive cleanup
-after inspection.
+### Automatic recovery
 
-### Oversized recovery journals
+If a sync is interrupted, you do not normally need manual cleanup: **run
+`duet <profile>` again**.
 
-Recovery journals can exceed 16 MiB. Duet reads existing V1, V2, and V3 journals
-incrementally rather than loading their full text into memory. Journal size alone
-does not prevent inspection, phase updates, completion, or explicit clearing.
-Individual records are limited to 16 KiB. Known staged-inventory records remain
-validated; V3 additionally rejects unknown or incomplete records and invalid
-phase-slot checksums. V1 and V2 retain their legacy parsing behavior, including
-V1's unescaped path text and V2's tolerance of unknown append tails.
+- **Before files changed, or after both snapshots were saved:** Duet removes its
+  own temporary staging and recovery journal, prints a short notice, and
+  continues the sync normally.
+- **After files may have changed (or when snapshots are out of step or one side
+  is missing its snapshot):** Duet restores any temporary directory modes it set,
+  cleans up its verified `.duet-stage-*` and `.duet-prune-*` leftovers, and
+  compares both trees in full. Entries that match on both sides are adopted
+  without copying or prompting, and every real difference is presented as a
+  conflict so nothing is deleted or overwritten by guesswork. Under `-b`, Duet
+  stops and lists those conflicts. Restricted paths and `--exclude` are refused
+  until an unrestricted run completes recovery.
 
-`duet recover <profile>` and `duet recover --remote <profile>` scan the complete
-journal but display a bounded preview with counts from all records. A truncated
-preview is not a truncated journal: records beyond the preview are still
-validated. Inspect the full journal on its owning machine when reconciling paths
-not shown in the preview. Named local profiles normally keep it at
-`~/.config/duet/.<profile>.snp.duet-apply`; remote inspection reports the remote
-marker path. Processing retains the staged-file identity index needed for safe
-cleanup, so memory can still grow with the number of distinct staged entries,
-but not with the full history of staged-file and committed-operation text.
+### Inspecting or clearing manually
 
-If an older binary reports the former 16 MiB reader limit, update Duet on the
-machine that owns the journal. For `recover --remote`, the remote server must
-also support oversized journals. No journal-format conversion is needed.
+Use `duet recover` when you want to see what happened without syncing, or when
+automatic recovery cannot clean up on its own (for example, if a journal is
+damaged, came from an older release, or the sync root's filesystem now has a
+different device number):
 
-Preserve both trees, snapshots, and markers before making recovery changes.
-The journal's size does not establish which operations completed or whether
-either side saved its snapshot. Inspect both sides and reconcile partial
-changes before using `--clear`; oversized-journal support does not make this
-automatic reconciliation. Do not truncate or delete a journal to bypass an
-error, and do not blindly regenerate snapshots: doing so can hide changes that
-have not reached the other side. Avoid sharing journal paths or file names
-publicly if they contain private data.
+- `duet recover <profile>` (or `<statefile>`) summarizes in a few lines whether
+  files may have changed, how far the sync got, and what to do next.
+- `duet recover --remote <profile>` reports the same for the remote side.
+- `duet recover --clear <profile>` (with optional `--yes`) cleans up verified
+  leftovers on that side, marks the snapshot for full-scope reconciliation on
+  the next sync if files may have changed, and moves any damaged, legacy, or
+  unusable journal aside to a `.duet-damaged-*` file next to the state file.
+  Deleting a recovery journal by hand is never necessary.
+
+Recovery journals use the V4 format (`duet-journal-v4`, stored next to the state
+file as `.<state>.duet-apply`). Paths are JSON-quoted so newlines and special
+characters are safe, every planned and completed change is recorded without a
+path-count cap, and BLAKE2b digests chain across the header, five in-place phase
+slots, and every appended record. Journals of any size are streamed in bounded
+pieces (individual lines up to 64 KiB), and journal removal moves the exact file
+to a discoverable quarantine name (`.duet-q-<state>-<nonce>`) before cleanup
+and unlink.

@@ -4,7 +4,8 @@ Duet is a Rust command-line synchronizer for two directory trees. It keeps a
 serialized snapshot of the last known shared state, scans both sides for changes
 since that state, turns those changes into per-path actions, optionally resolves
 conflicts, transfers only the data needed for selected actions, applies the
-changes on both sides, and finally writes updated snapshots.
+changes through a bilateral staged wave engine, and finally writes paired
+snapshots.
 
 The binary is implemented as a single crate. There is no library target; module
 boundaries are internal to the CLI.
@@ -19,33 +20,31 @@ in `src/orchestrator.rs`.
 CLI arguments
     |
     v
-load profile and normalize optional restricted path
+load profile, open retained roots, acquire per-profile state locks
     |
     v
-start local scan/state load and remote scan/state load
+inspect mountpoints, snapshot headers, and recovery journals; auto-recover if needed
     |
     v
-merge local and remote changes into per-path actions
+start local scan/state load and remote scan/state load (with inbound validation)
     |
     v
-resolve conflicts, dry-run, or abort
+merge local and remote changes into per-path actions (or reconcile full trees)
     |
     v
-preflight local and remote apply targets
+resolve conflicts, filter conflict dependencies, check bulk-deletion guard, dry-run, or abort
     |
     v
-exchange signatures and content/delta detail frames
+preflight local and remote apply targets and partition into staging waves
     |
     v
-apply changes locally and remotely
-    |
-    v
-atomically save updated local and remote snapshots
+for each wave: exchange signatures & details -> stage -> validate -> commit -> save paired snapshots -> finish journals
 ```
 
 The local process launches a second `duet --server` process for the other side.
 That server can run either as a local child process or over SSH. The two
-processes communicate over stdin/stdout using `essrpc` with bincode transport.
+processes communicate over stdin/stdout using Duet's length-delimited bincode-2
+transport (Protocol V5).
 
 ## Entry Points
 
@@ -56,21 +55,26 @@ User-facing commands:
 
 - `duet <profile> [path]`: synchronize a named profile, optionally restricted to
   a path under the local base.
-- `duet --profile-file <file> [path]`: synchronize a profile file and keep state
-  next to that file.
-- `duet --dry-run <profile> [path]`: scan both sides, report actions and apply
-  blockers, and exit without applying filesystem changes or saving state.
-- `duet recover <profile-or-statefile>`: print any unfinished local
-  apply-attempt marker and optionally clear it after manual inspection.
-- `duet recover --remote <profile>`: inspect or clear a remote-side marker using
-  the profile's remote endpoint and selected remote state id.
+- `duet --profile-file <file> [path]`: synchronize a profile file with a local
+  remote and keep state next to that file (SSH remotes are rejected because the
+  derived remote state directory is local to the client).
+- `duet --dry-run <profile> [path]`: scan both sides, report actions, apply
+  blockers (listing each prunable directory as one blocker without enumerating
+  its contents), and the staging wave/capacity plan without writing to
+  synchronized targets, probing clones, or saving state (state locks and server
+  logs are still opened in the state directory).
+- `duet recover <profile-or-statefile>`: summarize whether a local sync was
+  interrupted and what to do next; `--clear` cleans up and flags reconciliation
+  when needed (or moves damaged/unusable journals aside).
+- `duet recover --remote <profile>`: inspect or clear remote-side recovery state
+  using the profile's remote endpoint and selected remote state id.
 - `duet --server`: run the RPC server used by another Duet process.
 - `duet --version`, `--license`, `--help`: informational commands.
 
 Hidden maintenance commands:
 
-- `_snapshot <profile> [statefile]`: scan the local side and save a snapshot.
-- `_inspect <statefile>`: print entries from a snapshot.
+- `_snapshot <profile> [statefile]`: scan the local side and save a V3 snapshot.
+- `_inspect <statefile>`: print the header (if V3) and entries from a snapshot.
 - `_changes <profile> [statefile]`: print local changes against a snapshot.
 - `_info <profile>`: print the profile file location.
 - `_walk <path>`: print paths discovered by the scanner.
@@ -85,22 +89,32 @@ Profiles are parsed by `src/profile.rs`. A profile contains:
 
 - local base path
 - remote endpoint
-- include/exclude location rules
+- relative include/exclude location rules (absolute paths and `..` are rejected)
 - optional ignore glob patterns under `[ignore]`
 - optional disposable prune glob patterns under `[prune]`
+- optional required relative paths under `[mountpoint]`
 - an optional profile-specific minimum free-space reserve under `[staging]`
+
+Outside `[ignore]` and `[prune]`, lines starting with `#` are comments; inside
+`[ignore]` and `[prune]`, `#` starts an ordinary glob pattern (such as `#*#`).
 
 Duet supports two profile sources:
 
 - named profiles from `~/.config/duet/<name>.prf`
-- explicit profile files passed with `--profile-file <file>`
+- explicit profile files passed with `--profile-file <file>` (local remotes only;
+  SSH remotes are rejected)
 
 Named profile state lives under `~/.config/duet`:
 
 - local snapshot: `~/.config/duet/<profile>.snp`
+- local state lock: `~/.config/duet/.<profile>.snp.duet-lock`
+- local recovery journal: `~/.config/duet/.<profile>.snp.duet-apply`
 - remote snapshot directory: `~/.config/duet/remotes/`
 - remote snapshot file: `~/.config/duet/remotes/<local-id>`
-- default server log: `~/.config/duet/remote.log`
+- client id fallback: `~/.config/duet/client-id` (published under
+  `.client-id.lock` via atomic hard link, or locked rename where hard links are
+  unsupported)
+- default server log: `~/.config/duet/remote.log` (created with mode `0600`)
 
 Profile-file state lives next to the profile file:
 
@@ -108,15 +122,35 @@ Profile-file state lives next to the profile file:
 - remote snapshot directory: same path with extension `.remotes`
 - server log: same path with extension `.remote.log`
 
-`orchestrator::local_id()` derives the remote snapshot key from the machine id
-and profile identity. This lets the remote side keep separate remembered states
-for different clients and profiles.
+`orchestrator::local_ids()` derives the remote snapshot key from the machine id
+(or persisted client id) and profile identity. This lets the remote side keep
+separate remembered states for different clients and profiles.
 
-All snapshot writes use centralized atomic helpers in `state.rs`. Current V2
-snapshots have a magic/version envelope. The decoder also accepts the exact
-headerless V1 field order used by older releases. Strong-digest peers write V2;
-when either peer lacks strong-digest support, both sides deliberately use the
-legacy RPC methods and write headerless V1 snapshots.
+Before reading or mutating a state file, each side acquires a non-blocking
+exclusive `flock` via `session::StateLock` on `.<state>.duet-lock`. Lock
+contention fails immediately; filesystems that do not support `flock` emit a
+warning and continue, while transient lock errors such as `ENOLCK` fail closed.
+Lock files are left in place so concurrent waiters always lock the same inode.
+
+All snapshot writes use centralized atomic helpers in `src/state.rs`. Current
+**V3** snapshots begin with the 8-byte magic `DUETSNP\0`, version byte `3`, and
+a bincode-encoded `SnapshotHeader`:
+
+- `pair_id`: 32-hex-character random id shared by both replicas (empty with
+  `generation == 0` until the first paired save)
+- `generation`: monotonically increasing committed-save counter (`u64`, starting
+  at `1` once paired; `0` before the first paired save)
+- `canonical_root`: optional resolved sync root path the snapshot describes
+- `saved_at`: scan-start timestamp in Unix seconds (used for racy-clean checks)
+- `pending_checkpoint`: optional attempt id of an interrupted sync
+- `reconcile_required`: whether both sides must be compared in full before
+  trusting the snapshot again
+
+The decoder also reads headerless V1 snapshots and V2 (`DUETSNP\0` + `2`)
+snapshots from older releases; the next sync that saves state rewrites them as
+V3. No-op saves can refresh one or both sides; `preflight_state_save()` runs for
+each side that will be saved before either side writes. No-op identity-refresh
+saves persist verified file identities without incrementing `generation`.
 
 Remote endpoints are parsed by `remote::parse_remote()` and support two forms:
 
@@ -136,60 +170,130 @@ src/cli.rs
   pico_args parsing, SyncOptions, and Command enum.
 
 src/commands.rs
-  Help/version/license output and hidden maintenance commands.
+  Help/version/license output, local recovery inspection/clearing, and hidden
+  maintenance commands.
 
 src/orchestrator.rs
-  Main sync coordinator: profile loading, SSH/session setup, remote server
-  launch, capability negotiation, change/action flow, conflict resolution,
-  streamed or non-streamed transfer/apply, and state saves.
+  Main sync coordinator: profile loading, session checks, auto-recovery and
+  reconciliation, SSH/local server launch, change/action flow, conflict
+  resolution, bilateral staged wave execution, and paired state saves.
 
 src/profile.rs
-  Profile sources, profile parser, named/profile-file state locations,
-  remote state directory, and server log location.
+  Profile sources, profile parser ([ignore], [prune], [mountpoint], [staging]),
+  locked atomic client-id creation, and state/log paths.
 
 src/remote.rs
-  Remote endpoint parsing, local/SSH server launch, and RPC client transport
-  construction.
+  Remote endpoint parsing, local/SSH server launch, process-group cleanup, and
+  Protocol V5 client construction.
+
+src/transport.rs
+  Protocol V5 wire framing: DUETRPC\0 + version 5 handshake, startup timeout
+  and stray-output quoting, length-delimited frames, and bounded bincode-2
+  encode/decode.
 
 src/rpc.rs
-  essrpc wire protocol, server implementation, protocol version,
-  capabilities, remote state handling, and streamed detail/apply state.
+  Protocol V5 request/response definitions (rpc_methods! macro), DuetServer
+  implementation, single-stream detail/apply state, and active-staged lock
+  protection.
+
+src/session.rs
+  StateLock (flock), canonical root opening, mountpoint checks, StateSession,
+  PairGeneration agreement, root-change guard, and unattended bulk-delete guard.
+
+src/root.rs
+  SyncRoot retained directory handle, Stat wrapper, root-anchored one-component
+  traversal (O_DIRECTORY | O_NOFOLLOW with platform-specific access flags for
+  directories; O_NOFOLLOW | O_NONBLOCK for regular files), and verify_in_place()
+  checks on both configured and canonical root paths.
+
+src/inbound.rs
+  Client-side validation of server-reported changes and migration entries
+  against the profile's ScanFilter (scope, locations, ignore) and digests.
 
 src/state.rs
-  Snapshot load/save helpers, scan collection, old/current comparison, and
-  dual content-hash computation for changed regular files.
+  V1/V2/V3 snapshot load/save helpers, SnapshotHeader, scan collection,
+  sub-second identity comparison, racy-clean rehashing, and bounded parallel
+  content hashing.
+
+src/journal.rs
+  Recovery Journal V4 (duet-journal-v4): JSON-quoted paths, BLAKE2b-chained
+  header, 5 in-place phase slots, and appended records, streaming bounded-line
+  reader, quarantine (.duet-q-*), and damaged-journal set-aside (.duet-damaged-*).
+
+src/recovery.rs
+  Bilateral recovery planning (Nothing/CleanUp/FinishCleanUp/Reconcile),
+  automatic settlement, manual clear/status formatting, temporary directory
+  mode restoration, and verified stage/prune cleanup.
+
+src/limits.rs
+  Shared RLIMIT_NOFILE descriptor budget governing concurrency across scanning,
+  hashing, output batching, and commit validation.
 
 src/scan/mod.rs
-  Async filesystem scanner and DirEntryWithMeta snapshot record.
+  Root-anchored async filesystem scanner, ScanScope, ScanFilter, internal
+  artifact filtering, and DirEntryWithMeta snapshot record.
 
 src/scan/location.rs
-  Include/exclude location rules.
+  Include/exclude location rules and canonicalization.
 
 src/scan/change.rs
   Change model and old-vs-current diff iterator.
 
 src/actions.rs
-  Per-path action model, conflict/identical classification, display helpers,
+  Per-path action model, conflict/identical classification, size formatting,
   and local/remote action reversal.
 
 src/resolution.rs
-  Conflict display, prompts, and interactive resolution UI.
+  Conflict display, prompts, ancestor restoration on conflict resolution,
+  libc::poll readiness checks, and interactive TUI (including size sorting).
 
-src/sync.rs
-  Apply preflight, signature collection, detailed content/delta creation,
-  streaming detail producer/applier, and filesystem mutation.
+src/sync/
+  Staged synchronization engine, split into focused submodules:
+    mod.rs         - crate-internal and public re-exports
+    plan.rs        - wave partitioning, splittable directory waves, hard-link
+                     and staging budgets
+    capacity.rs    - fstatvfs reserve computation, clone probing, credit tracking
+    preflight.rs   - non-mutating destination and state-save preflight checks
+    removal.rs     - directory-removal blocker inspection and authorized pruning
+    stream.rs      - signature generation, DetailProducer, DetailFrame/FileByteChunk
+    apply.rs       - DetailApplier streaming preparation state machine
+    output.rs      - TempOutput batching, parallel fsync gate, publication
+    cow.rs         - APFS fclonefileat (with ACL/xattr normalization & fallback)
+                     and Linux FICLONE copy-on-write cloning
+    staging.rs     - lazy side-local .duet-stage-* directory management
+    commit.rs      - PreparedApply validation, forward/reverse commit passes,
+                     reconstructed manifest merging, and commit/marker profiling
+    directory.rs   - descriptor-relative directory ops, identity checks, and
+                     WritableDirGuard
+    durability.rs  - MutationDurabilityLedger, parent syncs, dir-mode journaling
+    metadata.rs    - Unix permission/mtime updates and hard-link detection
+    verify.rs      - target/output BLAKE2b verification and FileFingerprint receipts
+    change.rs      - action-to-change helpers
+    validate.rs    - path, manifest, change, and action structural validation
+    tuning.rs      - SyncTuning negotiation and adaptive u64::isqrt windows
+    testing.rs     - shared unit-test fixtures
 
 src/rustsync.rs
-  Embedded rsync-like signature, delta, and restore implementation.
+  Embedded rsync-like rolling Adler-32 + BLAKE2b signature and buffered
+  streaming comparison with equal-offset repeat-block preference (plus
+  test-only compare/restore_seek helpers).
 
-src/io_wrappers.rs
-  AsyncRead/AsyncWrite adapters for local and SSH child process pipes.
+src/performance.rs
+  Phase timings, staging capacity counters, and human/JSON performance reports.
+
+src/progress.rs
+  Terminal progress bars for scanning, hashing, transfer, and commit phases.
+
+src/sync_error.rs
+  Structured sync errors, OS error classification, and terminal control-char
+  escaping.
 
 src/utils.rs
-  Sorted iterator merge helper used by change and action construction.
+  Sorted iterator merge helper, flock wrapper, and hex encoding.
 
 build.rs
-  Generates build metadata consumed by --version and RPC server_info.
+  Generates build metadata (with conditional VCS/Cargo.lock rerun triggers)
+  consumed by --version and ServerInfo.
 ```
 
 ## Data Model
@@ -198,10 +302,13 @@ build.rs
 to the synchronization base plus metadata needed to detect and reproduce state:
 
 - size
-- modification time
+- modification time (whole-second `mtime` synchronized across replicas, plus
+  `mtime_nsec` nanoseconds for local change detection)
+- status change time (`ctime` seconds and `ctime_nsec` nanoseconds for local
+  change detection)
 - inode
 - mode
-- symlink target
+- symlink target (compared as raw path bytes, preserving trailing `/` and `.`)
 - directory flag
 - legacy Adler-32 checksum and optional BLAKE2b-256 content digest for regular files
 
@@ -228,17 +335,30 @@ The `Local` and `Remote` names describe where an action is applied, not where th
 change originated. This is why `actions::reverse()` is sent to the server: what
 is local from one process's point of view is remote from the other.
 
-## Scanning
+## Scanning And Root Anchoring
+
+Each side opens its synchronization root once at session start via
+`session::open_root()`, producing a `root::SyncRoot` that retains an open
+directory handle alongside both the configured path (which may traverse
+symlinks) and the canonical resolved path. All scanning, hashing, preflight,
+staging, commit, and pruning operations walk relative to this retained root one
+component at a time without following symlinks (using `O_DIRECTORY | O_NOFOLLOW`
+with platform-specific access flags for directories, and `O_NOFOLLOW |
+O_NONBLOCK` for regular files), so a symlink swapped in for a directory can
+never redirect Duet outside the root. `verify_in_place()` checks that both the
+configured path and canonical path still resolve to the retained root before
+commit and immediately before every snapshot save.
 
 Scanning is asynchronous and implemented in `src/scan/mod.rs`.
 
 `scan::scan_scope()` receives:
 
-- synchronization base path
+- retained `SyncRoot` (whose target device defines the scan filesystem)
 - a serializable `ScanScope` containing the restricted path and compacted hard
   subtree exclusions
 - include/exclude locations
-- ignore globs
+- ignore globs (compiled with `(?s)` so `*` matches filenames containing line
+  breaks)
 - a Tokio `mpsc::Sender` for discovered entries
 
 Location rules are canonicalized before local scanning and the remote scan RPC.
@@ -248,60 +368,105 @@ bare root path equivalent without changing the serialized `Location` shape.
 
 The scanner:
 
-1. Prefixes canonical, sorted, unique location rules with the absolute base path.
-2. Converts ignore globs to regexes.
-3. Walks the base directory while honoring include/exclude rules.
-4. Rejects hard-excluded entries before metadata or directory reads, preventing
+1. Prefixes canonical, sorted, unique location rules with the root path.
+2. Walks directories relative to `SyncRoot` while honoring include/exclude rules
+   and `ScanScope`.
+3. Rejects hard-excluded entries before metadata or directory reads, preventing
    profile descendant includes from re-entering them.
-5. Skips ignored entries, special files, and filesystem boundary crossings.
-6. Reads symlink targets as metadata instead of following symlinks.
-7. Sends reported entries through the channel as `DirEntryWithMeta`.
+4. Skips ignored entries and Duet's own internal artifacts (`.duet-stage-*`,
+   `.duet-prune-*`), while failing fast on non-UTF-8 file names or symlink
+   targets, unsupported special files, and filesystem boundary crossings inside
+   the selected scope.
+5. Reads symlink targets as metadata instead of following symlinks.
+6. Sends reported entries through the channel as `DirEntryWithMeta`.
 
-`state::scan_entries()` directly owns and polls the scanner future while receiving
-entries from the channel. Cancellation drops the scan instead of detaching it;
-failures discard partial entries, and successful results are sorted by path.
+`state::collect_scan()` (called via `state::scan_scope_entries()` during normal
+syncs and `state::scan_entries()` for unrestricted commands) directly owns and
+polls the scanner future while receiving entries from the channel. Cancellation
+drops the scan instead of detaching it; failures discard partial entries, and
+successful results are sorted by path.
 
 Restricted synchronization is handled at scan time. A path is scanned only when
 it is under the restriction or is an ancestor of the restriction, allowing Duet to
 avoid walking unrelated parts of large trees.
 
-## Change Detection
+## Change Detection And Inbound Validation
 
 `state::old_and_changes()` runs two operations concurrently:
 
-- scans the current restricted tree
+- scans the current restricted tree (recording `scan_started` before scanning)
 - loads the saved snapshot, if one exists
 
 State loading uses `try_exists()` and path-aware read/decode errors so permission
-failures are not mistaken for missing state.
+failures are not mistaken for missing state. Entries that a profile now excludes
+are dropped from each side's baseline without deleting files, adjusting tracked
+counts and marking the snapshot for saving (`needs_save`); legacy internal
+`.duet-stage-*`/`.duet-prune-*` entries are also dropped from the in-memory
+baseline without deleting files (though dropping them does not independently set
+`needs_save`). Temporary CLI `--exclude` paths remain in the baseline.
 
-After both inputs are available, `old_and_changes()` filters both old and current
-entries through the same scope and calls `scan::changes()`. Excluded baseline
-entries remain in the full snapshot and scope replacement used by strong-digest
-migration replaces only selected entries. The merge of old and current sorted
-entries is:
+Change detection compares old and current sorted entries within the selected
+scope:
 
 - old only -> removed
 - current only -> added
-- both paths present but metadata differs -> modified
+- both paths present with differing synced metadata or unverified content ->
+  rehashed/checked and reported as modified if contents or synced metadata differ
 - both paths equivalent -> no change
 
-For added and modified regular files, `old_and_changes()` computes legacy
-Adler-32 and BLAKE2b-256 in one streaming pass. Metadata/inode identity remains
-the cheap scan comparison; cross-side content equality and strong apply
-verification use BLAKE2b-256. Adler is trusted only in negotiated legacy mode.
-Hashing uses ordered buffered futures with at most eight files active, so errors
-and resulting changes retain path order.
+To catch same-second, same-size in-place edits without rehashing unchanged trees
+on every run, Duet tracks `mtime_nsec`, `ctime`, and `ctime_nsec` alongside the
+effective racy-clean cutoff (the earlier of `SnapshotHeader::saved_at` and the
+snapshot file's `mtime`):
 
-When a requested scope contains legacy or hybrid entries without digests, both
-strong-capable peers hash their complete current manifests in that scope once.
-The old metadata change streams preserve which side changed, while actions are
-built from the current strong entries. Divergent content with no metadata change
-becomes a synthetic conflict. The in-memory baseline is replaced only for the
-requested scope before apply; abort and dry-run do not save it, and a successful
-run writes V2 while preserving out-of-scope hybrid entries.
+- Entries with unknown sub-second identity (loaded from V1/V2 snapshots, newly
+  published files, or files modified after `scan_started` whose precise identity
+  was cleared before saving) are rehashed on the next scan.
+- Entries whose `mtime` or `ctime` is at or after the effective cutoff second
+  (the racy-clean window) are rehashed; if a restricted sync carries forward
+  unverified racy entries into a newer snapshot, their precise identity is
+  cleared first so a later full scan still verifies them.
+- Host-only metadata changes (such as a reverted `chmod` or a new hard link)
+  trigger a rehash; if contents and synced metadata match, the file is not
+  reported as modified, and the refreshed identity is persisted on no-op syncs
+  without incrementing `generation`.
 
-## Conflict Resolution
+For added, modified, and rehashed regular files, `state.rs` computes Adler-32
+and BLAKE2b-256 in one streaming pass via root-anchored `O_NOFOLLOW | O_NONBLOCK`
+handles, verifying identity stability across the read. Cross-side content
+equality and apply verification always use BLAKE2b-256.
+
+When a requested scope contains V1 entries without BLAKE2b digests, each side
+independently determines whether it must hash all current entries in that scope
+(a peer whose snapshot already holds verified strong digests can reuse them),
+while initial change comparison against a V1 baseline falls back to the legacy
+metadata and Adler-32 fields. The client then fetches the remote scanned
+manifest via `prepare_migration()` and updates baselines via
+`set_migration_baseline()`. Hidden divergent edits with no visible metadata
+change become synthetic conflicts rather than silent overwrites or deletions.
+Multi-wave upgrades remain resumable if interrupted between waves, and empty
+migrations persist the upgraded V3 snapshots.
+
+Before merging remote changes or migration entries, the client validates every
+remote path through `inbound::validate_changes()` /
+`inbound::validate_entries()` using the profile's `ScanFilter`, and requires
+BLAKE2b digests on current regular files (`Added`, `Modified` new entries, and
+migration entries; `Removed` and old entries may lack digests during migration).
+A faulty or compromised server cannot direct the client to read or write outside
+the requested scope, location rules, or ignore patterns.
+
+## Session Checks And Conflict Resolution
+
+Before scanning, both sides run `session::StateSession::open()`:
+
+1. Verify every path listed under `[mountpoint]` exists relative to `SyncRoot`.
+2. Read the snapshot preamble (`load_summary`) and inspect any recovery journals
+   (`recovery::inspect`).
+3. Verify `PairGeneration::agree()` (refusing snapshots saved by two different
+   replica pairs) and check `canonical_root` (refusing moved roots unless
+   `--allow-root-change` is set).
+4. Plan and execute automatic recovery if journals are present or snapshots are
+   out of step (`recovery::plan()`).
 
 After local and remote changes are available, `orchestrator::sync()` merges them
 with `utils::match_sorted()` and `Action::create()`.
@@ -310,318 +475,292 @@ Conflict handling depends on flags:
 
 - `--batch`: print actions and abort if conflicts exist.
 - `--force`: in batch mode, apply non-conflicting actions and skip unresolved
-  conflicts.
-- `--interactive`: use a paged terminal UI for conflict navigation and
-  resolution.
+  conflicts (cannot bypass unresolved conflicts during V1 migration or
+  reconciliation).
+- `--interactive`: paged terminal UI (`Shift+Up`/`Shift+Down` paging, `s` to
+  toggle filename vs. largest-first size order), using `libc::poll` (with a
+  macOS `select` fallback) so high file descriptors work reliably.
 - default mode: ask about conflicts sequentially, then confirm before applying.
 - `--yes`: proceed automatically only when there are no unresolved conflicts.
 - `--dry-run`: print actions, run non-mutating local/remote preflight checks,
-  and exit without applying changes or saving state.
+  blocker/pruning reports, and wave/capacity planning, and exit without writing
+  to synchronized targets, probing clones, or saving state.
 
-Resolution converts a `Conflict` into a directed action:
+After resolution and unresolved-conflict dependency filtering, for unattended
+runs (`-b`, or `-y` with zero unresolved conflicts),
+`session::PlannedDeletions::count()` and `bulk_deletion()` block plans that
+would delete every tracked entry in scope (including directory-only trees) or at
+least 10 files representing 50% or more of tracked files on either side, unless
+`--allow-bulk-delete` is passed (`--dry-run` prints a note instead when run
+under those unattended conditions).
 
-- update local side -> apply the remote state locally
-- update remote side -> apply the local state remotely
+When resolving a conflict keeps a child entry whose ancestor directory was
+removed or replaced with a file or symlink on the other side, `resolution.rs`
+automatically restores the required ancestor directories (excluding resolved
+children beneath unresolved directory conflicts). If restoring an ancestor
+discards a replacement file or symlink, Duet reports this and requires explicit
+confirmation for both `y` and `f`.
 
-Unresolved conflicts are filtered out before the transfer/apply phase when
-`--force` is used.
+## RPC Boundary (Protocol V5)
 
-## RPC Boundary
+`src/transport.rs` and `src/rpc.rs` implement Duet's Protocol V5 over
+stdin/stdout, replacing the former `essrpc` layer and capability negotiation.
+Both sides must speak `PROTOCOL_VERSION = 5`.
 
-The RPC API is declared in `src/rpc.rs` as the `DuetServer` trait using
-`essrpc`. The trait is append-only. Existing methods use explicit
-`LegacyEntry`/`LegacyChange`/`LegacyAction` mirror types so their V1 encodings do
-not change as internal types evolve. V2 variants of every method carrying
-changes or actions are appended and selected by the
-`content-digest-blake2b256-v1` capability.
+Transport guarantees (`src/transport.rs`):
 
-Core RPC methods:
+- **Handshake:** both sides exchange the 12-byte preamble `DUETRPC\0` +
+  little-endian `u32` version `5`. The client enforces a startup timeout
+  (default 30 seconds, overridable via `DUET_STARTUP_TIMEOUT_MS`). Stray output
+  from remote shell startup files (such as `.bashrc`) fails immediately and
+  quotes up to 256 bytes of the unexpected text.
+- **Bounded framing:** messages are split into length-delimited frames up to
+  128 MiB (`MAX_FRAME_BYTES`), reassembled up to 1 GiB (`MAX_MESSAGE_BYTES`),
+  and decoded with a bincode-2 limit of 8 GiB (`DECODE_LIMIT_BYTES`) to account
+  for varint expansion. Any mid-message I/O failure or cancellation marks the
+  transport permanently broken.
 
-- `set_base(base)`: configure the server's synchronization root.
-- `server_info()`: return protocol version, Duet version, and capabilities.
-- `set_remote_state_dir(path)`: override the server's remote state directory for
-  profile-file syncs.
-- `changes(path, locations, ignore, remote_id)`: scan server side and return
-  changes against the remembered remote snapshot.
-- `set_actions(actions)`: store the server-side action plan.
-- `get_signatures()`: return signatures for files that will be patched on this
-  side.
-- `get_detailed_changes(signatures)`: return non-streamed file contents or
-  rsync-like deltas needed by the other side.
-- `apply_detailed_changes(details)`: mutate the server filesystem using the
-  non-streamed detail vector and update the server snapshot in memory.
-- `save_state()`: atomically persist the server snapshot.
-- `prepare_apply_attempt()`: create the remote recovery marker before apply.
-- `prepare_apply_attempt_with_id(attempt_id)`: create a remote recovery marker
-  with a client-provided correlation id.
-- `negotiate_sync_tuning(request)`: agree on streamed detail chunking and
-  signature-window tuning.
-- `stream_performance()`: return server-side streamed transfer/apply counters
-  for performance profiling.
-- `select_remote_state_id(stable_id, legacy_id)`: choose the stable remote state
-  id for new state, or an existing legacy id when a legacy state file is already
-  present.
+RPC methods are declared once via the `rpc_methods!` macro in `src/rpc.rs`:
 
-Streaming RPC methods:
+- **Setup & session:** `set_base`, `set_remote_state_dir`, `server_info`,
+  `select_remote_state_id`, `set_prune_patterns`, `begin_state_session`,
+  `settle_interrupted`
+- **Scanning & V1 migration:** `scan_changes`, `prepare_migration`,
+  `set_migration_baseline`
+- **Tuning, preflight & planning:** `negotiate_sync_tuning`,
+  `set_state_generation`, `preflight_state_save`, `save_unchanged_state`,
+  `set_apply_options`, `removal_blocker_report`, `preflight_apply`,
+  `set_staging_policy`, `staging_filesystem_info`, `hard_linked_files`
+- **Staged wave transfer & commit:** `set_actions`, `get_signatures`,
+  `begin_detail_stream`, `next_detail_chunks`, `end_detail_stream`,
+  `begin_staged_apply`, `apply_detail_chunks`, `apply_file_byte_chunk`,
+  `finish_staged_prepare`, `abort_staged_apply`, `validate_staged_apply`,
+  `commit_staged_apply`, `save_staged_state`, `complete_staged_apply`
+- **Telemetry & recovery:** `stream_performance`, `recovery_status`,
+  `clear_interrupted`
 
-- `begin_detail_stream(signatures, max_chunk_bytes)`
-- `next_detail_chunk(stream_id)`
-- `end_detail_stream(stream_id)`
-- `begin_apply_stream()`
-- `apply_detail_chunk(stream_id, frame)`
-- `finish_apply_stream(stream_id)`
-- `next_detail_chunks(stream_id, max_frames, max_payload_bytes)`
-- `apply_detail_chunks(stream_id, frames)`
-- `apply_file_byte_chunk(stream_id, chunk)`
+The server allows at most one active detail stream and one active staged apply
+at a time, and rejects `set_base`, `set_remote_state_dir`,
+`begin_state_session`, and `scan_changes` while a staged apply attempt is active
+so its context and `StateLock` can never be replaced mid-attempt.
 
-`ServerInfo` currently advertises protocol version `2` and capabilities for
-profile-file remote state directories, streamed details, batched streamed detail
-frames, apply-attempt preparation and ids, creatable added parents, sync tuning,
-stream performance, file byte chunks, remote state id selection, and
-BLAKE2b-256 content digests.
-`orchestrator::show_debug_info()` prints client, server, and agreed capabilities
-when `--debug-info` is used.
+`ServerInfo` carries `duet_version`, and `--debug-info` prints client/server
+versions, protocol version `5`, and the negotiated `SyncTuning`.
 
 `rpc::server()` uses `DUET_SERVER_LOG` (`rpc::SERVER_LOG_ENV`) when provided or
-falls back to `~/.config/duet/remote.log`, initializes logging, and serves
-`DuetServerSyncRPCServer` over bincode stdin/stdout transport.
+falls back to `~/.config/duet/remote.log` (created with mode `0600`), and serves
+requests over stdin/stdout until the client disconnects.
 
-## Transfer And Apply
+## Transfer, Staging, And Apply
 
-The content exchange and filesystem mutation code is implemented by
-`src/sync.rs`.
+The synchronization engine lives under `src/sync/`. Every sync runs through the
+bilateral staged wave engine; there are no legacy non-staged apply paths.
 
-For modified regular files, the destination side first creates signatures of its
-old file content with `get_signatures()`. The source side receives those
-signatures and either sends full contents or an rsync-like delta:
+### Signatures and deltas
 
-- added files are sent as full contents
-- file-to-file modifications are sent as a delta when content changed
-- metadata-only changes require no content detail
+For modified regular files, the destination computes adaptive-window signatures
+with `get_signatures_with_config()` (window size `size.isqrt()` clamped to
+negotiated `signature_window_min..=signature_window_max`, default 1 KiB–64 KiB).
+`src/rustsync.rs` implements:
 
-`src/rustsync.rs` provides the rsync-like algorithm:
+- `signature()`: rolling Adler-32 + BLAKE2b block index
+- `compare_stream()`: buffered source reads (`BufReader`), empty-file/EOF
+  handling, and equal-offset preference for repeated blocks so COW clones
+  continue sharing identical regions (`compare()` and `restore_seek()` are
+  retained as `#[cfg(test)]` helpers; production delta reconstruction lives in
+  `sync/apply.rs`)
 
-- `signature()` builds a block index using rolling Adler-32 and Blake2b hashes.
-- `compare()` and `compare_stream()` compare new file content with an old-file
-  signature and emit a delta.
-- `restore_seek()` reconstructs the new file from the old file plus delta.
+`DetailProducer` reads ordinary file frames directly in `sync/stream.rs`, and
+spawns a cancellable, joinable background thread for delta (`compare_stream`)
+production. For local-to-remote uploads, `FileBytes` payloads of at least 8 MiB
+route through `apply_file_byte_chunk()`, while smaller payloads stay in normal
+`apply_detail_chunks()` batches.
 
-Duet has two detail/apply paths:
+### Wave planning and splittable directories
 
-- streamed path: `DetailProducer` emits `DetailFrame` values containing file or
-  diff payload chunks. For staged peers, `DetailApplier` prepares private output
-  without target mutation; legacy peers retain incremental apply behavior.
-- non-streamed fallback: `get_detailed_changes()` returns a vector of
-  `ChangeDetails`, and `apply_detailed_changes()` applies that vector.
+`sync/plan.rs` partitions eligible actions into deterministic, path-sorted
+bilateral waves bounded independently by each host's staging budget:
 
-The staged streamed path is preferred when both sides advertise batched
-streaming, `staged-apply-v1`, `staging-capacity-v1`, and
-`staging-reserve-enforcement-v1`, and `sync::can_stream_details()` says the
-selected actions are supported. Multiple waves additionally require
-`checkpointed-staging-v1`. The orchestrator interleaves the two directions:
-it reads remote detail batches and feeds the local preparer, then produces local
-detail batches and sends them to the remote preparer. Older peers and unsupported
-plans retain the legacy immediate-apply path.
+- **Splittable directory additions:** newly added directories (and directories
+  replacing a file or symlink) may span multiple waves when their contents
+  exceed `--staging-limit`. Intermediate waves create the directory with a
+  private owner-only mode (`0700`, or `01700` when the final target mode is
+  `0700` so an interrupted wave still triggers final mode and mtime restoration
+  on resume without changing the snapshot format). Existing directories update
+  mode after their contents.
+- **Atomic dependency groups:** removed directories, directories replaced with a
+  file or symlink, and new read-only directories with bidirectional contents
+  stay together with their tracked descendants in a single wave.
+- **Hard-link alias isolation:** before planning, both sides inspect file
+  metadata targets (`hard_linked_files`) to find files with `nlink > 1`. Each
+  hard-linked target is staged as a private replacement copy and budgeted in the
+  wave's byte and inode limits; if an unplanned hard link appears later, apply
+  refuses it cleanly and asks to rerun.
+- **Free-space admission:** each host computes `usable = available - reserve`
+  from `fstatvfs` (default reserve 5%). In `StagingBudget::fits`, zero-byte
+  outputs always fit, while nonempty writes (including COW-backed modifications)
+  require `usable >= block_size` before starting. `--dry-run` skips
+  `probe_cow_clone` so it never writes into synchronized targets or staging.
 
-When both sides advertise file-byte chunks, local-to-remote streamed apply routes
-large `FileBytes` payloads through `apply_file_byte_chunk()`. Smaller file-byte
-frames stay in normal `apply_detail_chunks()` batches so SSH transfers with many
-small or medium files do not degrade into one apply RPC per file. The current
-cutoff is 8 MiB per `FileBytes` payload: payloads below that size are batched;
-payloads at or above it use the dedicated file-byte RPC.
+### Staging, verification, and commit
 
-`sync::preflight_apply()` checks selected destination write targets before
-mutation. The RPC server also runs preflight before non-streamed apply and before
-starting a streamed apply.
+`DetailApplier` stages regular outputs into a lazy side-local mode-`0700`
+`.duet-stage-*` directory under `SyncRoot`:
 
-`DetailApplier` stages regular outputs and constructs an action-indexed
-`PreparedApply`. It defers publications, directories, symlinks, removals,
-replacements, metadata updates, and pruning. `PreparedApply::commit()` applies
-forward operations in action order and directory cleanup in a second
-reverse-order pass so child entries are processed before parent directories.
+- **COW cloning (`sync/cow.rs`):** for modified regular files, Duet attempts a
+  same-filesystem clone of the verified old destination (`fclonefileat` on macOS,
+  `FICLONE` on Linux), applies only literals and moved ranges, and keeps
+  same-offset copied ranges shared. On macOS, cloned files have permissions,
+  ACLs, and removable xattrs normalized before writing (ignoring undeletable
+  `com.apple.provenance`). Unsupported clone errors or normalization failures
+  fall back to full materialization once the unusable clone is successfully
+  discarded; unexpected `fclonefileat` or cleanup errors propagate.
+- **Output batching & durability (`sync/output.rs`):** each `TempOutput` uses a
+  unique mode-`0600` name, verifies the expected BLAKE2b-256 digest while
+  writing, applies final metadata, and joins a bounded batch (default 256 files,
+  64 MiB, capped by `RLIMIT_NOFILE` and `DUET_SYNC_OUTPUT_BATCH_*` /
+  `DUET_SYNC_OUTPUT_SYNC_WORKERS`). Batches `sync_all()` concurrently, capture
+  `(dev, ino)` identity, and close without publishing.
+- **Verification (`sync/verify.rs`):** existing destination targets are hashed
+  once at validation and recorded with a `FileFingerprint` (`dev`, `ino`, `mode`,
+  `nlink`, `uid`, `gid`, `size`, sub-second `mtime`/`ctime`); subsequent rechecks
+  skip redundant destination re-hashing when the fingerprint matches and `ctime`
+  is both sub-second and at least 1 second old. **Staged outputs are always
+  re-hashed with BLAKE2b-256 immediately before publication**, and `sync_all()`
+  runs again after final metadata is set before becoming visible.
+- **Commit passes (`sync/commit.rs`):** after both sides seal outputs and pass
+  the shared bilateral validation barrier, commits run concurrently: each side
+  independently performs final revalidation (including
+  `SyncRoot::verify_in_place()` and a fresh reserve check), durably enters
+  `committing`, and executes two passes:
+  1. Forward pass in action order creates directories (including replacing files
+     or symlinks with non-empty directories), publishes files (no-clobber
+     `linkat` for additions, descriptor-relative `renameat` for replacements),
+     creates/updates symlinks, and applies non-directory metadata.
+  2. Reverse pass handles child-before-parent removals, authorized pruning of
+     ignored blockers (using bounded `.duet-prune-*` quarantine names),
+     directory-to-symlink and native staged directory-to-regular-file
+     replacements, and final directory metadata.
+- **Durability & read-only parents (`sync/durability.rs`, `sync/directory.rs`):**
+  `MutationDurabilityLedger` tracks exact identity-checked dirtied parent
+  directories and retired directories, syncing remaining obligations
+  deepest-first before entering `committed`. `WritableDirGuard` temporarily
+  widens read-only destination parents (journaled via `dir-mode` and retired via
+  `dir-mode-restored`, checking current mode before restoring so user `chmod`s
+  are preserved). On Linux/Android, mode-`000` parent bootstrap uses `O_PATH`
+  with identity verification; on Apple platforms it fails closed rather than
+  chmodding by pathname.
 
-Directory-to-symlink replacements share a dependency group with their tracked
-descendant removals. The reverse pass prunes only policy-authorized blockers,
-retires the now-empty directory through the descriptor-relative durability ledger,
-then creates the symlink without following its target or overwriting a raced-in
-entry. Both sides finish preparation and validation before either commits.
-Directory-to-regular-file replacements remain unsupported by staging. This uses
-the existing action and RPC formats; older implementations may reject the new
-case during preflight or preparation, so both executables should be upgraded.
+After both sides reach `committed`, they save paired V3 snapshots concurrently
+while both journals remain, each side re-verifying its own
+`SyncRoot::verify_in_place()` before writing its snapshot; once both saves
+succeed, both journals advance to `finished`, quarantine, and unlink.
 
-Regular file output uses a lazy, side-local `StagingArea`. The first output
-creates one mode-0700 `.duet-stage-*` directory under the synchronization base,
-on the destination filesystem, and records its parent, component, and identity
-in the staged recovery marker. Preparation does not create missing destination
-parents or otherwise mutate synchronized target paths.
-For a modified regular file, Duet first attempts a same-filesystem copy-on-write
-clone of the verified old destination (`fclonefileat` on macOS, `FICLONE` on
-Linux). It normalizes cloned ownership-related metadata, applies literals and
-moved ranges to the private clone, and leaves same-offset copied ranges shared.
-Unsupported cloning falls back to complete byte materialization. The resulting
-output follows the same digest verification, fsync, identity, and atomic
-publication path in either case.
-Each `TempOutput` uses a unique mode-0600 component inside the shared directory,
-then flushes, verifies the expected BLAKE2b-256 digest (or Adler only in legacy
-mode), and applies final metadata while the output remains hidden. Completed
-outputs collect into bounded preparation batches. Each batch syncs output file
-handles concurrently with a bounded blocking worker set, captures device/inode
-identity, and closes the files without publishing them. At commit, Duet reopens
-each sealed output descriptor-relatively with `O_NOFOLLOW`, verifies its recorded
-identity, and publishes in original action order. Added files use no-clobber
-linking and replacements use descriptor-relative rename.
-Immediately after each successful `renameat`/`linkat`, Duet appends that output's
-committed-step/action recovery records and updates phase-local reconstructed
-state before post-publication checks, cleanup, parent-mode restoration, or the
-next output. These completion records are best effort across the unavoidable
-syscall-to-userspace instruction boundary: if execution continues they are
-appended immediately, while a signal or process loss in that boundary still
-leaves the initial durable apply marker authoritative. Successful publication
-also records the destination parent's path, device, and inode.
-Pending outputs retain only their private file handle and the expected parent
-identity; they do not retain a destination-parent descriptor or widen its mode.
-The saved parent identity is checked before publication-time widening and again
-against the opened descriptor.
+## Recovery Journal V4 And Automatic Recovery
 
-Batches seal before adding an output that would exceed the count or aggregate
-content-byte limit, when either limit is reached, and at preparation end.
-Defaults are 256 files, 64 MiB, and one sync worker per available CPU capped at
-64. Hidden benchmark overrides are
-`DUET_SYNC_OUTPUT_BATCH_FILES`, `DUET_SYNC_OUTPUT_BATCH_BYTES`, and
-`DUET_SYNC_OUTPUT_SYNC_WORKERS`; hard caps are 512 files, 1 GiB, and 64 workers,
-with every setting clamped to at least one. The effective file cap is reduced
-further when `RLIMIT_NOFILE` minus 64 reserved descriptors is lower. A single
-file may exceed the byte limit, but it is isolated from other pending outputs.
+`src/journal.rs` implements the V4 recovery journal (`duet-journal-v4`), stored
+next to the state file as `.<state>.duet-apply`:
 
-The client partitions eligible plans into deterministic, path-sorted waves. A
-directory action and all active descendants stay in one dependency group so
-parent creation, reverse removal, and final directory metadata retain their
-ordering. Local and remote reconstructed byte weights are independent. An
-ordinary group must fit each host's wave budget; one oversized regular file may
-form an isolated wave, while a logical file larger than currently usable space is
-admitted only for a verified COW-capable modified-file output.
+- **Format:** line-oriented with a 64 KiB per-line cap, JSON-quoted paths (so
+  newlines and special characters cannot forge records), and no 50-path cap.
+  1. Header describing side, canonical root, `(dev, ino)` root identity, attempt
+     id, target `(pair_id, generation)`, and every planned operation, terminated
+     by a BLAKE2b header digest.
+  2. Five preallocated fixed-size in-place phase slots (`prepared`,
+     `committing`, `committed`, `state-save`, `finished`), forming a BLAKE2b
+     hash chain rooted in the header digest and updated in place via an
+     identity-checked `O_NOFOLLOW` handle without replacing the inode.
+  3. Append-only progress records (`stage-name`, `stage`, `stage-entry`,
+     `prune`, `dir-mode`, `recovery-dir-mode`, `dir-mode-restored`, `done`),
+     each ending in a 32-hex-digit BLAKE2b tag forming a second, independent
+     hash chain also rooted in the header digest.
+- **Streaming & O(N) durability:** journals of any size are read in bounded
+  lines without loading full text into memory; writes flush incrementally rather
+  than reparsing the growing file.
+- **Quarantine & damaged handling:** finishing, aborting, or settling first
+  renames the exact journal inode to a discoverable quarantine name
+  (`.duet-q-<state>-<nonce>`) in the state directory, verifies its identity,
+  performs cleanup, unlinks it, and syncs the parent directory (or restores it
+  if cleanup fails). `duet recover --clear` moves damaged, pre-V4, or
+  mismatched-device journals aside to `.duet-damaged-<nonce>-<state>` (with the
+  state filename truncated to at most 40 characters).
 
-Within each wave, all outputs are sealed before both sides durably transition
-their staged marker to `prepared`. Newly created markers retain the human-readable
-V2 inventory under `duet-apply-attempt-v2-journal-v3`, with an exact initial
-`preparing` phase and five preallocated fixed-size phase slots. Each transition
-overwrites exactly one canonical `pending` slot with its equal-length `applied`
-form through a no-follow, identity-checked descriptor. Applied slots are a
-contiguous BLAKE2b-256 hash-chained prefix; all later slots remain canonical
-zero-digest pending records. The slot update fsyncs and reparses the same marker
-inode without changing its length, replacing it, or fsyncing its parent
-directory. Existing V1 and V2 markers remain readable, and
-V2 transitions retain their atomic replacement and parent-directory durability
-behavior. A malformed chain, illegal sequence, substituted marker, or complete
-invalid, torn, missing, or truncated slot fails closed.
+`src/recovery.rs` coordinates bilateral recovery at session start:
 
-The client validates both wave plans and every
-staged identity while both sides are still abortable, then atomically chooses
-cancellation or commit. Each commit validates again, including a fresh reserve
-check, durably transitions to `committing`, and only then begins target mutation.
-On successful commit it syncs affected directories, transitions to `committed`,
-saves both canonical snapshots while both markers remain, and clears the exact-ID
-markers only after both saves succeed. The returned manifests become the baseline
-for the next wave. A commit failure can still leave a partial wave and keeps the
-recovery marker authoritative.
-
-The journal makes each marker phase transition durable; it does not make a wave,
-the two hosts, or the complete synchronization globally atomic. Finishing applies
-and fsyncs the `finished` slot, then renames the exact marker to a unique
-descriptor-relative quarantine component, verifies its identity there, unlinks
-it, and syncs the marker directory. This protocol assumes the marker parent is a
-trusted user-owned directory; it prevents a pathname substitution from being
-mistaken for the exact marker but does not support a hostile actor mutating that
-directory throughout the quarantine protocol.
-
-Automatic staged abort and explicit recovery clear quarantine the exact marker
-before parsing its phase or cleaning staging. Parsing uses the retained
-quarantined descriptor, and precommit cleanup is followed by an unchanged-content
-recheck before unlink. A concurrent retained phase transition therefore fails
-its original-path verification; if it made the marker commit-authoritative,
-automatic abort restores the marker and refuses cleanup. Explicit clear retains
-its user-confirmed commit-or-later behavior and removes only the exact marker.
-Every successful quarantine restoration verifies the canonical component and
-syncs the retained marker parent before reporting the original recovery error.
-Creation retries for identical markers revalidate the existing inode, restore
-mode 0600, sync the marker, verify it again, and sync its parent before success.
-
-V3 deliberately retains a V2-prefixed magic so older binaries block rather than
-clear it, but inspection and clearing require a V3-aware Duet binary after a
-downgrade. Recovery inventory remains line-oriented and UTF-8; unsupported names,
-non-UTF-8 names, or fields that cannot be represented safely can fail closed and
-require manual recovery.
-
-Each host computes `usable = available - reserve` from `fstatvfs`; the default
-reserve is 5% of total filesystem capacity, and an optional staging limit further
-caps the per-wave target. Materialized writes consume block-rounded credit from a
-bounded 64 MiB monitoring window. Duet refreshes capacity after output fsync, after
-the stage-directory durability barrier, and immediately before the commit fence.
-Clone-backed same-offset ranges retain their logical output size but avoid new
-materialization charges and normally share physical blocks. Clone metadata and
-overwritten or moved/materialized ranges remain monitored.
-Any streamed apply error permanently poisons that `DetailApplier`; later frames,
-byte chunks, and finish requests fail closed rather than returning partial state.
-`WritableDirGuard` can temporarily add owner write permission to an already-synced
-read-only destination directory during one publication and restore the original
-mode before the next publication. Metadata updates use Unix permission bits and
-symlink-aware file times.
-Permission bootstrap is descriptor-bound: Linux/Android retain the expected
-inode with `O_PATH`, verify it, chmod that descriptor, then open and compare the
-publication descriptor. Apple documents `O_EVTONLY`, but making it independent
-of read permission requires a private entitlement unavailable to normal Duet
-processes, so Duet fails closed for an already mode-000 destination parent there
-rather than chmod a pathname. Newly added directories can still finish as mode
-000 on Apple because child publication precedes the directory metadata pass.
+- **`Plan::Nothing`:** no recovery journals, reconciliation flags, or
+  out-of-step snapshots; normal sync proceeds.
+- **`Plan::CleanUp`:** interrupted in `preparing` or `prepared` (no targets
+  mutated). Restores any temporary modes, removes verified `.duet-stage-*`
+  entries (re-checking each `(dev, ino)` immediately before `unlinkat`/`rmdir`),
+  removes the journal, and continues the sync.
+- **`Plan::FinishCleanUp`:** interrupted in `state-save` or `finished` once both
+  snapshots already record the journal's target `(pair_id, generation)`. Removes
+  the leftover journal (skipping already-completed sync `dir-mode` records while
+  still honoring any `recovery-dir-mode` records) and continues.
+- **`Plan::Reconcile`:** triggered when any journal reached `committing` or
+  later without both snapshots saved, when a snapshot carries
+  `reconcile_required` / `pending_checkpoint`, or when snapshots are out of step
+  (mismatched generations or missing on one side). Before settling anything, the
+  orchestrator verifies the sync scope is unrestricted (refusing path
+  restrictions or `--exclude`). Settlement then runs locally and then remotely,
+  with each side durably marking its own snapshot `reconcile_required = true`,
+  restoring temporary directory modes, cleaning verified staging/pruning
+  artifacts, and removing its journals. The sync then scans both full trees
+  from scratch (clearing baseline change lists): live entries that match on both
+  sides produce `None` (adopted without creating an action), while every real
+  difference becomes a `Conflict` for user resolution.
 
 ## Concurrency Model
 
-Duet uses Tokio for orchestration and asynchronous filesystem scanning.
+Duet uses Tokio for orchestration and asynchronous filesystem scanning, with
+blocking filesystem work (hashing, signature/delta generation, streaming disk
+I/O, staged apply/commit, and snapshot saves) offloaded to
+`tokio::task::spawn_blocking()` or scoped worker pools so Ctrl+C and server I/O
+remain responsive.
+
+Concurrency across scanning, hashing, output batching, and commit validation
+shares a single `RLIMIT_NOFILE` descriptor budget in `src/limits.rs`
+(`DESCRIPTORS_PER_PATH = 3`, `RESERVED_DESCRIPTORS = 64`), reducing
+descriptor-exhaustion risk under low `ulimit -n` settings (always allowing at
+least one worker even under extremely low limits).
 
 Important concurrent phases:
 
-- local scan/state load and remote scan/state load run concurrently
-- local state load and local scan run concurrently inside `state::old_and_changes()`
-- local and remote signatures are collected concurrently
-- non-streamed local and remote detailed changes are created concurrently
-- legacy non-streamed local and remote apply phases run concurrently
-- each checkpointed staging wave interleaves remote-to-local and local-to-remote
-  preparation batches in one loop
-- each staged side syncs bounded batches of private output file handles through
-  scoped blocking workers, then publishes all sealed outputs during commit
-- local and remote staged commits run concurrently after each bilateral prepared
-  barrier
+- after local session setup completes and remote setup finishes, local and
+  remote scanning and signature collection run concurrently
+- inside `state::old_and_changes()`, local snapshot loading and scanning run
+  concurrently
+- each staging wave interleaves remote-to-local and local-to-remote preparation
+  batches in one loop
+- each staged side syncs bounded batches of private outputs and validates
+  staged outputs through scoped worker pools (`DUET_SYNC_OUTPUT_SYNC_WORKERS`,
+  `DUET_SYNC_VALIDATION_WORKERS`), while destination target validation runs
+  sequentially
+- local and remote staged commits run concurrently after the bilateral prepared
+  and validated barrier
 - local and remote snapshot saves run concurrently at every wave checkpoint
 
-Blocking filesystem work that can take time, such as signature generation,
-detail generation, apply operations, and local state save, is moved to
-`tokio::task::spawn_blocking()` from the orchestrator.
-
 The scanner uses a flat global `VecDeque`/`FuturesUnordered` scheduler with at
-most 64 one-directory scans active. It streams entries through a bounded `mpsc`
-channel; the owning collector polls that scanner future directly so scan errors
-cannot silently turn into partial snapshots. File hashing runs each whole-file
-Adler-32/BLAKE2b-256 pass in a blocking worker, using up to one worker per
-available CPU and at most 64 workers by default. Workers complete out of order
-so a slow file does not block new work; results and errors are indexed and
-committed in deterministic path order. `DUET_HASH_WORKERS` can override the
-worker count up to 64 for storage-specific tuning.
-Each worker reads in 1 MiB chunks, validates that the no-follow file handle still
-matches the scan, and checks that its identity remains stable through hashing.
-`DUET_HASH_BUFFER_BYTES` can override the per-worker read size up to 4 MiB, for
-a maximum aggregate hash-buffer allocation of 256 MiB.
-Output sync worker panics are caught and returned as indexed batch errors, so the
-whole file-sync gate finishes deterministically without publishing that batch.
+most 64 directory scans active (clamped by `limits::workers`). File hashing
+defaults to up to one worker per CPU capped at 64 (`DUET_HASH_WORKERS` may
+override this above the CPU count, still capped at 64 and clamped by
+`limits::workers`), reading in 1 MiB chunks (`DUET_HASH_BUFFER_BYTES`, up to
+4 MiB), with out-of-order completion committed in deterministic path order.
+Output sync worker panics are caught and returned as indexed batch errors.
 
 ## Platform Assumptions
 
 The implementation is Unix-oriented:
 
-- it uses Unix metadata extensions such as inode, mode, device id, and mtime
-- it syncs mode bits and mtimes, but not uid/gid, ACLs, or xattrs
-- it creates Unix symlinks
-- it skips block devices, character devices, FIFOs, and sockets
-- it avoids crossing filesystem device boundaries during scans
+- uses Unix metadata extensions (`st_dev`, `st_ino`, `st_mode`, `st_nlink`,
+  sub-second `mtime`/`ctime`)
+- syncs mode bits and whole-second mtimes, but not uid/gid, ACLs, or xattrs
+- creates Unix symlinks and compares targets as raw bytes
+- fails fast on unsupported special files (block devices, character devices,
+  FIFOs, sockets) and filesystem boundary crossings inside the selected sync
+  scope (special files outside a restricted path are skipped); uses `O_NONBLOCK`
+  on opens/reopens so a raced-in FIFO cannot block indefinitely
+- fails fast on non-UTF-8 file names and symlink targets
 
 SSH support depends on the `openssh` crate and assumes passwordless
 authentication with strict known-hosts checking. Remote commands use the native
@@ -631,27 +770,38 @@ an abrupt client exit.
 
 ## Failure Boundaries
 
-The main synchronization flow only persists snapshots after both sides have
-applied their changes. A precommit failure aborts private staging and leaves the
-previous snapshots valid. A commit-or-later failure keeps recovery markers;
-users must inspect and reconcile both trees and snapshots before explicitly
-clearing those markers rather than rerunning against potentially stale state.
+For mutating syncs, snapshot saves start only after both sides have durably
+committed a wave, and run concurrently with each side re-verifying its own
+`SyncRoot::verify_in_place()` before persisting its snapshot. No-op
+identity-refresh and empty-migration saves bypass wave commits (preflighting
+before saving), and recovery settlement can write a `reconcile_required`-flagged
+snapshot before scanning so the need to reconcile survives journal removal. On
+a precommit failure — including a final-revalidation failure when neither
+journal has durably entered `committing` — Duet attempts to abort private
+staging and remove the journals, leaving the previous snapshots valid (if abort
+cleanup itself fails, the precommit journal remains for automatic cleanup on
+the next run). Once either journal durably enters `committing`, a failure
+retains the V4 recovery journal: if both snapshots already recorded the wave's
+target `(pair_id, generation)`, the next run cleans up via `FinishCleanUp`
+without reconciling; otherwise the next unrestricted `duet <profile>` run
+cleans up verified temporary state and reconciles both trees in full without
+deleting or overwriting files by guesswork.
 
-Permission handling is fail-fast. Scanner errors are propagated through
-`state::scan_entries()`, state file existence checks use `try_exists()`, local
-and remote state save errors are reported, and apply operations return
-path-aware errors instead of panicking for expected filesystem failures.
+Permission, encoding, special-file, and boundary errors are fail-fast. Scanner
+errors propagate through `state::collect_scan()` / `state::scan_scope_entries()`,
+state file existence checks use `try_exists()`, local and remote state saves
+preflight and report errors, and all user-facing paths, symlink targets, profile
+names, and recovery messages escape terminal control characters.
 
-For staged peers, the first SIGINT before a wave commit is a cancellation request
-checked between completed RPC/batch operations. It aborts the current private
-staging and leaves that wave's targets and snapshots unchanged. Once commit
-starts, cancellation is deferred through that wave's state save and marker
-cleanup. After an intermediate checkpoint Duet exits interrupted before the next
-wave; after the final checkpoint a completed sync remains successful. A second
-SIGINT kills an isolated local server process group, if present, then forces an
-immediate exit and can leave recovery artifacts. Legacy peers move the
-non-cancellable boundary to immediately before their existing apply sequence.
+The first SIGINT before a wave commit cancels cooperatively between completed
+RPC/batch operations, aborts private staging, and exits with code 6 without
+changing targets or snapshots. Once commit starts, cancellation is deferred
+through that wave's state save and journal cleanup: after an intermediate wave
+Duet exits with code 6 before the next wave, while after the final wave the sync
+completes normally. A second SIGINT kills an isolated local server process
+group, if present, and exits immediately with code 6, leaving V4 journals for
+automatic recovery on the next run.
 
 The commit phase performs real filesystem mutations on both sides. File content
 writes and snapshot writes use temporary/atomic output where practical, but the
-two hosts and a larger multi-entry synchronization are not globally atomic.
+two hosts and a multi-entry synchronization are not globally atomic.
