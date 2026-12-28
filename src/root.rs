@@ -90,8 +90,28 @@ impl Stat {
         self.0.st_uid
     }
 
+    pub fn gid(&self) -> u32 {
+        self.0.st_gid
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.st_size as u64
+    }
+
     pub fn mtime(&self) -> i64 {
         self.0.st_mtime as i64
+    }
+
+    pub fn mtime_nsec(&self) -> i64 {
+        self.0.st_mtime_nsec as i64
+    }
+
+    pub fn ctime(&self) -> i64 {
+        self.0.st_ctime as i64
+    }
+
+    pub fn ctime_nsec(&self) -> i64 {
+        self.0.st_ctime_nsec as i64
     }
 }
 

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::actions::{Action, Actions};
+use crate::limits;
 use crate::profile;
 use crate::progress;
 use crate::root::SyncRoot;
@@ -501,7 +502,9 @@ fn hash_worker_limit() -> usize {
     let available = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    hash_worker_limit_from(std::env::var(HASH_WORKERS_ENV).ok().as_deref(), available)
+    let workers =
+        hash_worker_limit_from(std::env::var(HASH_WORKERS_ENV).ok().as_deref(), available);
+    limits::workers(workers, limits::DESCRIPTORS_PER_PATH)
 }
 
 fn hash_worker_limit_from(configured: Option<&str>, available: usize) -> usize {
@@ -1052,11 +1055,18 @@ mod tests {
     async fn blocking_worker_panic_cancels_later_paths() {
         let later_stopped = Arc::new(AtomicBool::new(false));
         let later_stopped_by_worker = later_stopped.clone();
+        let earlier_sees_stop = later_stopped.clone();
         // The failure must not come before the later path is being worked on.
         let both_started = std::sync::Barrier::new(2);
         let error = run_blocking_with_limit(vec![0, 1, 2], 3, move |item, cancelled| match item {
             0 => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // The error is only returned after this, so the later path has to stop first.
+                for _ in 0..10_000 {
+                    if earlier_sees_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 Ok(())
             }
             1 => {

@@ -697,6 +697,7 @@ async fn run_sync(
         &remote_actions,
         &scan_policy,
         apply_options,
+        options.dry_run,
     )
     .await?;
     sync_ops::preflight_state_save(&local_state)?;
@@ -710,15 +711,27 @@ async fn run_sync(
         .set_staging_policy(options.staging_policy)
         .await
         .map_err(|e| remote_rpc_error("Couldn't set remote staging policy", e))?;
-    let local_filesystem = sync_ops::staging_filesystem_info_with_clone_probe(&local_root)?;
-    let remote_filesystem = remote
-        .staging_filesystem_info()
-        .await
-        .map_err(|e| remote_rpc_error("Couldn't get remote staging capacity", e))?;
-    let local_budget = options.staging_policy.budget(local_filesystem);
-    let remote_budget = options.staging_policy.budget(remote_filesystem);
     let hard_linked =
         find_hard_linked_targets(&remote, &local_root, &actions, &remote_actions).await?;
+    let probe_local = !options.dry_run && sync_ops::can_use_clones(&actions, &hard_linked.local);
+    let probe_remote =
+        !options.dry_run && sync_ops::can_use_clones(&remote_actions, &hard_linked.remote);
+    let mut local_filesystem = if probe_local {
+        sync_ops::staging_filesystem_info_with_clone_probe(&local_root)?
+    } else {
+        sync_ops::staging_filesystem_info(&local_root)?
+    };
+    let mut remote_filesystem = remote
+        .staging_filesystem_info(probe_remote)
+        .await
+        .map_err(|e| remote_rpc_error("Couldn't get remote staging capacity", e))?;
+    if options.dry_run {
+        // Finding out would create files. The summary mentions it if it matters.
+        local_filesystem.cow_clone_supported = true;
+        remote_filesystem.cow_clone_supported = true;
+    }
+    let local_budget = options.staging_policy.budget(local_filesystem);
+    let remote_budget = options.staging_policy.budget(remote_filesystem);
     let plan = sync_ops::plan_staging_waves(
         actions.as_ref(),
         hard_linked,
@@ -747,8 +760,8 @@ async fn run_sync(
         remote_usable_bytes: remote_budget.usable_bytes,
         local_reserve_bytes: local_budget.reserve_bytes,
         remote_reserve_bytes: remote_budget.reserve_bytes,
-        local_cow_clone_supported: local_budget.cow_clone_supported,
-        remote_cow_clone_supported: remote_budget.cow_clone_supported,
+        local_cow_clone_supported: probe_local && local_budget.cow_clone_supported,
+        remote_cow_clone_supported: probe_remote && remote_budget.cow_clone_supported,
         local_cow_oversize_waves: plan
             .waves
             .iter()
@@ -797,7 +810,7 @@ async fn run_sync(
             }
             let local_filesystem = sync_ops::staging_filesystem_info(&local_root)?;
             let remote_filesystem = remote
-                .staging_filesystem_info()
+                .staging_filesystem_info(false)
                 .await
                 .map_err(|e| remote_rpc_error("Couldn't recheck remote staging capacity", e))?;
             validate_wave_capacity(
@@ -809,12 +822,7 @@ async fn run_sync(
                 plan.waves.len(),
             )?;
 
-            let wave_actions: Arc<Actions> = Arc::new(
-                wave.action_indices
-                    .iter()
-                    .map(|&index| actions[index].clone())
-                    .collect(),
-            );
+            let wave_actions: Arc<Actions> = Arc::new(wave.actions(&actions));
             let remote_wave_actions = reverse(&wave_actions);
             let wave_attempt_id = format!(
                 "{}-wave-{}-of-{}",
@@ -1061,8 +1069,11 @@ async fn run_sync(
                 wave_index + 1,
                 plan.waves.len(),
             ));
-            let local_marker_profile =
-                journal::start_state_save(&local_state, &wave_attempt_id)?;
+            let local_marker_profile = blocking({
+                let (local_state, attempt_id) = (local_state.clone(), wave_attempt_id.clone());
+                move || journal::start_state_save(&local_state, &attempt_id)
+            })
+            .await??;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_local_marker",
@@ -1110,7 +1121,11 @@ async fn run_sync(
                 .complete_staged_apply(wave_attempt_id.clone())
                 .await
                 .map_err(|e| remote_rpc_error("failed to complete remote staged apply", e))?;
-            let local_marker_profile = journal::finish(&local_state, &wave_attempt_id)?;
+            let local_marker_profile = blocking({
+                let (local_state, attempt_id) = (local_state.clone(), wave_attempt_id.clone());
+                move || journal::finish(&local_state, &attempt_id)
+            })
+            .await??;
             record_staged_marker_profile(
                 &mut performance,
                 "staged_local_marker",
@@ -1358,6 +1373,28 @@ fn print_staging_plan_summary(
         indicatif::HumanBytes(plan.remote_reconstructed_bytes),
         indicatif::HumanBytes(remote_budget.budget_bytes),
     );
+    for (side, needs_clones) in [
+        (
+            "local",
+            plan.waves
+                .iter()
+                .any(|wave| wave.local_requires_cow_capacity),
+        ),
+        (
+            "remote",
+            plan.waves
+                .iter()
+                .any(|wave| wave.remote_requires_cow_capacity),
+        ),
+    ] {
+        if needs_clones {
+            println!(
+                "Note: the {side} side has too little space for a full copy of a modified file. \
+                 The sync only works if the filesystem there can clone files, which a dry run \
+                 does not test."
+            );
+        }
+    }
 }
 
 fn validate_wave_capacity(
@@ -1405,13 +1442,13 @@ fn validate_wave_side_capacity(
     wave_count: usize,
 ) -> Result<()> {
     let wave_number = wave_index + 1;
+    if !budget.fits(required_bytes, requires_cow_capacity) {
+        return Err(eyre!(
+            "staging capacity shrank before wave {wave_number}/{wave_count}: {side} requires {required_bytes} logical output bytes but only {} bytes fit after reserve",
+            budget.usable_bytes
+        ));
+    }
     if required_bytes > budget.usable_bytes {
-        if !requires_cow_capacity {
-            return Err(eyre!(
-                "staging capacity shrank before wave {wave_number}/{wave_count}: {side} requires {required_bytes} logical output bytes but only {} bytes fit after reserve",
-                budget.usable_bytes
-            ));
-        }
         log::debug!(
             "wave {wave_number}/{wave_count} {side} COW output has {required_bytes} logical bytes exceeding current usable {}; prepare-time physical-space monitoring will enforce reserve",
             budget.usable_bytes
@@ -1494,6 +1531,7 @@ async fn resolve_removal_blockers(
     remote_actions: &Actions,
     scan_policy: &sync_ops::ScanPolicy,
     apply_options: sync_ops::ApplyOptions,
+    dry_run: bool,
 ) -> Result<sync_ops::ApplyOptions> {
     let local_report = sync_ops::preflight_apply_report(
         local_root,
@@ -1502,7 +1540,8 @@ async fn resolve_removal_blockers(
         apply_options,
     )?;
     let local_blocked = local_report.has_unprunable_blockers();
-    if local_blocked {
+    // A dry run also shows what would be pruned.
+    if local_blocked || dry_run {
         print_preflight_report("local", &local_report);
     }
 
@@ -1520,7 +1559,7 @@ async fn resolve_removal_blockers(
         }
     };
     let remote_blocked = remote_report.has_unprunable_blockers();
-    if remote_blocked {
+    if remote_blocked || dry_run {
         print_preflight_report("remote", &remote_report);
     }
 
@@ -1698,6 +1737,58 @@ fn prepare_context(
 
 fn remote_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
     eyre!("{}: {}", context, sync_error::render_rpc_error(&error))
+}
+
+/// Run something that waits for files. The async threads must not, because they keep the
+/// connection alive and react to Ctrl+C.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .wrap_err("local file task failed")
+}
+
+/// Something that waits for files whenever it is used, or dropped.
+struct BlockingUse<T>(Option<T>);
+
+impl<T: Send + 'static> BlockingUse<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    async fn with<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> Result<R> {
+        let mut value = self.take()?;
+        let (value, result) = blocking(move || {
+            let result = work(&mut value);
+            (value, result)
+        })
+        .await?;
+        self.0 = Some(value);
+        Ok(result)
+    }
+
+    async fn finish<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(T) -> R + Send + 'static,
+    ) -> Result<R> {
+        let value = self.take()?;
+        blocking(move || work(value)).await
+    }
+
+    fn take(&mut self) -> Result<T> {
+        self.0
+            .take()
+            .ok_or_else(|| eyre!("an earlier local file task failed"))
+    }
+
+    /// Drop the value, unless it is gone already.
+    async fn close(mut self) {
+        if let Some(value) = self.0.take() {
+            let _ = blocking(move || drop(value)).await;
+        }
+    }
 }
 
 /// What a wave needs to be prepared on both sides.
@@ -1953,15 +2044,7 @@ impl StagedWave<'_> {
                 .result("sync interrupted while beginning staged preparation")?;
             return Ok(None);
         }
-        let journal = NewJournal {
-            side: "local",
-            root: self.local_root,
-            state: self.local_state,
-            attempt_id: self.attempt_id,
-            pair: self.pair,
-            actions: self.actions,
-        };
-        if let Err(error) = journal.create() {
+        if let Err(error) = self.create_journal().await {
             return Err(self.abort_remote(remote).await.explain(error));
         }
 
@@ -1986,11 +2069,33 @@ impl StagedWave<'_> {
         }
     }
 
+    async fn create_journal(&self) -> Result<()> {
+        let root = self.local_root.clone();
+        let state = self.local_state.clone();
+        let attempt_id = self.attempt_id.to_string();
+        let pair = self.pair.clone();
+        let actions = self.actions.clone();
+        blocking(move || {
+            NewJournal {
+                side: "local",
+                root: &root,
+                state: &state,
+                attempt_id: &attempt_id,
+                pair: &pair,
+                actions: &actions,
+            }
+            .create()
+        })
+        .await?
+    }
+
     /// Discard whatever either side has staged.
     async fn abort(&self, remote: &rpc::Client) -> WaveCleanup {
-        let local = recovery::abort(self.local_state, self.attempt_id).err();
+        let state = self.local_state.clone();
+        let attempt_id = self.attempt_id.to_string();
+        let local = blocking(move || recovery::abort(&state, &attempt_id)).await;
         WaveCleanup {
-            local,
+            local: local.and_then(|result| result).err(),
             ..self.abort_remote(remote).await
         }
     }
@@ -2013,9 +2118,7 @@ impl StagedWave<'_> {
         local_signatures: Vec<sync_ops::SignatureWithPath>,
         remote_signatures: Vec<sync_ops::SignatureWithPath>,
     ) -> Result<Option<PreparedWave>> {
-        let total_transfer_bytes = sync_ops::detail_transfer_bytes(self.actions);
-        let progress = stream_progress_bar(total_transfer_bytes, self.progress)?;
-        let mut local_applier = sync_ops::DetailApplier::new(
+        let mut local_applier = BlockingUse::new(sync_ops::DetailApplier::new(
             self.local_root.clone(),
             self.actions.clone(),
             local_all_old,
@@ -2025,8 +2128,38 @@ impl StagedWave<'_> {
             self.apply_options,
             self.staging_policy,
             self.planned_hard_links.clone(),
-        );
+        ));
+        let result = self
+            .exchange_with(
+                &mut local_applier,
+                remote,
+                apply_stream,
+                local_signatures,
+                remote_signatures,
+            )
+            .await;
+        // It must not hold on to staged files when they are discarded.
+        local_applier.close().await;
+        result
+    }
+
+    async fn exchange_with(
+        &self,
+        local_applier: &mut BlockingUse<sync_ops::DetailApplier>,
+        remote: &rpc::Client,
+        apply_stream: sync_ops::ApplyStreamId,
+        local_signatures: Vec<sync_ops::SignatureWithPath>,
+        remote_signatures: Vec<sync_ops::SignatureWithPath>,
+    ) -> Result<Option<PreparedWave>> {
+        let total_transfer_bytes = sync_ops::detail_transfer_bytes(self.actions);
+        let progress = stream_progress_bar(total_transfer_bytes, self.progress)?;
         let mut transfer = WaveTransfer::default();
+        let mut local_producer = BlockingUse::new(sync_ops::DetailProducer::new(
+            self.local_root.clone(),
+            self.actions.clone(),
+            remote_signatures,
+            self.tuning.detail_chunk_bytes(),
+        ));
 
         let detail_stream = remote
             .begin_detail_stream(local_signatures, self.tuning.detail_chunk_bytes() as u32)
@@ -2037,13 +2170,14 @@ impl StagedWave<'_> {
                 remote,
                 detail_stream,
                 apply_stream,
-                &mut local_applier,
-                remote_signatures,
+                local_applier,
+                &mut local_producer,
                 &progress,
                 total_transfer_bytes,
                 &mut transfer,
             )
             .await;
+        local_producer.close().await;
         // Close the stream even if it did not get to its end.
         let ended = remote.end_detail_stream(detail_stream).await;
         if !transferred? {
@@ -2054,7 +2188,8 @@ impl StagedWave<'_> {
         progress.set_message(stream_finishing_message(self.progress));
         let start = Instant::now();
         let (prepared, local_marker_profile) = local_applier
-            .finish_preparation()
+            .finish(|applier| applier.finish_preparation())
+            .await?
             .wrap_err("Couldn't finish local staged preparation")?;
         if self.interrupt.is_cancel_requested() {
             return Ok(None);
@@ -2095,19 +2230,13 @@ impl StagedWave<'_> {
         remote: &rpc::Client,
         detail_stream: sync_ops::DetailStreamId,
         apply_stream: sync_ops::ApplyStreamId,
-        local_applier: &mut sync_ops::DetailApplier,
-        remote_signatures: Vec<sync_ops::SignatureWithPath>,
+        local_applier: &mut BlockingUse<sync_ops::DetailApplier>,
+        local_producer: &mut BlockingUse<sync_ops::DetailProducer>,
         progress: &indicatif::ProgressBar,
         total_transfer_bytes: u64,
         transfer: &mut WaveTransfer,
     ) -> Result<bool> {
         let mut progress_position = 0;
-        let mut local_producer = sync_ops::DetailProducer::new(
-            self.local_root.clone(),
-            self.actions.clone(),
-            remote_signatures,
-            self.tuning.detail_chunk_bytes(),
-        );
         let mut local_done = false;
         let mut remote_done = false;
         while !local_done || !remote_done {
@@ -2145,9 +2274,13 @@ impl StagedWave<'_> {
                     );
                     let transfer_bytes = sync_ops::detail_frames_transfer_bytes(&frames);
                     let start = Instant::now();
-                    for frame in frames {
-                        local_applier.apply_frame(frame)?;
-                    }
+                    local_applier
+                        .with(|applier| {
+                            frames
+                                .into_iter()
+                                .try_for_each(|frame| applier.apply_frame(frame))
+                        })
+                        .await??;
                     advance_stream_progress(
                         progress,
                         &mut progress_position,
@@ -2167,10 +2300,11 @@ impl StagedWave<'_> {
                     StreamActivity::ReadingLocal,
                 ));
                 let start = Instant::now();
-                let frames = local_producer.next_frames(
-                    self.tuning.detail_batch_frames(),
-                    self.tuning.detail_batch_payload_bytes(),
-                )?;
+                let max_frames = self.tuning.detail_batch_frames();
+                let max_bytes = self.tuning.detail_batch_payload_bytes();
+                let frames = local_producer
+                    .with(move |producer| producer.next_frames(max_frames, max_bytes))
+                    .await??;
                 transfer.local_detail_duration += start.elapsed();
                 transfer.profile.local_to_remote.record_batch(&frames);
                 if frames.is_empty() {
@@ -3024,6 +3158,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn waiting_for_files_does_not_stop_async_tasks() {
+        struct Files(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                self.0.recv().unwrap();
+                self.1.send(()).unwrap();
+            }
+        }
+        // Each step needs something from an async task, which shares the only async thread.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (dropped, is_dropped) = std::sync::mpsc::channel();
+        let mut files = BlockingUse::new(Files(receiver, dropped));
+        let help = || {
+            let sender = sender.clone();
+            tokio::spawn(async move { sender.send(()).unwrap() });
+        };
+
+        help();
+        files.with(|files| files.0.recv()).await.unwrap().unwrap();
+        help();
+        files.close().await;
+
+        is_dropped.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_uses_files_after_a_task_has_panicked() {
+        let mut files = BlockingUse::new(());
+        assert!(files.with(|_| panic!("expected")).await.is_err());
+        assert!(files.with(|_| ()).await.is_err());
+        assert!(files.finish(|_| ()).await.is_err());
+        files.close().await;
+    }
+
     #[test]
     fn profile_staging_reserve_applies_unless_cli_overrides_it() {
         let mut options = staging_test_options();
@@ -3698,10 +3867,18 @@ mod tests {
             reserve_bytes: 10,
             usable_bytes: 90,
             budget_bytes: 90,
+            block_size: 90,
             cow_clone_supported: true,
         };
 
         validate_wave_side_capacity("local", 100, 1, true, true, budget, 1, 0, 1).unwrap();
+        // Even a clone needs a block, but a wave without contents does not.
+        let full = sync_ops::StagingBudget {
+            block_size: 91,
+            ..budget
+        };
+        assert!(validate_wave_side_capacity("local", 100, 1, true, true, full, 1, 0, 1).is_err());
+        validate_wave_side_capacity("local", 0, 0, false, false, full, 1, 0, 1).unwrap();
         assert!(
             validate_wave_side_capacity("local", 100, 1, true, false, budget, 1, 0, 1)
                 .unwrap_err()

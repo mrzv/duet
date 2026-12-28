@@ -94,7 +94,36 @@ impl std::borrow::Borrow<[u8]> for Blake2b {
 /// content-indexed description of the blocks in the file.
 pub struct Signature {
     pub window: usize,
-    chunks: HashMap<u32, HashMap<Blake2b, usize>>,
+    chunks: HashMap<u32, HashMap<Blake2b, Vec<Run>>>,
+}
+
+/// Equal blocks that directly follow each other, such as those of a zero-filled region.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct Run {
+    offset: u64,
+    blocks: u64,
+}
+
+impl Run {
+    fn contains(&self, offset: u64, window: usize) -> bool {
+        let window = window as u64;
+        offset
+            .checked_sub(self.offset)
+            .is_some_and(|distance| distance % window == 0 && distance / window < self.blocks)
+    }
+}
+
+/// Choose between equal blocks. One at the same offset may not have to be copied at all,
+/// and one that follows the last copy extends that. The order of `runs` is that of offsets.
+fn best_offset(runs: &[Run], window: usize, preferred: [u64; 2]) -> Option<u64> {
+    preferred
+        .iter()
+        .copied()
+        .find(|&offset| {
+            let after = runs.partition_point(|run| run.offset <= offset);
+            after > 0 && runs[after - 1].contains(offset, window)
+        })
+        .or_else(|| runs.first().map(|run| run.offset))
 }
 
 /// Create the "signature" of a file, essentially a content-indexed
@@ -105,10 +134,11 @@ pub fn signature<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
     mut r: R,
     mut block: B,
 ) -> Result<Signature, std::io::Error> {
-    let mut chunks = HashMap::new();
+    let mut chunks: HashMap<u32, HashMap<Blake2b, Vec<Run>>> = HashMap::new();
 
     let mut i = 0;
     let block = block.as_mut();
+    let window = block.len() as u64;
     let mut eof = false;
     while !eof {
         let mut j = 0;
@@ -121,16 +151,27 @@ pub fn signature<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
             j += r
         }
         let block = &block[..j];
+        if block.is_empty() {
+            break;
+        }
         let hash = adler32::RollingAdler32::from_buffer(block);
         let mut blake2 = [0; BLAKE2_SIZE];
         blake2.clone_from_slice(blake2_rfc::blake2b::blake2b(BLAKE2_SIZE, &[], &block).as_bytes());
         //println!("{:?} {:?}", block, blake2);
-        chunks
+        let runs = chunks
             .entry(hash.hash())
-            .or_insert(HashMap::new())
-            .insert(Blake2b(blake2), i);
+            .or_default()
+            .entry(Blake2b(blake2))
+            .or_default();
+        match runs.last_mut() {
+            Some(run) if run.offset + run.blocks * window == i => run.blocks += 1,
+            _ => runs.push(Run {
+                offset: i,
+                blocks: 1,
+            }),
+        }
 
-        i += block.len()
+        i += block.len() as u64
     }
 
     Ok(Signature {
@@ -182,7 +223,8 @@ pub enum DeltaOp {
 /// of the protocol, `r` is the local file when downloading, and the
 /// remote file when uploading.
 ///
-/// `block` must be a buffer the same size as `sig.window`.
+/// `block` must be a buffer the same size as `sig.window`. This reads single bytes, so `r`
+/// should be buffered.
 #[cfg(test)]
 pub fn compare<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
     sig: &Signature,
@@ -204,6 +246,8 @@ pub fn compare<R: Read, B: AsRef<[u8]> + AsMut<[u8]>>(
     })
 }
 
+/// Compare a signature with a file, and pass on the differences as they are found. This
+/// reads single bytes, so `r` should be buffered.
 pub fn compare_stream<R, B, F>(
     sig: &Signature,
     mut r: R,
@@ -235,6 +279,9 @@ where
         ));
     }
     let max_literal_bytes = max_literal_bytes.max(1);
+    // Where the current block starts, and where in the source the last copy ended.
+    let mut position = 0;
+    let mut copied_to = 0;
 
     while st.block_len > 0 {
         let mut hash = {
@@ -256,15 +303,23 @@ where
 
         // Starting from the current block (with hash `hash`), find
         // the next block with a hash that appears in the signature.
-        loop {
-            if let Some(index) = matching_index(&st, sig, &block, &hash) {
+        while st.block_len > 0 {
+            if let Some(runs) = matching_blocks(&st, sig, &block, &hash) {
+                let Some(offset) = best_offset(runs, sig.window, [position, copied_to]) else {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "signature has a block without an offset",
+                    ));
+                };
                 if !st.pending.is_empty() {
                     emit(DeltaOp::Literal(std::mem::replace(
                         &mut st.pending,
                         Vec::new(),
                     )))?;
                 }
-                emit(DeltaOp::FromSource(index as u64))?;
+                emit(DeltaOp::FromSource(offset))?;
+                position += st.block_len as u64;
+                copied_to = offset.saturating_add(st.block_len as u64);
                 break;
             }
             // The blocks are not equal. Move the hash by one byte
@@ -275,16 +330,14 @@ where
             if r > 0 {
                 // If there are still bytes to read, update the hash.
                 hash.update(block[st.block_oldest]);
-            } else if st.block_len > 0 {
+            } else {
                 // Else, just shrink the window, so that the current
                 // block's blake2 hash can be compared with the
                 // signature.
                 st.block_len -= 1;
-            } else {
-                // We're done reading the file.
-                break;
             }
             st.pending.push(oldest);
+            position += 1;
             if st.pending.len() >= max_literal_bytes {
                 emit(DeltaOp::Literal(std::mem::replace(
                     &mut st.pending,
@@ -306,12 +359,12 @@ where
     Ok(())
 }
 
-fn matching_index(
+fn matching_blocks<'a>(
     st: &State,
-    sig: &Signature,
+    sig: &'a Signature,
     block: &[u8],
     hash: &adler32::RollingAdler32,
-) -> Option<usize> {
+) -> Option<&'a [Run]> {
     if let Some(h) = sig.chunks.get(&hash.hash()) {
         let blake2 = {
             let mut b = blake2_rfc::blake2b::Blake2b::new(BLAKE2_SIZE);
@@ -324,8 +377,8 @@ fn matching_index(
             b.finalize()
         };
 
-        if let Some(&index) = h.get(blake2.as_bytes()) {
-            return Some(index);
+        if let Some(runs) = h.get(blake2.as_bytes()) {
+            return Some(runs);
         }
     }
     None
@@ -436,6 +489,86 @@ mod tests {
                 panic!("different");
             }
         }
+    }
+
+    fn delta(source: &[u8], modified: &[u8]) -> Vec<Block> {
+        let sig = signature(source, [0; WINDOW]).unwrap();
+        let delta = compare(&sig, modified, [0; WINDOW]).unwrap();
+        let mut restored = Vec::new();
+        let source = std::io::Cursor::new(source);
+        restore_seek(&mut restored, source, [0; WINDOW], &delta).unwrap();
+        assert_eq!(restored, modified);
+        delta.blocks
+    }
+
+    fn copies(offsets: &[usize]) -> Vec<Block> {
+        offsets
+            .iter()
+            .map(|offset| Block::FromSource(*offset as u64))
+            .collect()
+    }
+
+    #[test]
+    fn files_of_whole_windows_have_no_empty_block() {
+        let source: Vec<u8> = (0..WINDOW as u8 * 3).collect();
+        let sig = signature(&source[..], [0; WINDOW]).unwrap();
+        let blocks = sig.chunks.values().map(HashMap::len).sum::<usize>();
+        assert_eq!(blocks, 3);
+        assert_eq!(delta(&source, &source), copies(&[0, WINDOW, 2 * WINDOW]));
+
+        let sig = signature(&b""[..], [0; WINDOW]).unwrap();
+        assert!(sig.chunks.is_empty());
+    }
+
+    #[test]
+    fn empty_files_have_no_differences() {
+        for source in [&b""[..], b"short", &[7; WINDOW], &[7; WINDOW * 2 + 1]] {
+            assert_eq!(delta(source, b""), vec![]);
+        }
+        assert_eq!(delta(b"", b"new"), vec![Block::Literal(b"new".to_vec())]);
+    }
+
+    #[test]
+    fn repeated_blocks_match_at_the_same_offset() {
+        // Zeros, something else, and zeros again.
+        let mut source = vec![0; WINDOW * 8];
+        source[WINDOW * 3..WINDOW * 4].fill(1);
+        let sig = signature(&source[..], [0; WINDOW]).unwrap();
+        let mut runs: Vec<_> = sig.chunks.values().flat_map(HashMap::values).collect();
+        runs.sort_by_key(|runs| runs.len());
+        assert_eq!(runs[1].len(), 2);
+        let all: Vec<_> = (0..8).map(|block| block * WINDOW).collect();
+        assert_eq!(delta(&source, &source), copies(&all));
+
+        // Changing one block leaves all others where they are.
+        let mut modified = source.clone();
+        modified[WINDOW * 5..WINDOW * 6].fill(2);
+        let mut expected = copies(&all);
+        expected[5] = Block::Literal(vec![2; WINDOW]);
+        assert_eq!(delta(&source, &modified), expected);
+
+        // After an insertion, consecutive blocks still give one copy.
+        let mut shifted = vec![3; 5];
+        shifted.extend(&source[..WINDOW * 3]);
+        let mut expected = vec![Block::Literal(vec![3; 5])];
+        expected.extend(copies(&[0, WINDOW, WINDOW * 2]));
+        assert_eq!(delta(&source, &shifted), expected);
+
+        // Without either, it is the first one.
+        assert_eq!(
+            best_offset(sig_runs(&sig), WINDOW, [7, 9]),
+            Some(0),
+            "{:?}",
+            sig
+        );
+    }
+
+    fn sig_runs(sig: &Signature) -> &[Run] {
+        sig.chunks
+            .values()
+            .flat_map(HashMap::values)
+            .max_by_key(|runs| runs.len())
+            .unwrap()
     }
 
     #[test]

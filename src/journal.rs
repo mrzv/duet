@@ -280,10 +280,10 @@ pub(crate) struct Journal {
     identity: FileIdentity,
     length: u64,
     records_digest: [u8; 32],
-    /// The directories that may still have a temporary mode.
     /// Whether it was opened after the sync had committed, which only recovery does to
     /// change modes.
     committed: bool,
+    /// The directories that may still have a temporary mode.
     dir_modes: BTreeMap<PathBuf, DirMode>,
     done: u64,
 }
@@ -1051,6 +1051,8 @@ fn slot(index: usize, status: &str, digest: [u8; 32], phase: Phase) -> String {
 
 /// Check everything in an open journal, without holding all of it in memory.
 fn scan_file(file: &mut fs::File) -> Result<Contents> {
+    #[cfg(test)]
+    tests::SCANS.with(|scans| scans.set(scans.get() + 1));
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
     let contents = scan(BufReader::new(Read::by_ref(file).take(length)))?;
@@ -1376,6 +1378,11 @@ mod tests {
 
     const ATTEMPT: &str = "attempt";
 
+    thread_local! {
+        /// How often this thread has read a whole journal.
+        pub(super) static SCANS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    }
+
     struct Case {
         dir: tempfile::TempDir,
         root: PathBuf,
@@ -1514,6 +1521,29 @@ mod tests {
         assert!(journal.advance(Phase::Finished).is_err());
         assert_eq!(fs::metadata(&case.path).unwrap().len(), length);
         assert!(Journal::open(&case.state, "other").is_err());
+    }
+
+    #[test]
+    fn only_phase_changes_read_the_whole_journal() {
+        let case = Case::new();
+        let mut journal = case.create(&[], Phase::Preparing);
+        SCANS.with(|scans| scans.set(0));
+        for ino in 0..10 {
+            let mode = DirMode {
+                identity: directory(ino),
+                temporary: 0o755,
+                intended: 0o555,
+            };
+            let path = PathBuf::from(format!("dir-{ino}"));
+            journal.record_dir_mode(&path, mode, true).unwrap();
+            journal.sync().unwrap();
+        }
+        assert_eq!(SCANS.with(|scans| scans.get()), 0);
+
+        journal.advance(Phase::Preparing).unwrap();
+
+        assert_eq!(SCANS.with(|scans| scans.get()), 2);
+        assert_eq!(read(&case.path).unwrap().dir_modes.len(), 10);
     }
 
     #[test]

@@ -498,6 +498,72 @@ fn parse_interactive_byte(byte: u8) -> InteractiveKey {
     }
 }
 
+/// Whether there is something to read before the timeout.
+#[cfg(unix)]
+fn wait_for_input(fd: std::os::fd::RawFd, timeout_ms: Option<i32>) -> std::io::Result<bool> {
+    let mut input = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut input, 1, timeout_ms.unwrap_or(-1)) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if input.revents & libc::POLLNVAL != 0 {
+            return poll_unsupported(fd, timeout_ms);
+        }
+        // Reading finds out about the end of the input and errors, too.
+        return Ok(ready > 0);
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn poll_unsupported(_fd: std::os::fd::RawFd, _timeout_ms: Option<i32>) -> std::io::Result<bool> {
+    Err(std::io::Error::from_raw_os_error(libc::EBADF))
+}
+
+/// There, `poll` does not support all devices.
+#[cfg(target_vendor = "apple")]
+fn poll_unsupported(fd: std::os::fd::RawFd, timeout_ms: Option<i32>) -> std::io::Result<bool> {
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    loop {
+        let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
+        let mut timeout = libc::timeval {
+            tv_sec: (timeout_ms.unwrap_or(0) / 1000) as _,
+            tv_usec: ((timeout_ms.unwrap_or(0) % 1000) * 1000) as _,
+        };
+        let ready = unsafe {
+            libc::FD_SET(fd, &mut read_set);
+            libc::select(
+                fd + 1,
+                &mut read_set,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                if timeout_ms.is_some() {
+                    &mut timeout
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        if ready >= 0 {
+            return Ok(ready > 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn read_unix_interactive_key() -> std::io::Result<InteractiveKey> {
     use std::os::fd::{AsRawFd, RawFd};
@@ -557,51 +623,6 @@ fn read_unix_interactive_key() -> std::io::Result<InteractiveKey> {
                 .write(true)
                 .open("/dev/tty")?;
             Ok(TerminalInput::Tty(tty))
-        }
-    }
-
-    fn wait_for_input(fd: RawFd, timeout_ms: Option<i32>) -> std::io::Result<bool> {
-        if fd < 0 || fd as usize >= libc::FD_SETSIZE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "terminal file descriptor is too large for select",
-            ));
-        }
-        loop {
-            let mut read_set: libc::fd_set = unsafe { std::mem::zeroed() };
-            unsafe {
-                libc::FD_ZERO(&mut read_set);
-                libc::FD_SET(fd, &mut read_set);
-            }
-            let mut timeout_storage;
-            let timeout_ptr = if let Some(timeout_ms) = timeout_ms {
-                timeout_storage = libc::timeval {
-                    tv_sec: (timeout_ms / 1000) as _,
-                    tv_usec: ((timeout_ms % 1000) * 1000) as _,
-                };
-                &mut timeout_storage as *mut libc::timeval
-            } else {
-                std::ptr::null_mut()
-            };
-            let result = unsafe {
-                libc::select(
-                    fd + 1,
-                    &mut read_set,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    timeout_ptr,
-                )
-            };
-            if result < 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-                continue;
-            }
-            if result < 0 {
-                return Err(std::io::Error::last_os_error());
-            } else {
-                return Ok(result > 0 && unsafe { libc::FD_ISSET(fd, &read_set) });
-            }
         }
     }
 
@@ -704,6 +725,67 @@ mod tests {
 
     fn entry(path: &str, checksum: u32) -> DirEntryWithMeta {
         DirEntryWithMeta::test_file(PathBuf::from(path), checksum)
+    }
+
+    /// Wait for input from descriptors that are at least as large as the given one.
+    fn await_input_from(lowest: libc::c_int) {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let fd = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
+        assert!(fd >= lowest, "{}", std::io::Error::last_os_error());
+        let input = unsafe { std::fs::File::from_raw_fd(fd) };
+        assert!(!wait_for_input(fd, Some(0)).unwrap());
+        writer.write_all(b"x").unwrap();
+        assert!(wait_for_input(fd, Some(0)).unwrap());
+        assert!(wait_for_input(fd, None).unwrap());
+        reader.read_exact(&mut [0]).unwrap();
+        // The end of the input has to be read, too.
+        drop(writer);
+        assert!(wait_for_input(fd, None).unwrap());
+        drop(input);
+    }
+
+    #[test]
+    fn input_is_awaited() {
+        await_input_from(0);
+        // Nothing opens this many files.
+        assert!(wait_for_input(libc::c_int::MAX, Some(0)).is_err());
+    }
+
+    /// This needs another limit on open files, which other tests must not notice. It runs
+    /// this very test in a process of its own to set that.
+    #[test]
+    fn input_is_awaited_on_descriptors_that_select_cannot_handle() {
+        const IS_CHILD: &str = "DUET_TEST_LARGE_DESCRIPTORS";
+        let lowest = libc::FD_SETSIZE as libc::rlim_t;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(result, 0);
+        if limit.rlim_max <= lowest {
+            eprintln!("skipped: this process cannot open enough files");
+            return;
+        }
+        if std::env::var_os(IS_CHILD).is_some() {
+            limit.rlim_cur = limit.rlim_cur.max(lowest + 1);
+            let result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            assert_eq!(result, 0);
+            await_input_from(lowest as libc::c_int);
+            return;
+        }
+        let name = "input_is_awaited_on_descriptors_that_select_cannot_handle";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("resolution::tests::{name}")])
+            .env(IS_CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}", text);
+        assert!(text.contains("1 passed"), "{}", text);
     }
 
     #[test]

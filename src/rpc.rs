@@ -112,7 +112,8 @@ rpc_methods! {
     ) -> sync::ApplyPreflightReport;
     fn preflight_apply(actions: Actions, options: sync::ApplyOptions) -> ();
     fn set_staging_policy(policy: sync::StagingPolicy) -> ();
-    fn staging_filesystem_info() -> sync::StagingFilesystemInfo;
+    /// Finding out whether files can be cloned creates some in the sync root.
+    fn staging_filesystem_info(probe_clones: bool) -> sync::StagingFilesystemInfo;
     /// Find the files among `paths` that have other hard links. The client plans staging
     /// space for these, so later applies refuse to copy any others.
     fn hard_linked_files(paths: Vec<PathBuf>) -> HashSet<PathBuf>;
@@ -709,9 +710,17 @@ impl DuetServer {
         Ok(())
     }
 
-    fn staging_filesystem_info(&self) -> Result<sync::StagingFilesystemInfo, RpcError> {
+    fn staging_filesystem_info(
+        &self,
+        probe_clones: bool,
+    ) -> Result<sync::StagingFilesystemInfo, RpcError> {
         let root = self.root("report staging filesystem capacity")?;
-        sync::staging_filesystem_info_with_clone_probe(root).map_err(|error| {
+        let info = if probe_clones {
+            sync::staging_filesystem_info_with_clone_probe(root)
+        } else {
+            sync::staging_filesystem_info(root)
+        };
+        info.map_err(|error| {
             rpc_report_error("report staging filesystem capacity", self.base(), error)
         })
     }
@@ -1415,7 +1424,7 @@ mod tests {
     #[test]
     fn staging_capacity_requires_an_initialized_base() {
         let server = DuetServer::new().unwrap();
-        let error = server.staging_filesystem_info().unwrap_err();
+        let error = server.staging_filesystem_info(true).unwrap_err();
 
         assert!(error.to_string().contains("base is not initialized"));
     }
@@ -1428,7 +1437,7 @@ mod tests {
             .set_base(dir.path().to_string_lossy().into_owned())
             .unwrap();
 
-        let info = server.staging_filesystem_info().unwrap();
+        let info = server.staging_filesystem_info(true).unwrap();
         assert!(info.total_bytes > 0);
         assert!(info.block_size > 0);
         assert!(info.available_bytes <= info.total_bytes);
@@ -2203,7 +2212,7 @@ mod tests {
 
         let info = client.server_info().await.unwrap();
         assert_eq!(info.duet_version, built_info::PKG_VERSION);
-        let error = client.staging_filesystem_info().await.unwrap_err();
+        let error = client.staging_filesystem_info(false).await.unwrap_err();
         assert_eq!(error.kind, RpcErrorKind::Operation);
         assert!(error.to_string().contains("not initialized"), "{}", error);
 

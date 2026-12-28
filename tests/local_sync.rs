@@ -167,14 +167,18 @@ impl SyncCase {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(duet_bin())
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(duet_bin());
+        command
             .arg("--profile-file")
             .arg(&self.profile)
             .args(args)
             .env("NO_COLOR", "1")
-            .env("HOME", &self.home)
-            .output()
-            .unwrap()
+            .env("HOME", &self.home);
+        command
     }
 }
 
@@ -616,6 +620,116 @@ fn checkpointed_staging_runs_multiple_bidirectional_waves() {
     assert_success(case.sync_with_args(&["--staging-limit", "4KiB"]));
 }
 
+/// The contents of a new directory only have to fit into the staging limit one by one.
+#[test]
+fn new_directories_can_be_larger_than_the_staging_limit() {
+    for local_source in [true, false] {
+        for bits in [0o755, 0o555, 0o2750] {
+            let case = SyncCase::new_with_rules("+.\n");
+            let (source, destination) = source_and_destination(&case, local_source);
+            // A file makes room for one of the directories.
+            write(&source.join("replaced"), "file");
+            assert_success(case.sync());
+            fs::remove_file(source.join("replaced")).unwrap();
+            for directory in ["new", "replaced"] {
+                let directory = source.join(directory);
+                fs::create_dir(&directory).unwrap();
+                write(&directory.join("a"), &"a".repeat(3000));
+                write(&directory.join("b"), &"b".repeat(3000));
+                chmod(&directory, bits);
+                let mtime = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+                filetime::set_file_mtime(&directory, mtime).unwrap();
+            }
+
+            assert_success(case.sync_with_args(&["--staging-limit", "4096"]));
+
+            assert_eq!(paired_headers(&case)[0].generation, 1 + 4);
+            for directory in ["new", "replaced"] {
+                let metadata = fs::metadata(destination.join(directory)).unwrap();
+                assert_eq!(metadata.mode() & 0o7777, bits);
+                assert_eq!(metadata.mtime(), 1_000_000_000);
+            }
+            assert_in_sync(&case);
+            for root in [&source, &destination] {
+                chmod(&root.join("new"), 0o755);
+                chmod(&root.join("replaced"), 0o755);
+            }
+        }
+    }
+}
+
+#[test]
+fn existing_directories_change_their_mode_after_several_waves() {
+    for (before, after) in [(0o555, 0o755), (0o755, 0o555)] {
+        let case = SyncCase::new_with_rules("+.\n");
+        for root in [&case.local, &case.remote] {
+            fs::create_dir(root.join("dir")).unwrap();
+            chmod(&root.join("dir"), before);
+        }
+        assert_success(case.sync());
+        chmod(&case.local.join("dir"), 0o755);
+        write(&case.local.join("dir/a"), &"a".repeat(3000));
+        write(&case.local.join("dir/b"), &"b".repeat(3000));
+        chmod(&case.local.join("dir"), after);
+
+        assert_success(case.sync_with_args(&["--staging-limit", "4096"]));
+
+        assert_eq!(mode(&case.remote.join("dir")), after);
+        assert_in_sync(&case);
+        for root in [&case.local, &case.remote] {
+            chmod(&root.join("dir"), 0o755);
+        }
+    }
+}
+
+/// A directory stays private until everything in it has arrived.
+#[test]
+fn partly_filled_directories_are_finished_by_the_next_sync() {
+    // The last mode is private even without this. A replaced file must not matter.
+    for (bits, private) in [(0o555, 0o700), (0o700, 0o1700)] {
+        for replaces_file in [false, true] {
+            let case = SyncCase::new_with_rules("+.\n");
+            let (source, destination) = (case.local.join("dir"), case.remote.join("dir"));
+            write(&case.local.join("other"), "other");
+            if replaces_file {
+                write(&source, "file");
+            }
+            assert_success(case.sync());
+            if replaces_file {
+                fs::remove_file(&source).unwrap();
+            }
+            fs::create_dir(&source).unwrap();
+            for file in ["a", "b", "c", "d"] {
+                write(&source.join(file), &file.repeat(3000));
+            }
+            chmod(&source, bits);
+            let mtime = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            filetime::set_file_mtime(&source, mtime).unwrap();
+
+            let interrupt_after = |file: &str| {
+                let mut sync = case.command(&["-b", "--staging-limit", "4096"]);
+                sync.env("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS", "30000");
+                let done = || destination.join(file).exists();
+                let (status, output) = run_on_terminal(sync, &[], done);
+                assert_eq!(status.code(), Some(6), "{}", output);
+                assert!(!destination.join("d").exists(), "{}", output);
+                assert_eq!(mode(&destination), private);
+            };
+            interrupt_after("a");
+            interrupt_after("b");
+            assert_success(case.sync());
+
+            let metadata = fs::metadata(&destination).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, bits);
+            assert_eq!(metadata.mtime(), 1_000_000_000);
+            assert_in_sync(&case);
+            for directory in [&source, &destination] {
+                chmod(directory, 0o755);
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_migration_reports_metadata_hidden_adler_collision() {
     let case = SyncCase::new();
@@ -717,6 +831,182 @@ fn dry_run_does_not_apply_changes() {
 
     assert_success(output);
     assert!(!case.remote.join("a.txt").exists());
+}
+
+/// When everything at or below `root` was last changed in any way.
+fn change_times(root: &Path) -> Vec<(PathBuf, [i64; 4])> {
+    let mut paths = vec![root.to_path_buf()];
+    paths.extend(tree(root).into_keys().map(|path| root.join(path)));
+    let times = |path: PathBuf| {
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let times = [
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ];
+        (path, times)
+    };
+    paths.into_iter().map(times).collect()
+}
+
+#[test]
+fn dry_run_does_not_touch_either_root() {
+    let case = SyncCase::new_with_rules("+.\n");
+    let roots = [&case.local, &case.remote];
+    for file in ["to-local", "to-remote", "removed", "kept"] {
+        write(&case.local.join(file), &"old".repeat(3000));
+    }
+    assert_success(case.sync());
+    write(&case.remote.join("to-local"), &"new".repeat(3000));
+    write(&case.local.join("to-remote"), &"new".repeat(3000));
+    fs::remove_file(case.local.join("removed")).unwrap();
+    fs::create_dir(case.local.join("added")).unwrap();
+    write(&case.local.join("added/file"), "added");
+
+    for bits in [0o755, 0o555] {
+        for root in roots {
+            chmod(root, bits);
+        }
+        let before = roots.map(|root| change_times(root));
+        // Any change from now on has another time.
+        std::thread::sleep(Duration::from_millis(20));
+        for args in [
+            &["--dry-run"][..],
+            &["--dry-run", "--staging-limit", "4096"],
+        ] {
+            assert_success(case.sync_with_args(args));
+            assert_eq!(roots.map(|root| change_times(root)), before);
+        }
+    }
+    for root in roots {
+        chmod(root, 0o755);
+    }
+}
+
+/// Whether a filesystem can clone files is only known after creating some.
+#[test]
+fn dry_run_says_that_it_did_not_test_cloning() {
+    let case = SyncCase::new();
+    write(&case.local.join("a.txt"), &"old".repeat(3000));
+    assert_success(case.sync());
+    write(&case.local.join("a.txt"), &"new".repeat(3000));
+
+    let sync = |args: &[&str], available: u64| {
+        let mut command = case.command(&[args, &["-b"]].concat());
+        // The server inherits it.
+        command.env("DUET_TEST_AVAILABLE_BYTES", available.to_string());
+        command.output().unwrap()
+    };
+
+    // Nothing can be written without a free block, not even into a clone.
+    for args in [&["--dry-run"][..], &[]] {
+        assert_refused(sync(args, 0), "not enough free space");
+    }
+
+    let output = sync(&["--dry-run"], 8192);
+    let text = combined_output(&output);
+    assert_success(output);
+    let note = "Note: the remote side has too little space";
+    assert!(text.contains(note), "{}", text);
+}
+
+#[test]
+fn dry_run_shows_what_would_be_pruned() {
+    for local_source in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n\n[prune]\ncache\n");
+        let (source, destination) = source_and_destination(&case, local_source);
+        fs::create_dir(source.join("dir")).unwrap();
+        write(&source.join("dir/tracked"), "tracked");
+        write(&source.join("kept"), "kept");
+        assert_success(case.sync());
+        fs::remove_dir_all(source.join("dir")).unwrap();
+        write(&destination.join("dir/cache"), "cache");
+
+        let output = case.sync_with_args(&["--dry-run"]);
+
+        let text = combined_output(&output);
+        assert_success(output);
+        assert!(text.contains("dir/cache matched \"cache\""), "{}", text);
+        assert!(text.contains("will prune"), "{}", text);
+        assert_eq!(read(&destination.join("dir/cache")), "cache");
+        assert_success(case.sync());
+        assert!(!destination.join("dir").exists());
+    }
+}
+
+/// Changes that write no contents do not need any of the space that has to stay free.
+#[test]
+fn syncs_without_contents_work_on_full_filesystems() {
+    let case = SyncCase::new_with_rules("+.\n");
+    for file in ["kept", "removed", "private"] {
+        write(&case.local.join(file), file);
+    }
+    assert_success(case.sync());
+    let full = ["--staging-reserve", "18EB"];
+    let dry_run = ["--staging-reserve", "18EB", "--dry-run"];
+
+    fs::remove_file(case.local.join("removed")).unwrap();
+    chmod(&case.local.join("private"), 0o600);
+    fs::create_dir(case.local.join("directory")).unwrap();
+    write(&case.local.join("empty"), "");
+    assert_success(case.sync_with_args(&dry_run));
+    assert_success(case.sync_with_args(&full));
+    assert_in_sync(&case);
+
+    write(&case.local.join("not-empty"), "x");
+    for args in [&dry_run[..], &full] {
+        assert_refused(case.sync_with_args(args), "minimum free-space reserve");
+    }
+    assert!(!case.remote.join("not-empty").exists());
+}
+
+/// Neither scanning nor hashing nor staging may open more files than the process can.
+#[test]
+fn many_files_can_be_synchronized_with_few_descriptors() {
+    let case = SyncCase::new_with_rules("+.\n");
+    for (root, name) in [(&case.local, "l"), (&case.remote, "r")] {
+        for directory in 0..150 {
+            let directory = root.join(format!("{name}{directory}/nested"));
+            fs::create_dir_all(&directory).unwrap();
+            for file in ["a", "b"] {
+                write(&directory.join(file), file);
+            }
+            // Hashing it takes long enough for others to start meanwhile.
+            let large = fs::File::create(directory.join("large")).unwrap();
+            large.set_len(32 * 1024).unwrap();
+        }
+    }
+    let sync = || {
+        let mut command = case.command(&["-b"]);
+        // More than the limit allows, even if there are few processors.
+        command.env("DUET_HASH_WORKERS", "64");
+        // The server inherits both.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                let limit = libc::rlimit {
+                    rlim_cur: 48,
+                    rlim_max: 48,
+                };
+                match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        command.output().unwrap()
+    };
+
+    assert_success(sync());
+    assert_eq!(tree(&case.local), tree(&case.remote));
+    for directory in 0..150 {
+        write(
+            &case.local.join(format!("r{directory}/nested/a")),
+            "changed",
+        );
+    }
+    assert_success(sync());
+    assert_in_sync(&case);
 }
 
 #[test]
@@ -902,7 +1192,7 @@ fn debug_info_reports_versions_and_tuning() {
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("client version:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 4"), "{}", stdout);
+    assert!(stdout.contains("protocol: 5"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
 }
@@ -943,7 +1233,7 @@ fn named_profile_debug_info_reports_versions_and_tuning() {
     assert_success(output);
     assert!(stdout.contains("Debug information:"), "{}", stdout);
     assert!(stdout.contains("server version:"), "{}", stdout);
-    assert!(stdout.contains("protocol: 4"), "{}", stdout);
+    assert!(stdout.contains("protocol: 5"), "{}", stdout);
     assert!(stdout.contains("sync tuning:"), "{}", stdout);
     assert!(stdout.contains("detail-batch-frames=256"), "{}", stdout);
     assert_eq!(read(&remote.join("a.txt")), "from local");
@@ -2176,7 +2466,7 @@ fn other_protocol_versions_are_refused() {
     assert!(!output.status.success());
     let output = combined_output(&output);
     assert!(output.contains("speaks version 2"), "{}", output);
-    assert!(output.contains("needs version 4"), "{}", output);
+    assert!(output.contains("needs version 5"), "{}", output);
     assert!(elapsed < Duration::from_secs(4), "{:?}", elapsed);
     assert!(!case.remote.join("a.txt").exists());
 }
@@ -2200,7 +2490,7 @@ fn servers_refuse_clients_that_do_not_speak_the_protocol() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("does not speak protocol 4"), "{}", stderr);
+    assert!(stderr.contains("does not speak protocol 5"), "{}", stderr);
     // The log names synchronized files.
     let log = home.path().join(".config/duet/remote.log");
     assert_eq!(fs::metadata(log).unwrap().mode() & 0o7777, 0o600);

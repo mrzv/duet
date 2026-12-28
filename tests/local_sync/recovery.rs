@@ -8,21 +8,11 @@ const LEFT: (&str, &[u8]) = ("left/l = update local", b"l");
 const RIGHT: (&str, &[u8]) = ("left/l = update local", b"r");
 const CONFIRM: (&str, &[u8]) = ("Do you want to continue?", b"y");
 
-fn command(case: &SyncCase, args: &[&str]) -> Command {
-    let mut command = Command::new(duet_bin());
-    command
-        .arg("--profile-file")
-        .arg(&case.profile)
-        .args(args)
-        .env("NO_COLOR", "1")
-        .env("HOME", &case.home);
-    command
-}
-
 /// Let the process of one side die right after its nth change. The other side then
 /// finishes the same phase.
 fn crash_after_change(case: &SyncCase, side: &str, changes: usize) {
-    let output = command(case, &["-b"])
+    let output = case
+        .command(&["-b"])
         .env("DUET_TEST_CRASH_AFTER_CHANGES", format!("{side}:{changes}"))
         .output()
         .unwrap();
@@ -54,7 +44,8 @@ fn wait_for_exit(case: &SyncCase) {
 
 /// Kill the client once every journal is in `phase`.
 fn kill_in_phase(case: &SyncCase, pause: &str, phase: &str) {
-    let mut child = command(case, &["-b"])
+    let mut child = case
+        .command(&["-b"])
         .env(pause, "30000")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -513,7 +504,7 @@ fn decisions_survive_an_interruption_between_waves() {
     fs::remove_file(states(&case)[1].clone()).unwrap();
 
     // Update `a` and `c` on the right, and `b` and `d` on the left.
-    let mut sync = command(&case, &["--staging-limit", "4KiB"]);
+    let mut sync = case.command(&["--staging-limit", "4KiB"]);
     sync.env("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS", "30000");
     let (status, output) = run_on_terminal(sync, &[RIGHT, LEFT, RIGHT, LEFT, CONFIRM], || {
         fs::read_to_string(case.remote.join("a")).map_or(false, |contents| contents == new("a"))
@@ -559,7 +550,7 @@ fn pending_additions_and_deletions_survive_an_interruption_between_waves() {
     }
     fs::remove_file(states(&case)[1].clone()).unwrap();
 
-    let mut sync = command(&case, &["--staging-limit", "4KiB"]);
+    let mut sync = case.command(&["--staging-limit", "4KiB"]);
     sync.env("DUET_TEST_PAUSE_AFTER_STAGED_COMMIT_MS", "30000");
     let answers = [RIGHT, RIGHT, LEFT, RIGHT, LEFT, CONFIRM];
     let (status, output) = run_on_terminal(sync, &answers, || {
@@ -645,7 +636,8 @@ fn ignored_entries_with_any_name_can_be_pruned() {
     write(&gone.join("cache\nfile"), "ignored");
     fs::remove_dir_all(case.local.join("gone")).unwrap();
 
-    let output = command(&case, &["-b", "--allow-bulk-delete"])
+    let output = case
+        .command(&["-b", "--allow-bulk-delete"])
         .env("DUET_TEST_CRASH_AFTER_CHANGES", "remote:2")
         .output()
         .unwrap();

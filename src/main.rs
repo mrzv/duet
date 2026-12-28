@@ -5,6 +5,7 @@ mod cli;
 mod commands;
 mod inbound;
 mod journal;
+mod limits;
 mod orchestrator;
 mod performance;
 mod profile;

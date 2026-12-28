@@ -60,10 +60,15 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 use log;
 
+use crate::limits;
 use crate::profile::Ignore;
 use crate::root::{directory_names, fstatat_nofollow, readlinkat, SyncRoot};
 use crate::sync_error::display_path;
 use regex::Regex;
+
+/// How many directories are read at once.
+const MAX_SCAN_WORKERS: usize = 64;
+
 pub type Regexes = Vec<Regex>;
 fn is_match(regexes: &Regexes, p: &Path) -> bool {
     if let Some(s) = p.file_name() {
@@ -583,6 +588,21 @@ impl DirEntryWithMeta {
         self.ino
     }
 
+    /// The same directory while only its owner can access it. It always has another mode,
+    /// so that a sync notices that it is unfinished, and then also sets its modification
+    /// time. The sticky bit has no effect if nobody else can write to a directory.
+    pub(crate) fn private_directory(&self) -> Self {
+        let private = if self.mode & 0o7777 == 0o700 {
+            0o1700
+        } else {
+            0o700
+        };
+        Self {
+            mode: self.mode & !0o7777 | private,
+            ..self.clone()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_mode(&mut self, mode: u32) {
         self.mode = mode;
@@ -839,6 +859,8 @@ fn read_directory(
         .root
         .open_listing(&path)
         .wrap_err_with(|| format!("unable to read directory {}", display_path(&path)))?;
+    #[cfg(test)]
+    let _open = tests::OpenListing::new(&context.base);
     // Another filesystem may have been mounted here since the parent was read. The
     // root decides which one is expected.
     let dev = directory
@@ -1004,6 +1026,59 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    /// Counts the listings that are open at once below one base, and makes them overlap.
+    pub(super) struct OpenListing(bool);
+
+    static OPEN_LISTINGS: std::sync::Mutex<Option<(PathBuf, usize, usize)>> =
+        std::sync::Mutex::new(None);
+
+    impl OpenListing {
+        pub(super) fn new(base: &Path) -> Self {
+            match OPEN_LISTINGS.lock().unwrap().as_mut() {
+                Some((counted, open, most)) if counted == base => {
+                    *open += 1;
+                    *most = *open.max(most);
+                }
+                _ => return Self(false),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Self(true)
+        }
+    }
+
+    impl Drop for OpenListing {
+        fn drop(&mut self) {
+            if self.0 {
+                OPEN_LISTINGS.lock().unwrap().as_mut().unwrap().1 -= 1;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scans_open_few_directories_with_a_low_descriptor_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in 0..100 {
+            std::fs::create_dir(dir.path().join(name.to_string())).unwrap();
+        }
+        for (soft_limit, expected) in [(48, 8), (4, 1), (1024, 64)] {
+            limits::tests::SOFT_LIMIT.with(|limit| limit.set(Some(soft_limit)));
+            *OPEN_LISTINGS.lock().unwrap() = Some((dir.path().to_path_buf(), 0, 0));
+            let (tx, mut rx) = mpsc::channel(1000);
+            let locations = vec![Location::Include(PathBuf::new())];
+
+            scan(dir.path(), "", &locations, &Vec::new(), tx)
+                .await
+                .unwrap();
+
+            let (_, open, most) = OPEN_LISTINGS.lock().unwrap().take().unwrap();
+            assert_eq!(open, 0);
+            assert!(most <= expected, "{} directories were open", most);
+            assert!(expected == 1 || most > 1);
+            assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 100);
+        }
+        limits::tests::SOFT_LIMIT.with(|limit| limit.set(None));
+    }
 
     fn test_job(path: impl Into<PathBuf>) -> ScanJob {
         ScanJob {
@@ -1714,7 +1789,8 @@ pub async fn scan_scope(
     ignore: &Ignore,
     tx: mpsc::Sender<DirEntryWithMeta>,
 ) -> Result<()> {
-    scan_scope_with_limit(root, scope, locations, ignore, tx, 64).await
+    let limit = limits::workers(MAX_SCAN_WORKERS, limits::DESCRIPTORS_PER_PATH);
+    scan_scope_with_limit(root, scope, locations, ignore, tx, limit).await
 }
 
 pub(crate) async fn scan_scope_with_limit(

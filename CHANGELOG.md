@@ -14,10 +14,16 @@
 
 ### Changed
 
-- Both sides must now run a Duet with the same protocol version, which is 4; upgrade them together. Compact messages with bounded sizes replace the previous RPC layer, and capabilities are no longer negotiated. `--debug-info` shows both versions and the tuning in use instead.
+- Both sides must now run a Duet with the same protocol version, which is 5; upgrade them together. Compact messages with bounded sizes replace the previous RPC layer, and capabilities are no longer negotiated. `--debug-info` shows both versions and the tuning in use instead.
 - Every sync now uses staged synchronization, including the one that upgrades V1 snapshots, which is no longer limited to a single wave. If such an upgrade is interrupted between waves, the next sync continues with the remaining changes. The other ways to apply changes are gone.
 - Recovery journals have a new V4 format, which older markers are not converted to: if an older release left one behind, Duet says so, and `duet recover --clear` moves it aside. File names are quoted, so that line breaks and other special characters cannot damage the journal. It lists every planned and finished change instead of the first 50, along with everything temporary that has to be cleaned up, and is only written to while it is the same private file. Digests cover every record, so that recovery never acts on a damaged one. Journals of any size are read in bounded pieces.
 - `duet recover` now says in a few lines whether files were changed, how far the sync got, and what to do next. `duet recover --clear` also cleans up, makes the next sync compare both sides in full if files may have changed, and moves a damaged journal aside instead of refusing to clear it. That is also the way out if the file system with the sync root has another device number since the interruption, because Duet then cannot tell whether it is the same directory. Deleting a journal by hand is never necessary.
+- `--staging-limit` now also applies within new directories, whose contents arrive in as many waves as they need instead of having to fit into one. Until the last of them, the directory is only accessible to its owner; then it gets its mode and modification time. The same goes for directories that replace a file or symlink, and existing directories change their mode after their contents. Directories that are removed, or replaced with a file or symlink, still change in one wave together with their contents, and so do new read-only directories whose contents go in both directions.
+- `--dry-run` no longer writes anything into either sync root, so it works on read-only ones. It therefore cannot tell whether the filesystem can clone files, and says so if the sync depends on that. Real syncs only test it if they modify files.
+- `--dry-run` now always lists what would be pruned from directories that are going to be removed, instead of only when something else prevents the removal.
+- Large modified files are compared much faster where they differ, because reading them no longer takes one system call per byte. Blocks that occur several times, such as long runs of zeros, are now matched at the same offset if possible, so that clones keep sharing them.
+- Files that a sync replaces, changes, or removes are hashed once before the commit, and only again if their identity, size, mode, or timestamps change afterwards, or if those are too recent or too coarse to show every change. Staged files are still hashed right before they are published.
+- The number of files that scanning, hashing, staging, and validation open at the same time now depends on the open file limit (`ulimit -n`).
 - Errors now say either that the sync stopped before modifying any files, or that it was interrupted while applying changes and which command recovers from that.
 - Directories replaced with regular files now use staged synchronization, so they respect `--staging-limit` and `--staging-reserve`, and an interruption before the commit leaves the directory untouched.
 - Changing the mode or modification time of a hard-linked file now replaces only the synchronized name, instead of also changing its other names. The private copy this takes counts toward `--staging-limit` and `--staging-reserve`.
@@ -43,6 +49,12 @@
 - Control characters in symlink targets, in lists of paths that block a removal, in recovery descriptions, in profile names, and in error messages are now escaped before they reach the terminal.
 
 ### Fixed
+- Fixed syncs that only delete files or change metadata being refused when the filesystem has less free space than the reserve, although `--dry-run` accepted them.
+- Fixed syncs that change a file through a clone being planned, and accepted by `--dry-run`, without the one free filesystem block that they need to start.
+- Fixed Ctrl+C and the connection to the server having to wait while the local side reads or writes files.
+- Fixed "too many open files" errors with a low open file limit.
+- Fixed a comparison of a large file continuing in the background after its sync had stopped.
+- Fixed prompts failing when the terminal has a file descriptor of 1024 or more.
 - Fixed interrupted syncs leaving read-only directories writable.
 - Fixed deletions being undone after both recovery markers of an interrupted sync had been cleared by hand; the next sync now reports such differences as conflicts.
 - Fixed file names with line breaks corrupting the recovery marker partway through a sync, and never matching `*` in `[ignore]` and `[prune]` patterns.

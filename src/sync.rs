@@ -4,18 +4,19 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::actions::Action;
 use crate::journal::{AttemptJournal, DirMode, Phase, PRUNE_PREFIX, STAGE_PREFIX};
+use crate::limits;
 use crate::profile::{Ignore, Prune};
 use crate::root::{
     cvt, directory_access_flag, fstatat_nofollow, open_directory_at, open_file_at, openat_file,
@@ -86,12 +87,27 @@ pub struct StagingBudget {
     pub reserve_bytes: u64,
     pub usable_bytes: u64,
     pub budget_bytes: u64,
+    /// What has to be available before anything is written, even into a clone.
+    pub block_size: u64,
     pub cow_clone_supported: bool,
+}
+
+impl StagingBudget {
+    /// Whether a wave can start to write that many bytes. Clones share an unknown part of
+    /// them with another file.
+    pub fn fits(&self, bytes: u64, clones: bool) -> bool {
+        bytes == 0
+            || self.usable_bytes >= self.block_size.max(1) && (clones || bytes <= self.usable_bytes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingWave {
     pub action_indices: Vec<usize>,
+    /// The directories that this wave creates, but a later one finishes.
+    begun_directories: HashSet<usize>,
+    /// The directories that an earlier wave has created.
+    finished_directories: HashSet<usize>,
     pub local_reconstructed_bytes: u64,
     pub remote_reconstructed_bytes: u64,
     pub local_staged_regular_outputs: usize,
@@ -110,6 +126,54 @@ pub struct StagingWavePlan {
     pub remote_reconstructed_bytes: u64,
     pub local_staged_regular_outputs: usize,
     pub remote_staged_regular_outputs: usize,
+}
+
+impl StagingWave {
+    /// The changes to make in this wave. A directory whose contents arrive in several waves
+    /// is private until the last one gives it its mode and modification time. Snapshots
+    /// saved in between record it like that, so that a later sync finishes it if this one
+    /// stops early.
+    pub fn actions(&self, all: &[Action]) -> Vec<Action> {
+        self.action_indices
+            .iter()
+            .map(|index| {
+                let action = &all[*index];
+                if self.begun_directories.contains(index) {
+                    map_change(action, |change| match change {
+                        Change::Added(new) => Change::Added(new.private_directory()),
+                        Change::Modified(old, new) => {
+                            Change::Modified(old.clone(), new.private_directory())
+                        }
+                        Change::Removed(old) => Change::Removed(old.clone()),
+                    })
+                } else if self.finished_directories.contains(index) {
+                    map_change(action, |change| match change {
+                        Change::Added(new) | Change::Modified(_, new) => {
+                            Change::Modified(new.private_directory(), new.clone())
+                        }
+                        Change::Removed(old) => Change::Removed(old.clone()),
+                    })
+                } else {
+                    action.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// Replace the change that an action makes on either side, if it makes one.
+fn map_change(action: &Action, map: impl FnOnce(&Change) -> Change) -> Action {
+    match action {
+        Action::Local(change) => Action::Local(map(change)),
+        Action::Remote(change) => Action::Remote(map(change)),
+        Action::ResolvedLocal(conflict, change) => {
+            Action::ResolvedLocal(conflict.clone(), map(change))
+        }
+        Action::ResolvedRemote(conflict, change) => {
+            Action::ResolvedRemote(conflict.clone(), map(change))
+        }
+        Action::Conflict(_, _) | Action::Identical(_, _) => action.clone(),
+    }
 }
 
 #[derive(Debug)]
@@ -181,22 +245,36 @@ pub fn plan_staging_waves(
     }
 
     let mut groups = Vec::new();
+    let mut directories = Vec::new();
     let mut start = 0;
+    // Directories that only gain contents go along with the first of those.
+    let mut leading = 0;
     while start < actions.len() {
         let mut end = start + 1;
         if action_has_directory_change(&actions[start]) {
-            while end < actions.len() && actions[end].path().starts_with(actions[start].path()) {
-                end += 1;
+            let below = descendants(actions, start);
+            if is_splittable_directory(&actions[start], &actions[below.clone()]) {
+                directories.push((start, below.end));
+                if end < actions.len() {
+                    start = end;
+                    leading += 1;
+                    continue;
+                }
+            } else {
+                end = below.end;
             }
         }
-        groups.push(staging_dependency_group(
+        let mut group = staging_dependency_group(
             actions,
             start,
             end,
             &hard_linked,
             local_budget,
             remote_budget,
-        )?);
+        )?;
+        group.action_indices.splice(0..0, start - leading..start);
+        groups.push(group);
+        leading = 0;
         start = end;
     }
 
@@ -272,7 +350,84 @@ pub fn plan_staging_waves(
     if let Some(wave) = pending {
         plan.waves.push(wave);
     }
+    split_directories(&mut plan.waves, actions, &directories);
     Ok(plan)
+}
+
+/// The actions below the path of another one, which directly follow it.
+fn descendants(actions: &[Action], index: usize) -> std::ops::Range<usize> {
+    let path = actions[index].path();
+    let below = actions[index + 1..].partition_point(|action| action.path().starts_with(path));
+    index + 1..index + 1 + below
+}
+
+/// Whether later waves can add to a directory after this action. Whatever removes a
+/// directory has to stay together with what empties it.
+fn is_splittable_directory(action: &Action, descendants: &[Action]) -> bool {
+    let results_in_directory = |change: &Change| match change {
+        Change::Added(new) | Change::Modified(_, new) => new.is_dir(),
+        Change::Removed(_) => false,
+    };
+    let (change, is_opposite): (_, fn(&Action) -> bool) = match action {
+        Action::Local(change) | Action::ResolvedLocal(_, change) => {
+            (change, |action| remote_change(action).is_some())
+        }
+        Action::Remote(change) | Action::ResolvedRemote(_, change) => {
+            (change, |action| applied_change(action).is_some())
+        }
+        Action::Identical(left, right) => {
+            return results_in_directory(left) && results_in_directory(right);
+        }
+        Action::Conflict(_, _) => return false,
+    };
+    // Finishing a read-only directory would look like its owner had just made it read-only,
+    // which refuses other changes in it.
+    results_in_directory(change)
+        && (owner_writable(change_mode(change)) || !descendants.iter().any(is_opposite))
+}
+
+fn change_mode(change: &Change) -> u32 {
+    match change {
+        Change::Added(entry) | Change::Removed(entry) | Change::Modified(_, entry) => entry.mode(),
+    }
+}
+
+/// Finish directories in the wave of their last descendant, because the changes before that
+/// need them to be writable, and set their modification time. Each directory comes with
+/// where its descendants end.
+fn split_directories(
+    waves: &mut [StagingWave],
+    actions: &[Action],
+    directories: &[(usize, usize)],
+) {
+    let mut wave_of = vec![0; actions.len()];
+    for (number, wave) in waves.iter().enumerate() {
+        for index in &wave.action_indices {
+            wave_of[*index] = number;
+        }
+    }
+    let mut moved = HashSet::new();
+    let mut finished = vec![Vec::new(); waves.len()];
+    for &(directory, end) in directories {
+        let (first, last) = (wave_of[directory], wave_of[end - 1]);
+        let change =
+            applied_change(&actions[directory]).or_else(|| remote_change(&actions[directory]));
+        let (Some(change), true) = (change, first != last) else {
+            continue;
+        };
+        if matches!(change, Change::Modified(old, _) if old.is_dir()) {
+            moved.insert(directory);
+        } else {
+            waves[first].begun_directories.insert(directory);
+            waves[last].finished_directories.insert(directory);
+        }
+        finished[last].push(directory);
+    }
+    for (wave, finished) in waves.iter_mut().zip(finished) {
+        wave.action_indices.retain(|index| !moved.contains(index));
+        wave.action_indices.extend(finished);
+        wave.action_indices.sort_unstable();
+    }
 }
 
 fn validate_staging_budget(side: &str, budget: StagingBudget) -> Result<()> {
@@ -405,17 +560,19 @@ fn validate_staging_group_side(
     budget: StagingBudget,
     path: &Path,
 ) -> Result<(bool, bool)> {
-    if required > budget.usable_bytes {
-        if outputs == 1 && single_cow_candidate && cow_clone_supported {
+    let can_clone = outputs == 1 && single_cow_candidate && cow_clone_supported;
+    if !budget.fits(required, false) {
+        if budget.fits(required, can_clone) {
             return Ok((true, true));
         }
         return Err(eyre!(
-            "not enough free space for {side} staging at {}: this dependency group needs {}, but only {} is available above the configured minimum free-space reserve of {}.\n{}\nThis dependency group cannot be split further. The only exception is an isolated modified file that can use filesystem copy-on-write and prepare-time physical-space monitoring.",
+            "not enough free space for {side} staging at {}: this dependency group needs {}, but only {} is available above the configured minimum free-space reserve of {}.\n{}\nThis dependency group cannot be split further. The only exception is an isolated modified file that can use filesystem copy-on-write and prepare-time physical-space monitoring, if at least one filesystem block of {} is available above the reserve.",
             path.display(),
             format_staging_bytes(required),
             format_staging_bytes(budget.usable_bytes),
             format_staging_bytes(budget.reserve_bytes),
-            staging_reserve_guidance(side, budget.reserve_bytes)
+            staging_reserve_guidance(side, budget.reserve_bytes),
+            format_staging_bytes(budget.block_size)
         ));
     }
     if required <= budget.budget_bytes {
@@ -473,6 +630,8 @@ fn staging_wave_from_group(
 ) -> StagingWave {
     StagingWave {
         action_indices: group.action_indices,
+        begun_directories: HashSet::new(),
+        finished_directories: HashSet::new(),
         local_reconstructed_bytes: group.local_reconstructed_bytes,
         remote_reconstructed_bytes: group.remote_reconstructed_bytes,
         local_staged_regular_outputs: group.local_staged_regular_outputs,
@@ -506,6 +665,7 @@ impl StagingPolicy {
             reserve_bytes,
             usable_bytes,
             budget_bytes,
+            block_size: filesystem.block_size,
             cow_clone_supported: filesystem.cow_clone_supported,
         }
     }
@@ -549,6 +709,8 @@ struct StagingSpaceMonitor {
 
 #[derive(Default)]
 struct StagingSpaceMonitorState {
+    /// Zero until something is staged. Plans allow anything that needs no space, even if
+    /// there is less than the reserve, so this has to do the same.
     block_size: u64,
     remaining_credit: u64,
 }
@@ -570,12 +732,23 @@ impl StagingSpaceMonitor {
         self.refresh_locked(path, requested_bytes, &mut state)
     }
 
+    /// Check for space before creating a file with that many bytes.
+    fn check_output(&self, path: &Path, output_bytes: u64) -> Result<()> {
+        if output_bytes == 0 {
+            return Ok(());
+        }
+        self.check(path, 0)
+    }
+
     fn recheck(&self, path: &Path) -> Result<()> {
-        let filesystem = staging_filesystem_info(&self.root)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| eyre!("staging capacity monitor lock was poisoned"))?;
+        if state.block_size == 0 {
+            return Ok(());
+        }
+        let filesystem = staging_filesystem_info(&self.root)?;
         self.refresh_with_filesystem_locked(path, 0, filesystem, &mut state)
     }
 
@@ -632,6 +805,16 @@ pub fn staging_filesystem_info(root: &SyncRoot) -> Result<StagingFilesystemInfo>
     let stats = root
         .statvfs()
         .wrap_err_with(|| format!("read filesystem capacity for {}", root.path().display()))?;
+    #[cfg(debug_assertions)]
+    if let Some(available_bytes) = test_available_bytes() {
+        return Ok(StagingFilesystemInfo {
+            total_bytes: u64::MAX,
+            available_bytes,
+            available_inodes: u64::MAX,
+            block_size: stats.f_frsize as u64,
+            cow_clone_supported: false,
+        });
+    }
     staging_filesystem_info_from_counts(
         stats.f_blocks as u64,
         stats.f_bavail as u64,
@@ -641,6 +824,25 @@ pub fn staging_filesystem_info(root: &SyncRoot) -> Result<StagingFilesystemInfo>
         stats.f_bsize as u64,
         root.path(),
     )
+}
+
+/// Integration tests set this to pretend that the filesystem is almost full. Other tests
+/// change how much space there really is.
+#[cfg(debug_assertions)]
+fn test_available_bytes() -> Option<u64> {
+    std::env::var("DUET_TEST_AVAILABLE_BYTES")
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Whether a file on the local side starts as a clone of another one, if the filesystem can
+/// do that. Finding that out changes the sync root for a moment.
+pub fn can_use_clones(actions: &[Action], hard_linked: &HashSet<PathBuf>) -> bool {
+    actions.iter().filter_map(applied_change).any(|change| {
+        apply_detail_kind_for_change(change) == Some(ApplyDetailKind::Diff)
+            || is_file_metadata_change(change) && hard_linked.contains(change.path())
+    })
 }
 
 pub fn staging_filesystem_info_with_clone_probe(root: &SyncRoot) -> Result<StagingFilesystemInfo> {
@@ -712,13 +914,13 @@ const DEFAULT_OUTPUT_SYNC_WORKERS_MAX: usize = 64;
 const MAX_OUTPUT_BATCH_FILES: usize = 512;
 const MAX_OUTPUT_BATCH_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_OUTPUT_SYNC_WORKERS: usize = 64;
-const OUTPUT_BATCH_FD_HEADROOM: usize = 64;
 const ENV_OUTPUT_BATCH_FILES: &str = "DUET_SYNC_OUTPUT_BATCH_FILES";
 const ENV_OUTPUT_BATCH_BYTES: &str = "DUET_SYNC_OUTPUT_BATCH_BYTES";
 const ENV_OUTPUT_SYNC_WORKERS: &str = "DUET_SYNC_OUTPUT_SYNC_WORKERS";
 const ENV_VALIDATION_WORKERS: &str = "DUET_SYNC_VALIDATION_WORKERS";
 const MAX_VALIDATION_WORKERS: usize = 16;
-const VALIDATION_FD_HEADROOM: usize = 64;
+/// The staged file, and what it takes to find it again.
+const DESCRIPTORS_PER_VALIDATION: usize = 2;
 static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
@@ -1306,7 +1508,7 @@ pub fn get_signatures_with_config(
                 if e1.is_file() && e2.is_file() && !e1.same_contents(&e2) {
                     let f = open_source(root, e1.path())?;
                     let block = vec![0; window_config.window_for_size(e1.size())];
-                    let sig = signature(f, block)?;
+                    let sig = signature(BufReader::with_capacity(COPY_BUFFER_BYTES, f), block)?;
                     signatures.push(SignatureWithPath(e1.path().clone(), sig));
                 }
             }
@@ -2598,7 +2800,7 @@ fn reopen_readable(
         Ok(open_listing_of(access)?)
     });
     let restored = set_mode(ReopenStep::Restore, mode.intended)
-        .or_else(|error| set_retained_mode(access, mode.intended, path).map_err(|_| error));
+        .or_else(|error| set_mode(ReopenStep::RestoreAgain, mode.intended).map_err(|_| error));
     let readable = readable.and_then(|readable| restored.map(|()| readable));
     if readable.is_err() {
         retire_dir_mode(journal, root, path, mode);
@@ -2615,12 +2817,13 @@ enum ReopenStep {
     Widen,
     Open,
     Restore,
+    RestoreAgain,
 }
 
 impl ReopenStep {
     fn check(self) -> Result<()> {
         #[cfg(test)]
-        if tests::FAILING_REOPEN_STEP.with(|step| step.get()) == Some(self) {
+        if tests::FAILING_REOPEN_STEPS.with(|steps| steps.get().contains(&self)) {
             return Err(eyre!("injected failure"));
         }
         Ok(())
@@ -3504,10 +3707,80 @@ enum ProducerState {
         file: fs::File,
         remaining: u64,
     },
-    Diff {
-        receiver: mpsc::Receiver<Result<DetailFrame>>,
-        handle: thread::JoinHandle<()>,
-    },
+    Diff(DiffThread),
+}
+
+/// Compares a file with a signature in the background.
+struct DiffThread {
+    receiver: Option<mpsc::Receiver<Result<DetailFrame>>>,
+    handle: Option<thread::JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl DiffThread {
+    fn start(
+        file: impl Read + Send + 'static,
+        action_index: u32,
+        signature: Signature,
+        max_chunk_bytes: usize,
+    ) -> Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let file = CancellableReader {
+            inner: file,
+            cancelled: Arc::clone(&cancelled),
+        };
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let handle = thread::Builder::new()
+            .name("duet-diff".to_string())
+            .spawn(move || {
+                let result = stream_diff_frames(
+                    file,
+                    action_index,
+                    signature,
+                    max_chunk_bytes,
+                    sender.clone(),
+                );
+                if let Err(error) = result {
+                    let _ = sender.send(Err(error));
+                }
+            })
+            .wrap_err("unable to start a thread to compare files")?;
+        Ok(Self {
+            receiver: Some(receiver),
+            handle: Some(handle),
+            cancelled,
+        })
+    }
+
+    /// `None` if it stopped.
+    fn next(&self) -> Option<Result<DetailFrame>> {
+        self.receiver.as_ref()?.recv().ok()
+    }
+}
+
+impl Drop for DiffThread {
+    fn drop(&mut self) {
+        // It may be reading or waiting for someone to take a frame.
+        self.cancelled.store(true, AtomicOrdering::Relaxed);
+        self.receiver = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CancellableReader<R> {
+    inner: R,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancellableReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Other, "comparison cancelled"));
+        }
+        self.inner.read(buffer)
+    }
 }
 
 pub struct DetailProducer {
@@ -3581,22 +3854,15 @@ impl DetailProducer {
                         payload: DetailPayload::FileBytes(buf),
                     }));
                 }
-                ProducerState::Diff { receiver, handle } => match receiver.recv() {
-                    Ok(frame) => {
-                        let frame = frame?;
-                        let done = matches!(frame.payload, DetailPayload::DiffEnd);
-                        if done {
-                            let _ = handle.join();
-                        } else {
-                            self.state = Some(ProducerState::Diff { receiver, handle });
-                        }
-                        return Ok(Some(frame));
+                ProducerState::Diff(diff) => {
+                    let frame = diff
+                        .next()
+                        .ok_or_else(|| eyre!("detail diff stream ended without DiffEnd"))??;
+                    if !matches!(frame.payload, DetailPayload::DiffEnd) {
+                        self.state = Some(ProducerState::Diff(diff));
                     }
-                    Err(_) => {
-                        let _ = handle.join();
-                        return Err(eyre!("detail diff stream ended without DiffEnd"));
-                    }
-                },
+                    return Ok(Some(frame));
+                }
             }
         }
 
@@ -3646,21 +3912,12 @@ impl DetailProducer {
                     self.signature_index += 1;
 
                     let file = open_source(&self.root, path)?;
-                    let max_chunk_bytes = self.max_chunk_bytes;
-                    let (sender, receiver) = mpsc::sync_channel(4);
-                    let handle = thread::spawn(move || {
-                        let result = stream_diff_frames(
-                            file,
-                            action_index,
-                            signature,
-                            max_chunk_bytes,
-                            sender.clone(),
-                        );
-                        if let Err(error) = result {
-                            let _ = sender.send(Err(error));
-                        }
-                    });
-                    self.state = Some(ProducerState::Diff { receiver, handle });
+                    self.state = Some(ProducerState::Diff(DiffThread::start(
+                        file,
+                        action_index,
+                        signature,
+                        self.max_chunk_bytes,
+                    )?));
                     return Ok(Some(DetailFrame {
                         action_index,
                         payload: DetailPayload::DiffBegin,
@@ -3755,7 +4012,7 @@ fn extended_copy(copy: (u64, u64), offset: u64, len: u64) -> Option<(u64, u64)> 
 }
 
 fn stream_diff_frames(
-    file: fs::File,
+    file: impl Read,
     action_index: u32,
     signature: Signature,
     max_chunk_bytes: usize,
@@ -3783,6 +4040,7 @@ fn stream_diff_frames(
         Ok::<(), std::io::Error>(())
     };
 
+    let file = BufReader::with_capacity(COPY_BUFFER_BYTES, file);
     compare_stream(&signature, file, block, max_chunk_bytes, |op| {
         match op {
             DeltaOp::FromSource(offset) => {
@@ -4607,9 +4865,9 @@ impl TempOutput {
         Ok((file, metadata))
     }
 
-    fn verify_prepared_contents(&self, entry: &Entry) -> Result<StagedOutputFingerprint> {
+    fn verify_prepared_contents(&self, entry: &Entry) -> Result<FileFingerprint> {
         let (mut file, metadata_a) = self.reopen_prepared(entry)?;
-        let fingerprint_a = StagedOutputFingerprint::from_metadata(&metadata_a);
+        let fingerprint_a = FileFingerprint::from_metadata(&metadata_a);
         self.verify_at_identity(&self.staging.directory, &self.output_name, &self.temp_path)?;
         verify_open_file_contents_match_entry(
             &mut file,
@@ -4624,7 +4882,7 @@ impl TempOutput {
                 self.temp_path.display()
             )
         })?;
-        let fingerprint_b = StagedOutputFingerprint::from_metadata(&metadata_b);
+        let fingerprint_b = FileFingerprint::from_metadata(&metadata_b);
         if fingerprint_a != fingerprint_b {
             return Err(eyre!(
                 "staged output {} changed during validation",
@@ -4635,13 +4893,9 @@ impl TempOutput {
         Ok(fingerprint_b)
     }
 
-    fn verify_prepared_fingerprint(
-        &self,
-        entry: &Entry,
-        expected: StagedOutputFingerprint,
-    ) -> Result<()> {
+    fn verify_prepared_fingerprint(&self, entry: &Entry, expected: FileFingerprint) -> Result<()> {
         let (_file, metadata) = self.reopen_prepared(entry)?;
-        if StagedOutputFingerprint::from_metadata(&metadata) != expected {
+        if FileFingerprint::from_metadata(&metadata) != expected {
             return Err(eyre!(
                 "staged output {} changed after validation",
                 entry.path().display()
@@ -4667,6 +4921,7 @@ impl TempOutput {
         mut self,
         final_entry: Entry,
         expected: &Entry,
+        validated: Option<FileFingerprint>,
         durability: &mut MutationDurabilityLedger,
         on_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Entry> {
@@ -4676,11 +4931,12 @@ impl TempOutput {
         // has to become durable before a name can refer to it.
         self.sync_all()?;
         self.prepare_publication_parent()?;
-        verify_current_matches_entry(
+        verify_target(
             &self.staging.root,
             &self.final_path,
             expected,
             "rename target",
+            validated,
         )?;
         durability.make_writable(&self.parent_path, self.parent_identity)?;
         self.with_publication_parent(|parent_directory| {
@@ -5047,18 +5303,9 @@ impl OutputBatchConfig {
     }
 }
 
+/// Every file in a batch stays open.
 fn output_batch_file_limit() -> usize {
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return MAX_OUTPUT_BATCH_FILES;
-    }
-    let soft = unsafe { limit.assume_init() }.rlim_cur;
-    if soft == libc::RLIM_INFINITY {
-        return MAX_OUTPUT_BATCH_FILES;
-    }
-    let soft = soft.min(usize::MAX as libc::rlim_t) as usize;
-    soft.saturating_sub(OUTPUT_BATCH_FD_HEADROOM)
-        .clamp(1, MAX_OUTPUT_BATCH_FILES)
+    limits::workers(MAX_OUTPUT_BATCH_FILES, 1)
 }
 
 trait OutputSyncWorker: Send + Sync {
@@ -6397,6 +6644,8 @@ pub struct DetailApplier {
     planned_hard_links: HashSet<PathBuf>,
     failed: Option<String>,
     replaced_destination_paths: HashSet<PathBuf>,
+    /// The targets that do not need another hash unless they change.
+    validated_targets: Vec<Option<FileFingerprint>>,
 }
 
 pub struct PreparedApply {
@@ -6416,8 +6665,9 @@ pub struct PreparedApply {
     after_namespace_mutation_hook: Option<Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>>,
 }
 
+/// What changes whenever anything writes to a file, or replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StagedOutputFingerprint {
+struct FileFingerprint {
     dev: u64,
     ino: u64,
     mode: u32,
@@ -6431,7 +6681,7 @@ struct StagedOutputFingerprint {
     ctime_nsec: i64,
 }
 
-impl StagedOutputFingerprint {
+impl FileFingerprint {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
         Self {
             dev: metadata.dev(),
@@ -6447,13 +6697,53 @@ impl StagedOutputFingerprint {
             ctime_nsec: metadata.ctime_nsec(),
         }
     }
+
+    fn from_stat(stat: &Stat) -> Self {
+        Self {
+            dev: stat.dev(),
+            ino: stat.ino(),
+            mode: stat.mode(),
+            nlink: stat.nlink(),
+            uid: stat.uid(),
+            gid: stat.gid(),
+            size: stat.size(),
+            mtime_sec: stat.mtime(),
+            mtime_nsec: stat.mtime_nsec(),
+            ctime_sec: stat.ctime(),
+            ctime_nsec: stat.ctime_nsec(),
+        }
+    }
+
+    /// Whether every write since `time` has given the file another fingerprint. One that
+    /// quickly follows the previous write may not, and neither may any on a filesystem
+    /// that only stores whole seconds.
+    fn shows_writes_since(&self, time: SystemTime) -> bool {
+        let nanos = |since: Duration| since.as_nanos() as i128;
+        let changed = i128::from(self.ctime_sec) * nanos(Duration::from_secs(1))
+            + i128::from(self.ctime_nsec);
+        self.ctime_nsec != 0
+            && time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(false, |time| changed + nanos(SETTLED_AFTER) <= nanos(time))
+    }
 }
+
+/// Far more than the resolution of the clock that filesystems use.
+const SETTLED_AFTER: Duration = Duration::from_secs(1);
 
 struct CommitValidationReceipt {
     generation: u64,
     attempt_id: String,
     output_slots: usize,
-    fingerprints: Vec<Option<StagedOutputFingerprint>>,
+    fingerprints: ValidatedFiles,
+}
+
+/// The files that validation has hashed, by action.
+struct ValidatedFiles {
+    outputs: Vec<Option<FileFingerprint>>,
+    /// The files that the actions replace, remove, or change. Those whose fingerprint
+    /// could miss a write are left out.
+    targets: Vec<Option<FileFingerprint>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -6562,6 +6852,7 @@ impl DetailApplier {
             output_batch: FilePublicationBatch::new(),
             prepared_outputs,
             failed: None,
+            validated_targets: Vec::new(),
         }
     }
 
@@ -6795,7 +7086,8 @@ impl DetailApplier {
             .root
             .open_file(&filename)
             .wrap_err_with(|| format!("failed to open hard-linked file {}", filename.display()))?;
-        let (mut output, clone_backed) = self.new_diff_output(filename.clone(), &source)?;
+        let (mut output, clone_backed) =
+            self.new_diff_output(filename.clone(), &source, new.size())?;
         let monitor = &self.staging_space_monitor;
         copy_unshared_output(&mut source, &mut output, clone_backed, &new, |bytes| {
             monitor.check(&filename, bytes)
@@ -6807,17 +7099,22 @@ impl DetailApplier {
         Ok(())
     }
 
+    fn validated_target(&self, action_index: usize) -> Option<FileFingerprint> {
+        self.validated_targets.get(action_index).copied().flatten()
+    }
+
     fn apply_action_without_detail(
         &mut self,
         action_index: usize,
         durability: &mut MutationDurabilityLedger,
     ) -> Result<()> {
+        let validated = self.validated_target(action_index);
         match &self.actions[action_index] {
             Action::Local(change) | Action::ResolvedLocal((_, _), change) => match change {
                 Change::Removed(e) => {
                     let filename = safe_join(self.root.path(), e.path())?;
                     if !e.is_dir() {
-                        verify_current_matches_entry(&self.root, &filename, e, "remove target")?;
+                        verify_target(&self.root, &filename, e, "remove target", validated)?;
                         let token = durability.prepare_parent(&filename)?;
                         durability.unlink_staged(token, 0)?;
                     }
@@ -6851,11 +7148,12 @@ impl DetailApplier {
                                     e2.path().display()
                                 ));
                             } else {
-                                verify_current_matches_entry(
+                                verify_target(
                                     &self.root,
                                     &filename,
                                     e1,
                                     "metadata target",
+                                    validated,
                                 )?;
                             }
                             let result = update_meta_staged(&filename, e2, durability)?;
@@ -6866,12 +7164,7 @@ impl DetailApplier {
                                 result,
                             )?;
                         } else {
-                            verify_current_matches_entry(
-                                &self.root,
-                                &filename,
-                                e1,
-                                "replace target",
-                            )?;
+                            verify_target(&self.root, &filename, e1, "replace target", validated)?;
                             let token = durability.prepare_parent(&filename)?;
                             durability.unlink_staged(token, 0)?;
                             if let Some(p) = e2.target() {
@@ -6897,7 +7190,7 @@ impl DetailApplier {
                         if e2.is_file() {
                             return Err(eyre!("missing file detail for {}", e2.path().display()));
                         }
-                        verify_current_matches_entry(&self.root, &filename, e1, "replace target")?;
+                        verify_target(&self.root, &filename, e1, "replace target", validated)?;
                         let update_in_place =
                             can_update_symlink_in_place(&self.root, &filename, e1, e2)?;
                         if !update_in_place {
@@ -6954,7 +7247,7 @@ impl DetailApplier {
         let verifier = StreamedOutputVerifier::new();
         self.flush_before_output(output_bytes)?;
         let filename = detail_filename(self.root.path(), &self.actions[action_index])?;
-        let output = self.new_output(filename)?;
+        let output = self.new_output(filename, output_bytes)?;
         self.state = Some(ApplyState::File {
             action_index,
             output,
@@ -6979,7 +7272,7 @@ impl DetailApplier {
             .open_file(&filename)
             .wrap_err_with(|| format!("failed to open diff source {}", filename.display()))?;
         verify_open_file_matches_entry(&mut source, &filename, old_entry, "diff source")?;
-        let (output, clone_backed) = self.new_diff_output(filename, &source)?;
+        let (output, clone_backed) = self.new_diff_output(filename, &source, output_bytes)?;
         self.state = Some(ApplyState::Diff {
             action_index,
             source,
@@ -6995,8 +7288,10 @@ impl DetailApplier {
         &mut self,
         final_path: PathBuf,
         source: &fs::File,
+        output_bytes: u64,
     ) -> Result<(TempOutput, bool)> {
-        self.staging_space_monitor.check(&final_path, 0)?;
+        self.staging_space_monitor
+            .check_output(&final_path, output_bytes)?;
         self.ensure_staging()?;
         let staging = self
             .staging
@@ -7012,8 +7307,9 @@ impl DetailApplier {
         Ok((output, clone_backed))
     }
 
-    fn new_output(&mut self, final_path: PathBuf) -> Result<TempOutput> {
-        self.staging_space_monitor.check(&final_path, 0)?;
+    fn new_output(&mut self, final_path: PathBuf, output_bytes: u64) -> Result<TempOutput> {
+        self.staging_space_monitor
+            .check_output(&final_path, output_bytes)?;
         self.ensure_staging()?;
         let staging = self
             .staging
@@ -7129,7 +7425,14 @@ impl DetailApplier {
         };
         let published = match publication {
             OutputPublication::Replace { expected } => {
-                output.publish_replacing(final_entry, &expected, durability, on_commit)?
+                let validated = self.validated_target(action_index);
+                output.publish_replacing(
+                    final_entry,
+                    &expected,
+                    validated,
+                    durability,
+                    on_commit,
+                )?
             }
             OutputPublication::NoReplace { description } => output.publish_without_replacing(
                 final_entry,
@@ -7336,11 +7639,7 @@ fn merge_staged_manifest(
 }
 
 trait PreparedOutputValidator: Sync {
-    fn validate(
-        &self,
-        action_index: usize,
-        output: &PreparedOutput,
-    ) -> Result<StagedOutputFingerprint>;
+    fn validate(&self, action_index: usize, output: &PreparedOutput) -> Result<FileFingerprint>;
 }
 
 struct FilePreparedOutputValidator {
@@ -7349,11 +7648,7 @@ struct FilePreparedOutputValidator {
 }
 
 impl PreparedOutputValidator for FilePreparedOutputValidator {
-    fn validate(
-        &self,
-        _action_index: usize,
-        output: &PreparedOutput,
-    ) -> Result<StagedOutputFingerprint> {
+    fn validate(&self, _action_index: usize, output: &PreparedOutput) -> Result<FileFingerprint> {
         #[cfg(test)]
         self.hash_count.fetch_add(1, AtomicOrdering::SeqCst);
         output.output.verify_prepared_contents(&output.final_entry)
@@ -7365,11 +7660,7 @@ impl PreparedOutputValidator for FilePreparedOutputValidator {
 struct FinalMetadataSyncer;
 
 impl PreparedOutputValidator for FinalMetadataSyncer {
-    fn validate(
-        &self,
-        _action_index: usize,
-        output: &PreparedOutput,
-    ) -> Result<StagedOutputFingerprint> {
+    fn validate(&self, _action_index: usize, output: &PreparedOutput) -> Result<FileFingerprint> {
         let entry = &output.final_entry;
         let (file, mut metadata) = output.output.reopen_prepared(entry)?;
         // Publication has to be able to open the output for reading once more.
@@ -7382,7 +7673,7 @@ impl PreparedOutputValidator for FinalMetadataSyncer {
                 )
             })?;
         }
-        Ok(StagedOutputFingerprint::from_metadata(&metadata))
+        Ok(FileFingerprint::from_metadata(&metadata))
     }
 }
 
@@ -7428,16 +7719,7 @@ fn final_metadata_worker_limit(sync_workers: usize, fd_limit: usize) -> usize {
 }
 
 fn validation_fd_limit() -> usize {
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return MAX_VALIDATION_WORKERS;
-    }
-    let soft = unsafe { limit.assume_init() }.rlim_cur;
-    if soft == libc::RLIM_INFINITY {
-        return MAX_VALIDATION_WORKERS;
-    }
-    let soft = soft.min(usize::MAX as libc::rlim_t) as usize;
-    soft.saturating_sub(VALIDATION_FD_HEADROOM).max(1)
+    limits::workers(MAX_OUTPUT_SYNC_WORKERS, DESCRIPTORS_PER_VALIDATION)
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -7454,7 +7736,7 @@ fn validate_prepared_outputs(
     outputs: &[Option<PreparedOutput>],
     workers: usize,
     validator: &dyn PreparedOutputValidator,
-) -> Result<Vec<Option<StagedOutputFingerprint>>> {
+) -> Result<Vec<Option<FileFingerprint>>> {
     validate_prepared_outputs_with_spawn_failure(outputs, workers, validator, None)
 }
 
@@ -7463,7 +7745,7 @@ fn validate_prepared_outputs_with_spawn_failure(
     workers: usize,
     validator: &dyn PreparedOutputValidator,
     injected_spawn_failure: Option<io::ErrorKind>,
-) -> Result<Vec<Option<StagedOutputFingerprint>>> {
+) -> Result<Vec<Option<FileFingerprint>>> {
     let prepared = outputs
         .iter()
         .enumerate()
@@ -7562,9 +7844,9 @@ impl PreparedApply {
         Ok(())
     }
 
-    fn validate_commit_full(&self) -> Result<Vec<Option<StagedOutputFingerprint>>> {
+    fn validate_commit_full(&self) -> Result<ValidatedFiles> {
         preflight_commit_plan(&self.inner.root, &self.plan, self.inner.apply_options)?;
-        let fingerprints = validate_prepared_outputs(
+        let outputs = validate_prepared_outputs(
             &self.inner.prepared_outputs,
             validation_worker_limit(),
             &FilePreparedOutputValidator {
@@ -7572,13 +7854,21 @@ impl PreparedApply {
                 hash_count: Arc::clone(&self.validation_hash_count),
             },
         )?;
-        self.validate_commit_targets_and_capacity()?;
-        Ok(fingerprints)
+        let targets = self.validate_commit_targets_and_capacity(&[])?;
+        Ok(ValidatedFiles { outputs, targets })
     }
 
-    fn validate_commit_targets_and_capacity(&self) -> Result<()> {
+    /// Check what the actions are about to change. Targets that still have the fingerprint
+    /// in `validated` are not hashed again.
+    fn validate_commit_targets_and_capacity(
+        &self,
+        validated: &[Option<FileFingerprint>],
+    ) -> Result<Vec<Option<FileFingerprint>>> {
         self.inner.root.verify_in_place()?;
-        for (action, output) in self.inner.actions.iter().zip(&self.inner.prepared_outputs) {
+        let mut targets = vec![None; self.inner.actions.len()];
+        for (index, target) in targets.iter_mut().enumerate() {
+            let action = &self.inner.actions[index];
+            let output = &self.inner.prepared_outputs[index];
             let Some(change) = applied_change(action) else {
                 continue;
             };
@@ -7606,11 +7896,12 @@ impl PreparedApply {
                     }
                 },
                 Change::Removed(old) | Change::Modified(old, _) => {
-                    verify_current_matches_entry(
+                    *target = verify_target(
                         &self.inner.root,
                         &path,
                         old,
                         "staged commit target",
+                        validated.get(index).copied().flatten(),
                     )?;
                 }
             }
@@ -7618,28 +7909,31 @@ impl PreparedApply {
         self.inner
             .staging_space_monitor
             .recheck(self.inner.root.path())?;
-        Ok(())
+        Ok(targets)
     }
 
     fn receipt_is_structurally_valid(&self, receipt: &CommitValidationReceipt) -> bool {
         receipt.generation == self.validation_generation
             && receipt.attempt_id == self.inner.attempt_id
             && receipt.output_slots == self.inner.prepared_outputs.len()
-            && receipt.fingerprints.len() == self.inner.prepared_outputs.len()
+            && receipt.fingerprints.outputs.len() == self.inner.prepared_outputs.len()
             && self
                 .inner
                 .prepared_outputs
                 .iter()
-                .zip(&receipt.fingerprints)
+                .zip(&receipt.fingerprints.outputs)
                 .all(|(output, fingerprint)| output.is_some() == fingerprint.is_some())
     }
 
-    fn validate_commit_from_receipt(&self, receipt: &CommitValidationReceipt) -> Result<()> {
+    fn validate_commit_from_receipt(
+        &self,
+        receipt: &CommitValidationReceipt,
+    ) -> Result<Vec<Option<FileFingerprint>>> {
         for (output, fingerprint) in self
             .inner
             .prepared_outputs
             .iter()
-            .zip(&receipt.fingerprints)
+            .zip(&receipt.fingerprints.outputs)
         {
             if let (Some(output), Some(fingerprint)) = (output, fingerprint) {
                 output
@@ -7652,21 +7946,19 @@ impl PreparedApply {
             hook();
         }
         preflight_commit_plan(&self.inner.root, &self.plan, self.inner.apply_options)?;
-        self.validate_commit_targets_and_capacity()
+        self.validate_commit_targets_and_capacity(&receipt.fingerprints.targets)
     }
 
     pub(crate) fn commit(mut self) -> Result<(Vec<Entry>, StagedCommitProfile)> {
         let receipt = self.validation_receipt.take();
         let mut profile = StagedCommitProfile::default();
         let started = Instant::now();
-        match receipt {
+        self.inner.validated_targets = match receipt {
             Some(receipt) if self.receipt_is_structurally_valid(&receipt) => {
-                self.validate_commit_from_receipt(&receipt)?;
+                self.validate_commit_from_receipt(&receipt)?
             }
-            _ => {
-                self.validate_commit_full()?;
-            }
-        }
+            _ => self.validate_commit_full()?.targets,
+        };
         profile.revalidation_us = duration_us(started.elapsed());
 
         let started = Instant::now();
@@ -7991,16 +8283,30 @@ fn hash_file_range(
     Ok(hashed)
 }
 
+/// Fail unless `entry` describes the contents of the file. Returns its fingerprint, if that
+/// is going to show later writes.
 fn verify_file_matches_entry(
     root: &SyncRoot,
     filename: &Path,
     entry: &Entry,
     description: &str,
-) -> Result<()> {
+) -> Result<Option<FileFingerprint>> {
+    let started = SystemTime::now();
     let mut file = root
         .open_file(filename)
         .wrap_err_with(|| format!("failed to open file {}", filename.display()))?;
-    verify_open_file_matches_entry(&mut file, filename, entry, description)
+    let inspect = |file: &fs::File| {
+        file.metadata()
+            .wrap_err_with(|| format!("failed to read metadata for {}", filename.display()))
+    };
+    let metadata = inspect(&file)?;
+    #[cfg(test)]
+    tests::TARGET_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+    verify_open_file_contents_match_entry(&mut file, &metadata, filename, entry, description)?;
+    let fingerprint = FileFingerprint::from_metadata(&metadata);
+    let is_reliable = fingerprint.shows_writes_since(started)
+        && fingerprint == FileFingerprint::from_metadata(&inspect(&file)?);
+    Ok(is_reliable.then_some(fingerprint))
 }
 
 fn verify_open_file_matches_entry(
@@ -8101,12 +8407,32 @@ fn verify_current_matches_entry(
     entry: &Entry,
     description: &str,
 ) -> Result<()> {
+    verify_target(root, filename, entry, description, None).map(|_| ())
+}
+
+/// Fail unless `entry` still describes the file. An earlier success for the same entry may
+/// have returned the fingerprint of its contents, which are not hashed again as long as the
+/// file keeps that.
+fn verify_target(
+    root: &SyncRoot,
+    filename: &Path,
+    entry: &Entry,
+    description: &str,
+    validated: Option<FileFingerprint>,
+) -> Result<Option<FileFingerprint>> {
+    let mut fingerprint = None;
     let meta = root
         .stat(filename)
         .wrap_err_with(|| format!("failed to read metadata for {}", display_path(filename)))?;
 
     if entry.is_file() {
-        verify_file_matches_entry(root, filename, entry, description)?;
+        let current = FileFingerprint::from_stat(&meta);
+        fingerprint = if validated == Some(current) {
+            validated
+        } else {
+            verify_file_matches_entry(root, filename, entry, description)?
+                .filter(|hashed| *hashed == current)
+        };
     } else if entry.is_dir() {
         if !meta.is_dir() {
             return Err(eyre!(
@@ -8165,7 +8491,7 @@ fn verify_current_matches_entry(
         ));
     }
 
-    Ok(())
+    Ok(fingerprint)
 }
 
 /// Set only the modification time of the symlink `name` in `directory`.
@@ -8329,8 +8655,10 @@ mod tests {
     const TEST_ATTEMPT_ID: &str = "attempt-1";
 
     thread_local! {
-        pub(super) static FAILING_REOPEN_STEP: std::cell::Cell<Option<ReopenStep>> =
-            std::cell::Cell::new(None);
+        pub(super) static FAILING_REOPEN_STEPS: std::cell::Cell<&'static [ReopenStep]> =
+            std::cell::Cell::new(&[]);
+        /// How often this thread has hashed something that a sync changes.
+        pub(super) static TARGET_HASHES: std::cell::Cell<usize> = std::cell::Cell::new(0);
     }
 
     /// Contains the temporary directories of all tests.
@@ -8583,6 +8911,7 @@ mod tests {
                 reserve_bytes: 50,
                 usable_bytes: 750,
                 budget_bytes: 750,
+                block_size: 4096,
                 cow_clone_supported: false,
             }
         );
@@ -8596,6 +8925,7 @@ mod tests {
                 reserve_bytes: 300,
                 usable_bytes: 700,
                 budget_bytes: 200,
+                block_size: 4096,
                 cow_clone_supported: false,
             }
         );
@@ -8613,6 +8943,7 @@ mod tests {
                 reserve_bytes: u64::MAX,
                 usable_bytes: 0,
                 budget_bytes: 0,
+                block_size: 4096,
                 cow_clone_supported: false,
             }
         );
@@ -8626,6 +8957,7 @@ mod tests {
                 reserve_bytes: 18_444_899_399_302_180_659,
                 usable_bytes: 1_844_674_407_370_956,
                 budget_bytes: 1_844_674_407_370_956,
+                block_size: 4096,
                 cow_clone_supported: false,
             }
         );
@@ -8714,8 +9046,16 @@ mod tests {
             reserve_bytes: 7,
             usable_bytes: usable,
             budget_bytes: target,
+            block_size: 1,
             cow_clone_supported: true,
         }
+    }
+
+    /// Such a directory cannot be finished later if its contents go in the other direction.
+    fn read_only_dir(path: &str) -> Entry {
+        let mut entry = Entry::test_dir(PathBuf::from(path));
+        entry.set_mode(0o40555);
+        entry
     }
 
     fn staging_budget_without_cow(target: u64, usable: u64) -> StagingBudget {
@@ -8843,6 +9183,7 @@ mod tests {
                 reserve_bytes: 49_733_129_216,
                 usable_bytes: 0,
                 budget_bytes: 0,
+                block_size: 1,
                 cow_clone_supported: false,
             },
         )
@@ -8870,6 +9211,7 @@ mod tests {
                 reserve_bytes: 0,
                 usable_bytes: 0,
                 budget_bytes: 0,
+                block_size: 1,
                 cow_clone_supported: false,
             },
             Path::new("file"),
@@ -8914,6 +9256,34 @@ mod tests {
             .contains("isolated modified file that can use filesystem copy-on-write"));
     }
 
+    /// Whatever a plan allows can at least be started, and the other way around.
+    #[test]
+    fn plans_and_preparation_need_the_same_space_for_a_clone() {
+        let policy = StagingPolicy {
+            limit_bytes: None,
+            reserve: StagingReserve::Bytes(10_000),
+        };
+        for (usable, fits) in [(0, false), (4095, false), (4096, true)] {
+            let filesystem = StagingFilesystemInfo {
+                cow_clone_supported: true,
+                ..filesystem_info(100_000, 10_000 + usable)
+            };
+            let budget = policy.budget(filesystem);
+            let plan =
+                |size| plan_staging_waves(&[local_modified_file("large", size)], budget, budget);
+            assert_eq!(plan(9000).is_ok(), fits, "{}", usable);
+            assert_eq!(plan(1).is_ok(), fits, "{}", usable);
+            assert!(plan(0).is_ok());
+            assert_eq!(
+                (budget.fits(9000, true), budget.fits(0, false)),
+                (fits, true)
+            );
+            let capacity = staging_write_capacity(policy, filesystem, 0);
+            let starts = capacity.required_bytes <= capacity.available_above_reserve;
+            assert_eq!(starts, fits, "{}", usable);
+        }
+    }
+
     #[test]
     fn staging_waves_reject_oversized_addition_without_cow_source() {
         let error = plan_staging_waves(
@@ -8930,7 +9300,7 @@ mod tests {
     #[test]
     fn staging_waves_reject_multi_output_subtree_with_one_cow_candidate() {
         let actions = vec![
-            Action::Local(Change::Added(Entry::test_dir(PathBuf::from("dir")))),
+            Action::Remote(Change::Added(read_only_dir("dir"))),
             local_modified_file("dir/a", 13),
             local_file("dir/b", 1),
         ];
@@ -8944,7 +9314,7 @@ mod tests {
     #[test]
     fn staging_waves_track_cow_capacity_per_side() {
         let local_actions = vec![
-            Action::Local(Change::Added(Entry::test_dir(PathBuf::from("dir")))),
+            Action::Local(Change::Added(read_only_dir("dir"))),
             local_modified_file("dir/a", 13),
             remote_file("dir/b", 2),
         ];
@@ -8958,7 +9328,7 @@ mod tests {
         assert!(!local_plan.waves[0].remote_requires_cow_capacity);
 
         let remote_actions = vec![
-            Action::Remote(Change::Added(Entry::test_dir(PathBuf::from("dir")))),
+            Action::Remote(Change::Added(read_only_dir("dir"))),
             local_file("dir/a", 2),
             remote_modified_file("dir/b", 13),
         ];
@@ -8975,7 +9345,7 @@ mod tests {
     #[test]
     fn staging_waves_reject_oversized_multifile_directory_group() {
         let actions = vec![
-            Action::Local(Change::Added(Entry::test_dir(PathBuf::from("dir")))),
+            Action::Remote(Change::Added(read_only_dir("dir"))),
             local_file("dir/a", 6),
             local_file("dir/b", 6),
         ];
@@ -9008,6 +9378,145 @@ mod tests {
                 .map(|wave| wave.action_indices.clone())
                 .collect::<Vec<_>>(),
             vec![vec![0, 1], vec![2, 3, 4, 5]]
+        );
+    }
+
+    fn wave_indices(plan: &StagingWavePlan) -> Vec<Vec<usize>> {
+        let indices = |wave: &StagingWave| wave.action_indices.clone();
+        plan.waves.iter().map(indices).collect()
+    }
+
+    fn plan_with_limit(actions: &[Action], limit: u64) -> StagingWavePlan {
+        let budget = staging_budget(limit, 1000);
+        plan_staging_waves(actions, budget, budget).unwrap()
+    }
+
+    /// What an action does, and the modes before and after it. Equality of changes and
+    /// entries is not enough, because it only compares their paths.
+    fn summary(action: &Action) -> (&'static str, &'static str, PathBuf, [Option<u32>; 2]) {
+        let direction = match action {
+            Action::Local(_) => "local",
+            Action::Remote(_) => "remote",
+            Action::ResolvedLocal(_, _) => "resolved local",
+            Action::ResolvedRemote(_, _) => "resolved remote",
+            Action::Identical(_, _) => "identical",
+            Action::Conflict(_, _) => "conflict",
+        };
+        let (change, modes) = match action_change(action) {
+            Change::Added(new) => ("added", [None, Some(new.mode())]),
+            Change::Modified(old, new) => ("modified", [Some(old.mode()), Some(new.mode())]),
+            Change::Removed(old) => ("removed", [Some(old.mode()), None]),
+        };
+        (direction, change, action.path().clone(), modes)
+    }
+
+    fn summaries(
+        actions: &[Action],
+    ) -> Vec<(&'static str, &'static str, PathBuf, [Option<u32>; 2])> {
+        actions.iter().map(summary).collect()
+    }
+
+    #[test]
+    fn new_directories_receive_their_contents_in_several_waves() {
+        for (mode, private) in [(0o42755, 0o40700), (0o40700, 0o41700)] {
+            let mut dir = Entry::test_dir(PathBuf::from("dir"));
+            dir.set_mode(mode);
+            let file = Entry::test_file(PathBuf::from("dir"), 1);
+            let file_mode = Some(file.mode());
+            let conflict = || (Change::Added(dir.clone()), Change::Removed(file.clone()));
+            let added = Change::Added(dir.clone());
+            let replacement = Change::Modified(file.clone(), dir.clone());
+            let cases = [
+                (Action::Local(added.clone()), None),
+                (Action::Remote(added.clone()), None),
+                (Action::ResolvedLocal(conflict(), added.clone()), None),
+                (Action::ResolvedRemote(conflict(), added), None),
+                (Action::Local(replacement.clone()), file_mode),
+                (Action::Remote(replacement), file_mode),
+            ];
+            for (case, old_mode) in cases.iter() {
+                let actions = vec![
+                    case.clone(),
+                    local_file("dir/a", 6),
+                    local_file("dir/b", 6),
+                    local_file("dir/c", 6),
+                    local_file("z", 4),
+                ];
+                let plan = plan_with_limit(&actions, 10);
+
+                assert_eq!(wave_indices(&plan), [&[0, 1][..], &[2], &[0, 3, 4]]);
+                let waves: Vec<_> = plan
+                    .waves
+                    .iter()
+                    .map(|wave| summaries(&wave.actions(&actions)))
+                    .collect();
+                let (direction, change, path, _) = summary(case);
+                let begun = [*old_mode, Some(private)];
+                let finished = [Some(private), Some(mode)];
+                assert_eq!(waves[0][0], (direction, change, path.clone(), begun));
+                assert_eq!(waves[2][0], (direction, "modified", path, finished));
+                assert_eq!(waves[0][1..], summaries(&actions[1..2]));
+                assert_eq!(waves[1], summaries(&actions[2..3]));
+                assert_eq!(waves[2][1..], summaries(&actions[3..]));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_directories_are_finished_with_their_last_descendants() {
+        let dir = |path: &str| Action::Local(Change::Added(Entry::test_dir(PathBuf::from(path))));
+        let actions = vec![
+            dir("a"),
+            dir("a/b"),
+            local_file("a/b/one", 6),
+            local_file("a/b/two", 6),
+            local_file("a/c", 6),
+            dir("a/d"),
+            dir("e"),
+        ];
+        let plan = plan_with_limit(&actions, 10);
+
+        let expected = [&[0, 1, 2][..], &[1, 3], &[0, 4, 5, 6]];
+        assert_eq!(wave_indices(&plan), expected);
+        let Action::Local(Change::Added(empty)) = &plan.waves[2].actions(&actions)[2] else {
+            panic!("the empty directory is not added");
+        };
+        assert_eq!(empty.mode(), 0o40755);
+        // One wave does not need private directories.
+        let plan = plan_with_limit(&actions, 100);
+        assert_eq!(plan.waves.len(), 1);
+        assert_eq!(
+            summaries(&plan.waves[0].actions(&actions)),
+            summaries(&actions)
+        );
+        // A directory does not need a wave of its own to come before a large file.
+        let actions = vec![dir("a"), dir("a/b"), local_file("a/b/large", 50)];
+        assert_eq!(wave_indices(&plan_with_limit(&actions, 10)), [&[0, 1, 2]]);
+    }
+
+    #[test]
+    fn metadata_of_existing_directories_changes_after_their_contents() {
+        let old = Entry::test_dir(PathBuf::from("dir"));
+        let mut new = old.clone();
+        new.set_mode(0o40555);
+        let files = [local_file("dir/a", 6), local_file("dir/b", 6)];
+        let change = Change::Modified(old, new.clone());
+        let mut actions = vec![Action::Local(change)];
+        actions.extend_from_slice(&files);
+        let plan = plan_with_limit(&actions, 10);
+        assert_eq!(wave_indices(&plan), [&[1][..], &[0, 2]]);
+        assert_eq!(
+            summary(&plan.waves[1].actions(&actions)[0]),
+            summary(&actions[0])
+        );
+
+        // Both sides already agree on this one, so nothing about it can wait.
+        actions[0] = Action::Identical(Change::Added(new.clone()), Change::Added(new));
+        let plan = plan_with_limit(&actions, 10);
+        assert_eq!(wave_indices(&plan), [&[0, 1][..], &[2]]);
+        assert_eq!(
+            summary(&plan.waves[0].actions(&actions)[0]),
+            summary(&actions[0])
         );
     }
 
@@ -9496,7 +10005,9 @@ mod tests {
                 };
                 let mut ledger = test_ledger();
                 let published = match &old {
-                    Some(old) => output.publish_replacing(prepared, old, &mut ledger, on_commit),
+                    Some(old) => {
+                        output.publish_replacing(prepared, old, None, &mut ledger, on_commit)
+                    }
                     None => {
                         output.publish_without_replacing(prepared, "test", &mut ledger, on_commit)
                     }
@@ -9623,6 +10134,25 @@ mod tests {
             action_index: action_index as u32,
             payload: DetailPayload::FileEnd,
         })
+    }
+
+    fn stream_diff(
+        applier: &mut DetailApplier,
+        action_index: usize,
+        contents: &[u8],
+    ) -> Result<()> {
+        let payloads = [
+            DetailPayload::DiffBegin,
+            DetailPayload::DiffBytes(contents.to_vec()),
+            DetailPayload::DiffEnd,
+        ];
+        for payload in IntoIterator::into_iter(payloads) {
+            applier.apply_frame(DetailFrame {
+                action_index: action_index as u32,
+                payload,
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -10913,6 +11443,109 @@ mod tests {
         assert!(!dir.path().join("file").exists());
     }
 
+    /// Validate the replacement, the removal, and a metadata change of a file.
+    fn validated_targets(base: &Path, settle: bool) -> PreparedApply {
+        let old = |name: &str| synced_existing_file_entry(base, name, b"old");
+        let (changed, replaced, removed) = (old("changed"), old("replaced"), old("removed"));
+        let mut private = changed.clone();
+        private.set_mode(0o100600);
+        let new = test_file_entry("replaced", b"new");
+        let actions = vec![
+            Action::Local(Change::Modified(changed.clone(), private)),
+            Action::Local(Change::Removed(removed.clone())),
+            Action::Local(Change::Modified(replaced.clone(), new)),
+        ];
+        if settle {
+            thread::sleep(SETTLED_AFTER + Duration::from_millis(100));
+        }
+        let all_old = vec![changed, removed, replaced];
+        let mut applier = test_applier(base.to_path_buf(), actions, all_old, None);
+        stream_diff(&mut applier, 2, b"new").unwrap();
+        let mut prepared = applier.prepare().unwrap();
+        TARGET_HASHES.with(|hashes| hashes.set(0));
+        prepared.validate_commit().unwrap();
+        assert_eq!(TARGET_HASHES.with(|hashes| hashes.get()), 3);
+        prepared
+    }
+
+    #[test]
+    fn unchanged_targets_are_hashed_once() {
+        for (settle, hashes) in [(true, 3), (false, 9)] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            let prepared = validated_targets(base, settle);
+
+            prepared.commit_entries().unwrap();
+
+            assert_eq!(TARGET_HASHES.with(|hashes| hashes.get()), hashes);
+            assert_eq!(fs::read(base.join("replaced")).unwrap(), b"new");
+            assert_eq!(mode(&base.join("changed")), 0o600);
+            assert!(!base.join("removed").exists());
+        }
+    }
+
+    #[test]
+    fn targets_that_changed_after_validation_are_hashed_again() {
+        for name in ["changed", "removed", "replaced"] {
+            for contents in [b"bad", b"old"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(name);
+                let prepared = validated_targets(dir.path(), true);
+                let mtime =
+                    filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+                fs::write(&path, contents).unwrap();
+                filetime::set_file_mtime(&path, mtime).unwrap();
+
+                let result = prepared.commit_entries();
+
+                let unchanged = contents == b"old";
+                assert_eq!(result.is_ok(), unchanged, "{}", name);
+                if !unchanged {
+                    let error = format!("{:#}", result.unwrap_err());
+                    assert!(error.contains("staged commit target"), "{}", error);
+                    assert_eq!(fs::read(&path).unwrap(), contents);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn targets_that_change_during_the_commit_are_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced");
+        let mut prepared = validated_targets(dir.path(), true);
+        let mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+        prepared.after_namespace_mutation_hook = Some({
+            let path = path.clone();
+            Arc::new(move |_| {
+                fs::write(&path, b"bad")?;
+                Ok(filetime::set_file_mtime(&path, mtime)?)
+            })
+        });
+
+        let error = format!("{:#}", prepared.commit_entries().unwrap_err());
+
+        assert!(error.contains("rename target"), "{}", error);
+        assert_eq!(fs::read(&path).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn only_settled_files_show_all_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"contents").unwrap();
+        let mut fingerprint =
+            FileFingerprint::from_metadata(&fs::metadata(dir.path().join("file")).unwrap());
+        fingerprint.ctime_sec = 100;
+        fingerprint.ctime_nsec = 500;
+        let at = |nanos| SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
+
+        assert!(fingerprint.shows_writes_since(at(101_000_000_500)));
+        assert!(!fingerprint.shows_writes_since(at(101_000_000_499)));
+        assert!(!fingerprint.shows_writes_since(at(99_000_000_000)));
+        fingerprint.ctime_nsec = 0;
+        assert!(!fingerprint.shows_writes_since(at(200_000_000_000)));
+    }
+
     #[test]
     fn commit_plan_retains_removal_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -10995,7 +11628,7 @@ mod tests {
             .unwrap();
         prepared
             .output
-            .publish_replacing(prepared.final_entry, &old, &mut ledger, || Ok(()))
+            .publish_replacing(prepared.final_entry, &old, None, &mut ledger, || Ok(()))
             .unwrap();
         assert_eq!(ledger.dirty.get(base), Some(&expected_parent));
     }
@@ -11021,7 +11654,7 @@ mod tests {
             &self,
             action_index: usize,
             output: &PreparedOutput,
-        ) -> Result<StagedOutputFingerprint> {
+        ) -> Result<FileFingerprint> {
             if self.panic_at == Some(action_index) {
                 panic!("injected validation panic");
             }
@@ -11033,7 +11666,7 @@ mod tests {
                 Err(eyre!("validation failed at action {}", action_index))
             } else {
                 let metadata = fs::metadata(&output.output.temp_path).unwrap();
-                Ok(StagedOutputFingerprint::from_metadata(&metadata))
+                Ok(FileFingerprint::from_metadata(&metadata))
             }
         }
     }
@@ -12986,6 +13619,47 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_producer_stops_its_comparison() {
+        /// Never matches anything, and never ends.
+        struct Endless(Arc<AtomicUsize>);
+        impl Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+        let signature = signature(&b"0123456789abcdef"[..], [0; 16]).unwrap();
+        // With small chunks it waits for its frames to be taken, otherwise it reads on.
+        for max_chunk_bytes in [16, usize::MAX] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let dir = tempfile::tempdir().unwrap();
+            let mut producer = DetailProducer::new(
+                SyncRoot::open(dir.path()).unwrap(),
+                Vec::new(),
+                Vec::new(),
+                max_chunk_bytes,
+            );
+            let diff = DiffThread::start(
+                Endless(Arc::clone(&reads)),
+                0,
+                signature.clone(),
+                max_chunk_bytes,
+            )
+            .unwrap();
+            producer.state = Some(ProducerState::Diff(diff));
+            while reads.load(AtomicOrdering::SeqCst) == 0 {
+                thread::yield_now();
+            }
+
+            drop(producer);
+
+            // The thread is gone, and its reader with it.
+            assert_eq!(Arc::strong_count(&reads), 1);
+        }
+    }
+
+    #[test]
     fn stream_diff_frames_coalesces_adjacent_copy_ops() {
         const WINDOW: usize = 1024;
         let dir = tempfile::tempdir().unwrap();
@@ -14573,23 +15247,50 @@ mod tests {
 
     #[test]
     fn modes_that_are_back_after_a_failure_are_not_left_recorded() {
-        for step in [ReopenStep::Widen, ReopenStep::Open, ReopenStep::Restore] {
+        let steps: [&'static [ReopenStep]; 3] = [
+            &[ReopenStep::Widen],
+            &[ReopenStep::Open],
+            &[ReopenStep::Restore],
+        ];
+        for steps in steps.iter().copied() {
             let (_dir, path, journal, state) = attempt_with_directory(0o300);
             let root = SyncRoot::open(path.parent().unwrap()).unwrap();
             let access = root.open_directory(&path).unwrap();
-            FAILING_REOPEN_STEP.with(|failing| failing.set(Some(step)));
+            FAILING_REOPEN_STEPS.with(|failing| failing.set(steps));
 
             let journal = Some((&journal, root.path()));
             let result = sync_retained_directory(&path, &access, None, journal, "directory");
 
-            FAILING_REOPEN_STEP.with(|failing| failing.set(None));
+            FAILING_REOPEN_STEPS.with(|failing| failing.set(&[]));
             // The restoration gets another try, which works.
-            assert_eq!(result.is_ok(), step == ReopenStep::Restore, "{:?}", step);
+            let expected = steps == [ReopenStep::Restore];
+            assert_eq!(result.is_ok(), expected, "{:?}", steps);
             assert_eq!(mode(&path), 0o300);
             let text = fs::read_to_string(journal_path(&state).unwrap()).unwrap();
             assert!(text.contains("\ndir-mode: "), "{}", text);
             assert!(journal_of(&state).dir_modes.is_empty(), "{}", text);
         }
+    }
+
+    #[test]
+    fn modes_that_cannot_be_restored_stay_recorded() {
+        let (_dir, path, journal, state) = attempt_with_directory(0o300);
+        let root = SyncRoot::open(path.parent().unwrap()).unwrap();
+        let access = root.open_directory(&path).unwrap();
+        let steps = &[ReopenStep::Restore, ReopenStep::RestoreAgain];
+        FAILING_REOPEN_STEPS.with(|failing| failing.set(steps));
+
+        let recording = Some((&journal, root.path()));
+        let result = sync_retained_directory(&path, &access, None, recording, "directory");
+
+        FAILING_REOPEN_STEPS.with(|failing| failing.set(&[]));
+        assert!(result.is_err());
+        assert_eq!(mode(&path), 0o700);
+        let recorded = journal_of(&state).dir_modes[Path::new("dir")];
+        assert_eq!((recorded.temporary, recorded.intended), (0o700, 0o300));
+
+        recovery::settle(&state, false).unwrap();
+        assert_eq!(mode(&path), 0o300);
     }
 
     #[test]
@@ -15303,6 +16004,7 @@ mod tests {
                 Some(expected) => prepared.output.publish_replacing(
                     prepared.final_entry,
                     expected,
+                    None,
                     &mut test_ledger(),
                     || Ok(()),
                 ),
@@ -15343,7 +16045,7 @@ mod tests {
         let outputs = &prepared.inner.prepared_outputs;
         let staged = |index: usize| {
             let output = outputs[index].as_ref().unwrap();
-            StagedOutputFingerprint::from_metadata(&fs::metadata(&output.output.temp_path).unwrap())
+            FileFingerprint::from_metadata(&fs::metadata(&output.output.temp_path).unwrap())
         };
         assert_eq!([staged(0).mode & 0o777, staged(1).mode & 0o777], [0o600; 2]);
 
