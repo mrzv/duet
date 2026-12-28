@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-28
+
 ### Added
 
 - Added an interactive `s` toggle between filename order and largest-first file size, preserving selection and updating size order after conflict resolution.
