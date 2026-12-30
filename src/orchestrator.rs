@@ -243,29 +243,140 @@ enum SyncProgress {
 }
 
 impl SyncProgress {
-    /// What this means for the synchronized files. `command` repeats the sync.
-    fn explain(self, command: &str) -> Option<String> {
+    /// Wrap an error with what this means for the synchronized files. `command` repeats the sync.
+    fn wrap_error(
+        self,
+        error: color_eyre::eyre::Report,
+        command: Option<&str>,
+    ) -> color_eyre::eyre::Report {
         match self {
-            Self::Planning => None,
-            Self::Preparing { completed_waves: 0 } => Some(NOTHING_MODIFIED.to_string()),
-            Self::Preparing { .. } => Some(format!(
-                "Sync stopped early. Everything applied so far is complete and saved. Run \
-                 {command} to continue."
-            )),
-            Self::Committing => Some(format!(
-                "Sync was interrupted while applying changes. Run {command} to automatically \
-                 recover and reconcile any remaining differences."
-            )),
+            Self::Planning => error,
+            Self::Preparing { completed_waves: 0 } => error.wrap_err(NOTHING_MODIFIED),
+            Self::Preparing { .. } => {
+                let advice = match command {
+                    Some(cmd) => sync_error::Advice::next("continue with:", [cmd.to_string()]),
+                    None => sync_error::Advice::hint("Run duet again on this profile to continue."),
+                };
+                sync_error::wrap_with_advice(
+                    error,
+                    "Sync stopped early. Everything applied so far is complete and saved.",
+                    advice,
+                )
+            }
+            Self::Committing => {
+                let advice = match command {
+                    Some(cmd) => sync_error::Advice::next(
+                        "recover and reconcile automatically with:",
+                        [cmd.to_string()],
+                    ),
+                    None => sync_error::Advice::hint(
+                        "Run duet again on this profile to automatically recover and reconcile \
+                         any remaining differences.",
+                    ),
+                };
+                sync_error::wrap_with_advice(
+                    error,
+                    "Sync was interrupted while applying changes.",
+                    advice,
+                )
+            }
+        }
+    }
+
+    /// Explain an interrupt printed to stdout. `command` repeats the sync.
+    fn explain_interrupt(self, command: Option<&str>) -> String {
+        match self {
+            Self::Planning | Self::Preparing { completed_waves: 0 } => NOTHING_MODIFIED.to_string(),
+            Self::Preparing { .. } => match command {
+                Some(cmd) => format!(
+                    "Sync stopped early. Everything applied so far is complete and saved.\n\n\
+                     Next: continue with:\n  {cmd}"
+                ),
+                None => "Sync stopped early. Everything applied so far is complete and saved. \
+                         Run duet again on this profile to continue."
+                    .to_string(),
+            },
+            Self::Committing => match command {
+                Some(cmd) => format!(
+                    "Sync was interrupted while applying changes.\n\n\
+                     Next: recover and reconcile automatically with:\n  {cmd}"
+                ),
+                None => "Sync was interrupted while applying changes. Run duet again on this \
+                         profile to automatically recover and reconcile any remaining differences."
+                    .to_string(),
+            },
         }
     }
 }
 
-/// The command that syncs a profile in full.
-fn sync_command(source: &ProfileSource) -> String {
-    sync_error::escape_control_chars(&match source {
-        ProfileSource::Named(name) => format!("`duet {name}`"),
-        ProfileSource::File(path) => format!("`duet --profile-file {}`", path.display()),
-    })
+/// The runnable command that syncs a profile in full, if it can be quoted safely.
+fn sync_command(source: &ProfileSource) -> Option<String> {
+    match source {
+        ProfileSource::Named(name) => {
+            sync_error::shell_quote(name).map(|quoted| format!("duet {quoted}"))
+        }
+        ProfileSource::File(path) => {
+            sync_error::shell_quote_path(path).map(|quoted| format!("duet --profile-file {quoted}"))
+        }
+    }
+}
+
+/// Profile-aware recovery commands for `duet recover` / `duet recover --clear`.
+fn recovery_advice(
+    source: &ProfileSource,
+    state: Option<&Path>,
+    remote: bool,
+) -> sync_error::Advice {
+    let commands = match source {
+        ProfileSource::Named(name) => sync_error::shell_quote(name).map(|quoted| {
+            if remote {
+                vec![
+                    format!("duet recover --remote {quoted}"),
+                    format!("duet recover --clear --remote {quoted}"),
+                ]
+            } else {
+                vec![
+                    format!("duet recover {quoted}"),
+                    format!("duet recover --clear {quoted}"),
+                ]
+            }
+        }),
+        ProfileSource::File(_) => state.and_then(sync_error::shell_quote_path).map(|quoted| {
+            vec![
+                format!("duet recover {quoted}"),
+                format!("duet recover --clear {quoted}"),
+            ]
+        }),
+    };
+    match commands {
+        Some(cmds) => sync_error::Advice::next("inspect or clear the recovery state with:", cmds),
+        None => sync_error::Advice::next(
+            "inspect or clear the recovery state with duet recover for this profile.",
+            [],
+        ),
+    }
+}
+
+/// Replace any generic or server-local recovery `Next` advice with profile-aware
+/// commands (or a prose `Next` fallback that still suppresses server-local paths).
+fn wrap_recovery_error(
+    error: color_eyre::eyre::Report,
+    context: &str,
+    source: &ProfileSource,
+    state: Option<&Path>,
+    remote: bool,
+) -> color_eyre::eyre::Report {
+    let is_recovery = sync_error::has_next_advice(&error)
+        || error.chain().any(|cause| {
+            cause
+                .to_string()
+                .contains("cannot recover from an interrupted sync")
+        });
+    if is_recovery {
+        sync_error::wrap_with_advice(error, context, recovery_advice(source, state, remote))
+    } else {
+        error
+    }
 }
 
 pub async fn sync(
@@ -275,18 +386,14 @@ pub async fn sync(
 ) -> Result<SyncOutcome> {
     let command = sync_command(&source);
     let progress = Cell::new(SyncProgress::Planning);
-    let result = run_sync(source, path, options, &command, &progress).await;
+    let result = run_sync(source, path, options, command.as_deref(), &progress).await;
     match result {
         Ok(SyncOutcome::Interrupted) => {
-            let explanation = progress.get().explain(&command);
-            println!("{}", explanation.as_deref().unwrap_or(NOTHING_MODIFIED));
+            println!("{}", progress.get().explain_interrupt(command.as_deref()));
             Ok(SyncOutcome::Interrupted)
         }
         Ok(outcome) => Ok(outcome),
-        Err(error) => Err(match progress.get().explain(&command) {
-            Some(explanation) => error.wrap_err(explanation),
-            None => error,
-        }),
+        Err(error) => Err(progress.get().wrap_error(error, command.as_deref())),
     }
 }
 
@@ -294,7 +401,7 @@ async fn run_sync(
     source: ProfileSource,
     path: Option<PathBuf>,
     mut options: SyncOptions,
-    command: &str,
+    command: Option<&str>,
     progress: &Cell<SyncProgress>,
 ) -> Result<SyncOutcome> {
     let interrupt = InterruptState::new();
@@ -307,14 +414,23 @@ async fn run_sync(
     let setup_start = Instant::now();
     env_logger::init();
 
-    let context = prepare_context(source, path, &options.excludes)?;
+    let context = prepare_context(source.clone(), path, &options.excludes)?;
     let _state_lock = StateLock::acquire(&context.local_state)?;
     let local_root = session::open_root(&context.local_base)?;
     let local_session = StateSession::open(
         &context.local_state,
         &local_root,
         &context.profile.mountpoints,
-    )?;
+    )
+    .map_err(|error| {
+        wrap_recovery_error(
+            error,
+            "Couldn't open local state",
+            &source,
+            Some(&context.local_state),
+            false,
+        )
+    })?;
     local_session.check_root("local", options.allow_root_change)?;
     performance.record_phase("setup", setup_start.elapsed());
     if interrupt.is_cancel_requested() {
@@ -355,7 +471,7 @@ async fn run_sync(
         .unwrap_or_else(|e| {
             let diagnostic =
                 sync_error::render_report("setup", "launch server", Some(server_log.clone()), e);
-            eprintln!("{}", diagnostic.cyan());
+            sync_error::print_cli_error(eyre!("{}", diagnostic));
             quit::with_code(SERVER_ERROR_CODE);
         });
     interrupt.register_local_server(&server);
@@ -385,8 +501,10 @@ async fn run_sync(
         remote.set_prune_patterns(prf.prune.clone()).await
             .map_err(|e| remote_rpc_error("Couldn't set remote prune patterns", e))?;
     }
-    if let Some(remote_state_dir) = remote_state_dir {
-        remote.set_remote_state_dir(remote_state_dir).await
+    if let Some(ref remote_state_dir) = remote_state_dir {
+        remote
+            .set_remote_state_dir(remote_state_dir.clone())
+            .await
             .map_err(|e| remote_rpc_error("Couldn't set remote state dir", e))?;
     }
     let remote_id = remote
@@ -394,10 +512,21 @@ async fn run_sync(
         .await
         .map_err(|e| remote_rpc_error("Couldn't select remote state id", e))?;
     // Neither side may be scanned before the state of both is locked and checked.
+    let remote_state_path = remote_state_dir
+        .as_deref()
+        .map(|dir| dir.join(&remote_id));
     let remote_session = remote
         .begin_state_session(remote_id, prf.mountpoints.clone())
         .await
-        .map_err(|e| remote_rpc_error("Couldn't open remote state", e))?;
+        .map_err(|e| {
+            wrap_recovery_error(
+                remote_rpc_error("Couldn't open remote state", e),
+                "Couldn't open remote state",
+                &source,
+                remote_state_path.as_deref(),
+                true,
+            )
+        })?;
     remote_session.check_root("remote", options.allow_root_change)?;
     let session = SyncSession {
         pair: PairGeneration::agree(&local_session, &remote_session)?,
@@ -412,16 +541,43 @@ async fn run_sync(
         "the saved snapshots do not match each other"
     };
     if recovering && !scope.is_unrestricted() {
-        return Err(eyre!(
-            "{reason}, so both sides have to be compared in full. Run \
-             {command} without a path or --exclude first"
+        let advice = match command {
+            Some(cmd) => sync_error::Advice::next(
+                "run without a path or --exclude first:",
+                [cmd.to_string()],
+            ),
+            None => sync_error::Advice::hint(
+                "Run duet on this profile without a path or --exclude first.",
+            ),
+        };
+        return Err(sync_error::advised_error(
+            format!("{reason}, so both sides have to be compared in full."),
+            advice,
         ));
     }
     if recovery_plan != recovery::Plan::Nothing && !options.dry_run {
         // Everything that could prevent the recovery has been checked on both sides.
-        recovery::settle(&local_state, recovering)?;
-        remote.settle_interrupted(recovering).await
-            .map_err(|e| remote_rpc_error("Couldn't recover the remote side", e))?;
+        recovery::settle(&local_state, recovering).map_err(|error| {
+            wrap_recovery_error(
+                error,
+                "Couldn't recover the local side",
+                &source,
+                Some(&local_state),
+                false,
+            )
+        })?;
+        remote
+            .settle_interrupted(recovering)
+            .await
+            .map_err(|e| {
+                wrap_recovery_error(
+                    remote_rpc_error("Couldn't recover the remote side", e),
+                    "Couldn't recover the remote side",
+                    &source,
+                    remote_state_path.as_deref(),
+                    true,
+                )
+            })?;
     }
     if let Some(notice) = recovery_notice(recovery_plan, &session, options.dry_run) {
         println!("{notice}");
@@ -528,12 +684,20 @@ async fn run_sync(
                 scan::ScanFilter::new(&scan::ScanScope::default(), &locations, &scan_ignore)?;
             let digests = [local, remote_digest];
             if !baselines_agree(&remote, digests, &local_all_old, &everything, true).await? {
-                println!(
-                    "Note: the saved snapshots, at least one of them from an older release of duet, \
-                     also disagree outside of {}. This does not affect this sync. Sync those paths, or run \
-                     {command} without a path or --exclude, to reconcile them.",
-                    describe_scope(&scope)
-                );
+                match command {
+                    Some(cmd) => println!(
+                        "Note: the saved snapshots, at least one of them from an older release of duet, \
+                         also disagree outside of {}. This does not affect this sync. Sync those paths, or run \
+                         `{cmd}` without a path or --exclude, to reconcile them.",
+                        describe_scope(&scope)
+                    ),
+                    None => println!(
+                        "Note: the saved snapshots, at least one of them from an older release of duet, \
+                         also disagree outside of {}. This does not affect this sync. Sync those paths, or run \
+                         an unrestricted sync, to reconcile them.",
+                        describe_scope(&scope)
+                    ),
+                }
             }
         }
     }
@@ -632,19 +796,40 @@ async fn run_sync(
         let (reason, command) = (reconciliation.reason(&scope), reconciliation.command());
         if resolution == AllResolution::Abort {
             if options.batch {
-                println!(
-                    "Duet cannot tell which versions to keep, because {reason}. Run \
-                     {command} without -b to choose."
-                );
+                match command {
+                    Some(cmd) => {
+                        println!(
+                            "Duet cannot tell which versions to keep, because {reason}.\n\n\
+                             Next: run without -b to choose:\n  {cmd}"
+                        );
+                    }
+                    None => {
+                        println!(
+                            "Duet cannot tell which versions to keep, because {reason}. \
+                             Run the same command without -b to choose."
+                        );
+                    }
+                }
             }
             println!("Aborting");
             return Ok(SyncOutcome::UserAbort);
         }
         if performance.counters.unresolved_conflicts > 0 && !options.dry_run {
-            return Err(eyre!(
-                "{reason}, so every conflict has to be resolved before syncing \
-                 again. Nothing was changed. Run {command} without -b or -f, and choose which \
-                 versions to keep"
+            let advice = match command {
+                Some(cmd) => sync_error::Advice::next(
+                    "run without -b or -f, and choose which versions to keep:",
+                    [cmd.to_string()],
+                ),
+                None => sync_error::Advice::hint(
+                    "Run the same command without -b or -f, and choose which versions to keep.",
+                ),
+            };
+            return Err(sync_error::advised_error(
+                format!(
+                    "{reason}, so every conflict has to be resolved before syncing again. \
+                     Nothing was changed."
+                ),
+                advice,
             ));
         }
     }
@@ -765,9 +950,12 @@ async fn run_sync(
             if options.dry_run {
                 println!("Note: {problem}; without --allow-bulk-delete, -b and -y refuse to do so");
             } else {
-                return Err(eyre!(
-                    "{problem}. Check that the other side is mounted and complete, then run \
-                     without -b or -y to confirm the changes, or pass --allow-bulk-delete"
+                return Err(sync_error::advised_error(
+                    format!("{problem}."),
+                    sync_error::Advice::hint(
+                        "Check that the other side is mounted and complete, then run without -b \
+                         or -y to confirm the changes, or pass --allow-bulk-delete.",
+                    ),
                 ));
             }
         }
@@ -1304,8 +1492,8 @@ enum Reconciliation<'a> {
     /// The snapshots do not describe the same sync. This always concerns both sides in full.
     Recovery {
         reason: &'a str,
-        /// Repeats the sync in full.
-        command: &'a str,
+        /// Repeats the sync in full, when directly runnable.
+        command: Option<&'a str>,
     },
     /// The snapshots claim to describe the same sync, but differ in the scope of this one.
     Disagreement,
@@ -1351,10 +1539,10 @@ impl Reconciliation<'_> {
     }
 
     /// What to run again if there are unresolved conflicts.
-    fn command(&self) -> &str {
+    fn command(&self) -> Option<&str> {
         match self {
-            Self::Recovery { command, .. } => command,
-            Self::Disagreement | Self::Requested => "the same command",
+            Self::Recovery { command, .. } => *command,
+            Self::Disagreement | Self::Requested => None,
         }
     }
 
@@ -1498,7 +1686,7 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
         .unwrap_or_else(|e| {
             let diagnostic =
                 sync_error::render_report("setup", "launch server", Some(server_log.clone()), e);
-            eprintln!("{}", diagnostic.cyan());
+            sync_error::print_cli_error(eyre!("{}", diagnostic));
             quit::with_code(SERVER_ERROR_CODE);
         });
     let (remote, server) = remote::connect(server).await?;
@@ -1514,14 +1702,24 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
             .await
             .map_err(|e| remote_rpc_error("Couldn't select remote state id", e))?;
 
-        let command = format!("`duet {}`", sync_error::escape_control_chars(profile_name));
+        let (command, clear_cmd) = match sync_error::shell_quote(profile_name) {
+            Some(quoted) => (
+                Some(format!("duet {quoted}")),
+                Some(format!("duet recover --clear --remote {quoted}")),
+            ),
+            None => (None, None),
+        };
         let status = remote
             .recovery_status(remote_id.clone())
             .await
             .map_err(|e| remote_rpc_error("Couldn't inspect the remote side", e))?;
         println!(
             "{}",
-            sync_error::escape_lines(&status.describe("remote", &command))
+            sync_error::escape_lines(&status.describe(
+                "remote",
+                command.as_deref(),
+                clear_cmd.as_deref(),
+            ))
         );
         if clear && status.has_journals() && crate::commands::confirm_clear_recovery(yes)? {
             let status = remote
@@ -1540,17 +1738,26 @@ pub async fn recover_remote(target: PathBuf, clear: bool, yes: bool) -> Result<(
 }
 
 fn remote_recovery_profile_name(target: &Path) -> Result<&str> {
+    let example = sync_error::Advice::hint_with_commands(
+        "pass a named profile, for example:",
+        ["duet recover --remote cole".to_string()],
+    );
     if target.components().count() != 1 {
-        return Err(eyre!(
-            "--remote recovery requires a named profile, for example `duet recover --remote cole`"
+        return Err(sync_error::advised_error(
+            "--remote recovery requires a named profile.",
+            example,
         ));
     }
     let name = target.to_str().ok_or_else(|| {
-        eyre!("--remote recovery requires a UTF-8 named profile, for example `duet recover --remote cole`")
+        sync_error::advised_error(
+            "--remote recovery requires a UTF-8 named profile.",
+            example.clone(),
+        )
     })?;
     if name.is_empty() || name == "." || name == ".." || name.contains('\\') {
-        return Err(eyre!(
-            "--remote recovery requires a named profile, for example `duet recover --remote cole`"
+        return Err(sync_error::advised_error(
+            "--remote recovery requires a named profile.",
+            example,
         ));
     }
     Ok(name)
@@ -1891,7 +2098,7 @@ fn prepare_context(
     let config = profile::load(&source).unwrap_or_else(|e| {
         let diagnostic =
             sync_error::render_error("setup", "load profile", profile_source_path(&source), e);
-        eprintln!("{}", diagnostic.cyan());
+        sync_error::print_cli_error(eyre!("{}", diagnostic));
         quit::with_code(PROFILE_ERROR_CODE);
     });
 
@@ -1940,7 +2147,7 @@ fn prepare_context(
 }
 
 fn remote_rpc_error(context: &str, error: RpcError) -> color_eyre::eyre::Report {
-    eyre!("{}: {}", context, sync_error::render_rpc_error(&error))
+    sync_error::rpc_error_report(context, &error)
 }
 
 /// Run something that waits for files. The async threads must not, because they keep the
@@ -2811,13 +3018,15 @@ async fn open_remote_session(remote_server: Option<String>) -> Option<Session> {
         match session_result {
             Ok(session) => Some(session),
             Err(e) => {
-                let diagnostic = sync_error::render_message(
-                    "setup",
-                    "open SSH session",
-                    None,
-                    ssh_diagnostic(&e),
-                );
-                eprintln!("{}", diagnostic.cyan());
+                let display = e.to_string();
+                let debug = format!("{:?}", e);
+                let diagnostic =
+                    sync_error::render_message("setup", "open SSH session", None, &display);
+                let report = match ssh_permission_advice(&display, &debug) {
+                    Some(advice) => sync_error::advised_error(diagnostic, advice),
+                    None => eyre!("{}", diagnostic),
+                };
+                sync_error::print_cli_error(report);
                 log::error!("Unable to get SSH session: {:?}", e);
                 quit::with_code(SSH_ERROR_CODE);
             }
@@ -2827,13 +3036,7 @@ async fn open_remote_session(remote_server: Option<String>) -> Option<Session> {
     }
 }
 
-fn ssh_diagnostic(error: &openssh::Error) -> String {
-    let display = error.to_string();
-    let debug = format!("{:?}", error);
-    ssh_permission_hint(&display, &debug).unwrap_or(display)
-}
-
-fn ssh_permission_hint(display: &str, debug: &str) -> Option<String> {
+fn ssh_permission_advice(display: &str, debug: &str) -> Option<sync_error::Advice> {
     let combined = format!("{}\n{}", display, debug).to_lowercase();
 
     if combined.contains("bad permissions")
@@ -2841,16 +3044,16 @@ fn ssh_permission_hint(display: &str, debug: &str) -> Option<String> {
         || combined.contains("permissions are too open")
         || combined.contains("unprotected private key")
     {
-        return Some(format!(
-            "{}. OpenSSH rejected a key or SSH config because its permissions are too open; try `chmod 700 ~/.ssh` and `chmod 600 ~/.ssh/<private-key>`, then retry.",
-            display
+        return Some(sync_error::Advice::hint(
+            "OpenSSH rejected a key or SSH config because its permissions are too open; set \
+             ~/.ssh to mode 700 and your private key files to mode 600, then retry.",
         ));
     }
 
     if combined.contains("permission denied") && combined.contains("publickey") {
-        return Some(format!(
-            "{}. SSH public-key authentication failed; check that the correct key is loaded and that private key permissions are not too open (`chmod 600 ~/.ssh/<private-key>`).",
-            display
+        return Some(sync_error::Advice::hint(
+            "SSH public-key authentication failed; check that the correct key is loaded and that \
+             private key permissions are mode 600.",
         ));
     }
 
@@ -4162,13 +4365,56 @@ mod tests {
 
     #[test]
     fn ssh_permission_diagnostic_mentions_chmod_hint() {
-        let diagnostic = ssh_permission_hint(
+        let advice = ssh_permission_advice(
             "Bad owner or permissions on /home/user/.ssh/config",
             "ignored",
         )
         .unwrap();
 
-        assert!(diagnostic.contains("chmod 700 ~/.ssh"));
-        assert!(diagnostic.contains("chmod 600 ~/.ssh/<private-key>"));
+        let summary = advice.summary.as_deref().unwrap_or("");
+        assert!(summary.contains("mode 700"), "{}", summary);
+        assert!(summary.contains("mode 600"), "{}", summary);
+        assert!(advice.commands.is_empty());
+    }
+
+    #[test]
+    fn remote_recovery_error_suppresses_server_local_commands_even_for_unquotable_profile() {
+        let server_report = sync_error::wrap_with_advice(
+            eyre!("the journal is damaged"),
+            "Duet cannot recover from an interrupted sync by itself. Nothing was changed.",
+            sync_error::Advice::next(
+                "inspect or clear the recovery state with:",
+                [
+                    "duet recover /server/only/state.snp".to_string(),
+                    "duet recover --clear /server/only/state.snp".to_string(),
+                ],
+            ),
+        );
+        let wire = sync_error::StructuredSyncError::from_report(
+            "remote",
+            "open state",
+            None,
+            server_report,
+        )
+        .to_string();
+        let rpc_err =
+            crate::transport::RpcError::new(crate::transport::RpcErrorKind::Operation, wire);
+        let report = remote_rpc_error("Couldn't open remote state", rpc_err);
+        let wrapped = wrap_recovery_error(
+            report,
+            "Couldn't open remote state",
+            &ProfileSource::Named("bad\x07name".to_string()),
+            None,
+            true,
+        );
+        let rendered = sync_error::format_cli_error(&wrapped, false);
+        assert!(!rendered.contains("/server/only/state.snp"), "{}", rendered);
+        assert!(
+            rendered.contains(
+                "Next: inspect or clear the recovery state with duet recover for this profile."
+            ),
+            "{}",
+            rendered
+        );
     }
 }

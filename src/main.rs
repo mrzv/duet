@@ -30,9 +30,12 @@ use std::path::PathBuf;
 
 #[tokio::main]
 #[quit::main]
-pub async fn main() -> Result<()> {
-    color_eyre::install()?;
-    run().await.map_err(sync_error::printable)
+pub async fn main() {
+    let _ = color_eyre::install();
+    if let Err(report) = run().await {
+        sync_error::print_cli_error(report);
+        quit::with_code(1);
+    }
 }
 
 async fn run() -> Result<()> {

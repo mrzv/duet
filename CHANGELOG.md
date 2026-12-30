@@ -4,6 +4,8 @@
 
 ### Changed
 
+- CLI errors now print in a cleaner, human-readable format (`Error:` with indented causes and standalone `Hint:`/`Next:` copy-pasteable commands without backticks) instead of Rust's numbered crash-dump frames, source locations, and backtrace prompt; setting `RUST_BACKTRACE=1` (or `full`) still prints the full debug report.
+- `duet recover` now puts suggested commands on their own indented line without backticks for easy copy-pasting.
 - Unsupported special-file scan errors now identify the file type (Unix socket, FIFO, character device, or block device) and suggest ignoring or excluding it via `[ignore]`, `[prune]`, profile `-` rules, or `--exclude`.
 
 ### Fixed

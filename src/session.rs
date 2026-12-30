@@ -166,13 +166,17 @@ impl StateSession {
 
     pub fn check_root(&self, side: &str, allow_change: bool) -> Result<()> {
         match self.previous_root() {
-            Some(previous) if !allow_change => Err(eyre!(
-                "the {side} sync root changed from {} to {}; the saved snapshot describes the \
-                 old root, so syncing now could delete or overwrite the wrong files. Check the \
-                 profile and any symlinks or mounts, or pass --allow-root-change to use the \
-                 snapshot with the new root",
-                previous.display(),
-                self.canonical_root.display()
+            Some(previous) if !allow_change => Err(crate::sync_error::advised_error(
+                format!(
+                    "the {side} sync root changed from {} to {}",
+                    previous.display(),
+                    self.canonical_root.display()
+                ),
+                crate::sync_error::Advice::hint(
+                    "The saved snapshot describes the old root, so syncing now could delete or \
+                     overwrite the wrong files. Check the profile and any symlinks or mounts, \
+                     or pass --allow-root-change to use the snapshot with the new root.",
+                ),
             )),
             _ => Ok(()),
         }

@@ -716,7 +716,8 @@ fn replace_root_after_commit(symlinked: bool) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         for expected in [
             "was replaced during the sync",
-            "Sync was interrupted while applying changes. Run `duet --profile-file",
+            "Sync was interrupted while applying changes.",
+            "duet --profile-file",
         ] {
             assert!(stderr.contains(expected), "{}", stderr);
         }

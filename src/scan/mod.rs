@@ -918,7 +918,11 @@ fn read_directory(
 
         if !is_dir && !is_symlink && file_type != libc::S_IFREG {
             if context.scope.selected(relative_path) && location.is_include() {
-                return Err(unsupported_special_file_error(file_type, &path));
+                return Err(unsupported_special_file_error(
+                    file_type,
+                    &path,
+                    relative_path,
+                ));
             }
             log::trace!("Skipping special file outside sync selection: {:?}", path);
             continue;
@@ -995,9 +999,11 @@ fn filesystem_boundary_error(path: &Path) -> color_eyre::eyre::Report {
     )
 }
 
+#[track_caller]
 fn unsupported_special_file_error(
     file_type: libc::mode_t,
     path: &Path,
+    relative_path: &Path,
 ) -> color_eyre::eyre::Report {
     let kind = match file_type {
         libc::S_IFSOCK => Some("Unix socket"),
@@ -1010,9 +1016,25 @@ fn unsupported_special_file_error(
         Some(kind) => format!("unsupported special file ({kind})"),
         None => "unsupported special file".to_string(),
     };
-    eyre!(
-        "{label} in sync tree: {} (add a pattern to [ignore] or [prune], exclude it with `-` in the profile, or pass `--exclude`)",
-        display_path(path)
+    let advice = match relative_path
+        .to_str()
+        .and_then(|rel| crate::sync_error::shell_quote(rel).map(|quoted| (rel, quoted)))
+    {
+        Some((rel, quoted)) if rel.trim() == rel => crate::sync_error::Advice::hint_with_commands(
+            "add a pattern to [ignore] or [prune], exclude it in the profile, or exclude it for one run:",
+            [format!("-{rel}"), format!("--exclude {quoted}")],
+        ),
+        Some((_, quoted)) => crate::sync_error::Advice::hint_with_commands(
+            "add a pattern to [ignore] or [prune], or exclude it for one run:",
+            [format!("--exclude {quoted}")],
+        ),
+        None => crate::sync_error::Advice::hint(
+            "add a matching pattern to [ignore] or [prune] in the profile to skip this entry.",
+        ),
+    };
+    crate::sync_error::advised_error(
+        format!("{label} in sync tree:\n  {}", display_path(path)),
+        advice,
     )
 }
 
@@ -1207,15 +1229,16 @@ mod tests {
         .await
         .unwrap_err();
 
-        let msg = err.to_string();
+        let formatted = crate::sync_error::format_cli_error(&err, false);
         assert!(
-            msg.contains("unsupported special file (Unix socket)"),
+            formatted.contains("unsupported special file (Unix socket)"),
             "{}",
-            msg
+            formatted
         );
-        assert!(msg.contains("[ignore]"), "{}", msg);
-        assert!(msg.contains("[prune]"), "{}", msg);
-        assert!(msg.contains("--exclude"), "{}", msg);
+        assert!(formatted.contains("[ignore]"), "{}", formatted);
+        assert!(formatted.contains("[prune]"), "{}", formatted);
+        assert!(formatted.contains("-socket"), "{}", formatted);
+        assert!(formatted.contains("--exclude socket"), "{}", formatted);
         assert!(rx.recv().await.is_none());
     }
 
@@ -1237,27 +1260,44 @@ mod tests {
         .await
         .unwrap_err();
 
-        let msg = err.to_string();
-        assert!(msg.contains("unsupported special file (FIFO)"), "{}", msg);
-        assert!(msg.contains("[ignore]"), "{}", msg);
+        let formatted = crate::sync_error::format_cli_error(&err, false);
+        assert!(
+            formatted.contains("unsupported special file (FIFO)"),
+            "{}",
+            formatted
+        );
+        assert!(formatted.contains("[ignore]"), "{}", formatted);
+        assert!(formatted.contains("--exclude pipe"), "{}", formatted);
         assert!(rx.recv().await.is_none());
     }
 
     #[test]
     fn unsupported_special_file_error_names_device_and_unknown_kinds() {
         let path = Path::new("/tmp/dev");
-        assert!(unsupported_special_file_error(libc::S_IFCHR, path)
+        let rel = Path::new("dev");
+        assert!(unsupported_special_file_error(libc::S_IFCHR, path, rel)
             .to_string()
             .contains("unsupported special file (character device)"));
-        assert!(unsupported_special_file_error(libc::S_IFBLK, path)
+        assert!(unsupported_special_file_error(libc::S_IFBLK, path, rel)
             .to_string()
             .contains("unsupported special file (block device)"));
-        let unknown = unsupported_special_file_error(0, path).to_string();
+        let unknown = unsupported_special_file_error(0, path, rel).to_string();
         assert!(
             unknown.contains("unsupported special file in sync tree:"),
             "{}",
             unknown
         );
+
+        let spaced = crate::sync_error::format_cli_error(
+            &unsupported_special_file_error(
+                libc::S_IFSOCK,
+                Path::new("/tmp/ lead.sock"),
+                Path::new(" lead.sock"),
+            ),
+            false,
+        );
+        assert!(spaced.contains("\n  --exclude ' lead.sock'"), "{}", spaced);
+        assert!(!spaced.contains("\n  - lead.sock"), "{}", spaced);
     }
 
     #[tokio::test]

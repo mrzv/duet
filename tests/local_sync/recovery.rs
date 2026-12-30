@@ -18,10 +18,7 @@ fn crash_after_change(case: &SyncCase, side: &str, changes: usize) {
         .unwrap();
     let text = combined_output(&output);
     if side == "remote" {
-        assert_refused(
-            output,
-            "Sync was interrupted while applying changes. Run `duet --profile-file",
-        );
+        assert_refused(output, "Sync was interrupted while applying changes.");
     } else {
         assert_eq!(output.status.code(), Some(99), "{}", text);
     }
@@ -214,10 +211,14 @@ fn finished_changes_converge_without_questions() {
             }
 
             let output = case.sync_with_args(&["kept"]);
-            assert_refused(output, "compared in full. Run `duet --profile-file");
+            let text = combined_output(&output);
+            assert_refused(output, "compared in full.");
+            assert!(text.contains("\n  duet --profile-file "), "{}", text);
             assert_ne!(leftovers(&case), Vec::<PathBuf>::new());
             let output = case.sync_with_args(&["--exclude", "kept"]);
-            assert_refused(output, "compared in full. Run `duet --profile-file");
+            let text = combined_output(&output);
+            assert_refused(output, "compared in full.");
+            assert!(text.contains("\n  duet --profile-file "), "{}", text);
 
             assert_recovers(&case, BOTH_MATCH);
             // One more than the last generation of either side.
@@ -447,7 +448,11 @@ fn cleared_journals_do_not_bring_back_deleted_files() {
         let state = state.to_str().unwrap();
         let text = recover(&case, &[state]);
         assert!(text.contains("A sync was interrupted"), "{}", text);
-        assert!(text.contains("Next: run `duet <profile>`"), "{}", text);
+        assert!(
+            text.contains("Next: run duet on this profile to recover automatically."),
+            "{}",
+            text
+        );
         let text = recover(&case, &["--clear", "--yes", state]);
         assert!(text.contains("compares both sides in full"), "{}", text);
         assert!(header(Path::new(state)).reconcile_required);

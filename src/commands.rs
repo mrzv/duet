@@ -216,20 +216,36 @@ pub(crate) async fn walk(path: PathBuf) -> Result<()> {
 
 pub(crate) fn recover(target: PathBuf, clear: bool, yes: bool) -> Result<()> {
     let statefile = recovery_statefile(&target)?;
-    let command = match profile_name_recovery_target(&target) {
-        Some(name) if statefile != target => format!("`duet {}`", escape_control_chars(name)),
-        _ => "`duet <profile>`".to_string(),
+    let (command, clear_cmd) = match profile_name_recovery_target(&target) {
+        Some(name) if statefile != target => match crate::sync_error::shell_quote(name) {
+            Some(quoted) => (
+                Some(format!("duet {quoted}")),
+                Some(format!("duet recover --clear {quoted}")),
+            ),
+            None => (None, None),
+        },
+        _ => (
+            None,
+            crate::sync_error::shell_quote_path(&target)
+                .map(|quoted| format!("duet recover --clear {quoted}")),
+        ),
     };
     // Without a state directory there is nothing to recover. Locking would create it.
     if let Some(parent) = statefile.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.try_exists()? {
-            println!("{}", Status::default().describe("local", &command));
+            println!(
+                "{}",
+                Status::default().describe("local", command.as_deref(), clear_cmd.as_deref())
+            );
             return Ok(());
         }
     }
     let _lock = StateLock::acquire(&statefile)?;
     let status = Status::read(&statefile)?;
-    println!("{}", escape_lines(&status.describe("local", &command)));
+    println!(
+        "{}",
+        escape_lines(&status.describe("local", command.as_deref(), clear_cmd.as_deref()))
+    );
     if clear && status.has_journals() && confirm_clear_recovery(yes)? {
         println!("{}", recovery::clear(&statefile)?.describe_cleared());
     }

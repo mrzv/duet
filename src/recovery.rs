@@ -61,10 +61,25 @@ pub fn inspect(state: &Path) -> Result<Vec<Interrupted>> {
             Ok(Interrupted::new(&contents))
         })
         .collect::<Result<_>>()
-        .wrap_err(
-            "Duet cannot recover from an interrupted sync by itself. Nothing was changed. See \
-             `duet recover`",
-        )
+        .map_err(|error| {
+            let advice = match crate::sync_error::shell_quote_path(state) {
+                Some(quoted) => crate::sync_error::Advice::next(
+                    "inspect or clear the recovery state with:",
+                    [
+                        format!("duet recover {quoted}"),
+                        format!("duet recover --clear {quoted}"),
+                    ],
+                ),
+                None => crate::sync_error::Advice::hint(
+                    "Inspect or clear the recovery state with `duet recover` for this profile.",
+                ),
+            };
+            crate::sync_error::wrap_with_advice(
+                error,
+                "Duet cannot recover from an interrupted sync by itself. Nothing was changed.",
+                advice,
+            )
+        })
 }
 
 /// Fail unless the sync root is still where the interrupted sync left its temporary files.
@@ -496,9 +511,10 @@ impl Status {
         !self.interrupted.is_empty() || !self.unusable.is_empty()
     }
 
-    /// Explain the situation and what to do. `side` is `local` or `remote`, and `sync` is
-    /// the command that syncs the profile.
-    pub fn describe(&self, side: &str, sync: &str) -> String {
+    /// Explain the situation and what to do. `side` is `local` or `remote`, `sync` is
+    /// the runnable command that syncs the profile (when known), and `clear_cmd` clears
+    /// the recovery journal (when directly runnable).
+    pub fn describe(&self, side: &str, sync: Option<&str>, clear_cmd: Option<&str>) -> String {
         let mut lines = Vec::new();
         for journal in &self.interrupted {
             let Interrupted {
@@ -529,20 +545,55 @@ impl Status {
             ));
         }
         if !self.unusable.is_empty() {
-            lines.push(
-                "`duet recover --clear` gives up on cleaning up after it, which leaves temporary \
-                 files (.duet-stage-*, .duet-prune-*) and directory modes as they are. If files \
-                 may have changed, the next sync then compares both sides in full."
-                    .to_string(),
-            );
+            lines.push(String::new());
+            match clear_cmd {
+                Some(cmd) => {
+                    lines.push(
+                        "To give up on cleaning up after it (leaving temporary files .duet-stage-*, \
+                         .duet-prune-* and directory modes as they are; the next sync compares both \
+                         sides in full if files may have changed), run:"
+                            .to_string(),
+                    );
+                    lines.push(format!("  {cmd}"));
+                }
+                None => {
+                    lines.push(
+                        "Re-run `duet recover --clear` with the same target to give up on cleaning \
+                         up after it (leaving temporary files .duet-stage-*, .duet-prune-* and \
+                         directory modes as they are; the next sync compares both sides in full if \
+                         files may have changed)."
+                            .to_string(),
+                    );
+                }
+            }
         } else if self.has_journals() {
-            lines.push(format!("Next: run {sync} to recover automatically."));
+            lines.push(String::new());
+            match sync {
+                Some(cmd) => {
+                    lines.push("Next: run this to recover automatically:".to_string());
+                    lines.push(format!("  {cmd}"));
+                }
+                None => {
+                    lines.push(
+                        "Next: run duet on this profile to recover automatically.".to_string(),
+                    );
+                }
+            }
         } else if self.needs_reconciliation {
             lines.push(format!(
                 "Nothing is left to clean up on the {side} side, but the next sync compares both \
                  sides in full, because an earlier one was interrupted."
             ));
-            lines.push(format!("Next: run {sync}."));
+            lines.push(String::new());
+            match sync {
+                Some(cmd) => {
+                    lines.push("Next:".to_string());
+                    lines.push(format!("  {cmd}"));
+                }
+                None => {
+                    lines.push("Next: run duet on this profile.".to_string());
+                }
+            }
         } else {
             lines.push(format!("Nothing to recover on the {side} side."));
         }
@@ -1517,26 +1568,38 @@ mod tests {
                 interrupted: session.interrupted,
                 ..Status::default()
             }
-            .describe("local", "`duet peer`")
+            .describe(
+                "local",
+                Some("duet peer"),
+                Some("duet recover --clear peer"),
+            )
         };
         assert_eq!(
             describe(Phase::Prepared, 5, 0),
             "A sync was interrupted on the local side.\n\
              It was still preparing, so no files were changed.\n\
-             Next: run `duet peer` to recover automatically."
+             \n\
+             Next: run this to recover automatically:\n  \
+             duet peer"
         );
         assert_eq!(
             describe(Phase::Committing, 5, 2),
             "A sync was interrupted on the local side.\n\
              It was applying changes: at least 2 of 5 changes done.\n\
-             Next: run `duet peer` to recover automatically."
+             \n\
+             Next: run this to recover automatically:\n  \
+             duet peer"
         );
         assert!(describe(Phase::Committed, 1, 1).contains("applied everything (1 change)"));
         assert!(describe(Phase::Finished, 0, 0).contains("saved both snapshots"));
 
         let nothing = Status::default();
         assert_eq!(
-            nothing.describe("remote", "`duet peer`"),
+            nothing.describe(
+                "remote",
+                Some("duet peer"),
+                Some("duet recover --clear --remote peer")
+            ),
             "Nothing to recover on the remote side."
         );
         assert_eq!(nothing.describe_cleared(), "Cleared.");
@@ -1544,15 +1607,29 @@ mod tests {
             needs_reconciliation: true,
             ..nothing.clone()
         };
-        let text = flagged.describe("local", "`duet peer`");
+        let text = flagged.describe(
+            "local",
+            Some("duet peer"),
+            Some("duet recover --clear peer"),
+        );
         assert!(text.contains("compares both sides in full"), "{}", text);
-        assert!(text.ends_with("Next: run `duet peer`."), "{}", text);
+        assert!(text.ends_with("Next:\n  duet peer"), "{}", text);
+        let text_unknown = flagged.describe("local", None, None);
+        assert!(
+            text_unknown.ends_with("Next: run duet on this profile."),
+            "{}",
+            text_unknown
+        );
         let unusable = Status {
             unusable: vec!["the journal is damaged".to_string()],
             ..nothing
         };
-        let text = unusable.describe("local", "`duet peer`");
+        let text = unusable.describe(
+            "local",
+            Some("duet peer"),
+            Some("duet recover --clear peer"),
+        );
         assert!(text.contains("but the journal is damaged."), "{}", text);
-        assert!(text.contains("`duet recover --clear`"), "{}", text);
+        assert!(text.contains("\n  duet recover --clear peer"), "{}", text);
     }
 }

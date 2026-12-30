@@ -2686,3 +2686,72 @@ fn names_in_errors_do_not_control_the_terminal() {
         fs::remove_file(&socket).unwrap();
     }
 }
+
+#[test]
+fn cli_errors_are_readable_and_hide_rust_boilerplate_unless_backtrace_enabled() {
+    let case = SyncCase::new_with_rules("+.\n");
+    for (is_local, root) in [(true, &case.local), (false, &case.remote)] {
+        let socket = root.join("admin.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        for backtrace in [None, Some("0")] {
+            let mut cmd = case.command(&["-b"]);
+            match backtrace {
+                Some(val) => {
+                    cmd.env("RUST_BACKTRACE", val);
+                }
+                None => {
+                    cmd.env_remove("RUST_BACKTRACE");
+                }
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.starts_with("Error: "), "{}", stderr);
+            assert!(
+                stderr.contains("unsupported special file (Unix socket)"),
+                "{}",
+                stderr
+            );
+            assert!(
+                stderr.contains(&socket.display().to_string()),
+                "expected full socket path in stderr: {}",
+                stderr
+            );
+            assert!(!stderr.contains("\\n"), "{}", stderr);
+            assert!(stderr.contains("\nHint: "), "{}", stderr);
+            assert!(stderr.contains("\n  --exclude admin.sock"), "{}", stderr);
+            assert!(!stderr.contains("Location:"), "{}", stderr);
+            assert!(!stderr.contains("RUST_BACKTRACE"), "{}", stderr);
+            assert!(!stderr.contains("\n   0:"), "{}", stderr);
+        }
+
+        let debug = case
+            .command(&["-b"])
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(debug.status.code(), Some(1));
+        let debug_stderr = String::from_utf8_lossy(&debug.stderr);
+        assert!(debug_stderr.contains("Location:"), "{}", debug_stderr);
+        if is_local {
+            assert!(
+                debug_stderr.contains("src/scan/mod.rs"),
+                "expected original scanner location in debug output: {}",
+                debug_stderr
+            );
+        }
+        assert!(
+            debug_stderr.contains("\nHint: "),
+            "expected advice in debug output: {}",
+            debug_stderr
+        );
+        assert!(
+            debug_stderr.contains("\n  --exclude admin.sock"),
+            "{}",
+            debug_stderr
+        );
+
+        fs::remove_file(&socket).unwrap();
+    }
+}
