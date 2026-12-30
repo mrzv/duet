@@ -58,7 +58,10 @@ fn resolve_action(action: &Action, resolution: Resolution) -> Action {
 /// the directories above it have to exist there too. Restore those that one side
 /// removed or replaced, instead of doing the same on the other side. Returns whether
 /// this discards a file or symlink that replaced a directory.
-pub fn keep_directories_of_resolved_entries(actions: &mut Actions) -> bool {
+pub fn keep_directories_of_resolved_entries(
+    actions: &mut Actions,
+    skipped: &HashSet<PathBuf>,
+) -> bool {
     // The opposite of a change that leaves no directory where there is one now.
     let restoration = |change: &Change| match change {
         Change::Removed(old) if old.is_dir() => Some(Change::Added(old.clone())),
@@ -68,23 +71,26 @@ pub fn keep_directories_of_resolved_entries(actions: &mut Actions) -> bool {
         _ => None,
     };
     let mut discards = false;
-    let unresolved: HashSet<&Path> = actions
+    let unapplied: HashSet<&Path> = actions
         .iter()
-        .filter(|action| action.is_unresolved_conflict())
+        .filter(|action| action.is_unresolved_conflict() || skipped.contains(action.path()))
         .map(|action| action.path().as_path())
         .collect();
     let mut needed = HashSet::new();
     for action in actions.iter() {
+        if skipped.contains(action.path()) {
+            continue;
+        }
         if let Action::ResolvedLocal(_, change) | Action::ResolvedRemote(_, change) = action {
             let above = change.path().ancestors().skip(1);
-            // Entries below an unresolved conflict are not synchronized.
-            if current_entry(change).is_some() && !above.clone().any(|p| unresolved.contains(p)) {
+            // Entries below an unresolved conflict or skipped entry are not synchronized.
+            if current_entry(change).is_some() && !above.clone().any(|p| unapplied.contains(p)) {
                 needed.extend(above.map(Path::to_path_buf));
             }
         }
     }
     for action in actions {
-        if !needed.contains(action.path()) {
+        if skipped.contains(action.path()) || !needed.contains(action.path()) {
             continue;
         }
         let restored =
@@ -123,20 +129,49 @@ pub fn keep_directories_of_resolved_entries(actions: &mut Actions) -> bool {
 }
 
 pub fn show_actions(actions: &Actions, verbose: bool, depth: Option<usize>, base: &Path) {
-    let num_identical = num_identical(actions.iter());
+    show_actions_with_skipped(actions, &HashSet::new(), verbose, depth, base);
+}
+
+pub fn show_actions_with_skipped(
+    actions: &Actions,
+    skipped: &HashSet<PathBuf>,
+    verbose: bool,
+    depth: Option<usize>,
+    base: &Path,
+) {
+    let active_storage: Actions;
+    let active: &[Action] = if skipped.is_empty() {
+        actions
+    } else {
+        active_storage = actions
+            .iter()
+            .filter(|a| !skipped.contains(a.path()))
+            .cloned()
+            .collect();
+        &active_storage
+    };
+    let num_identical = num_identical(active.iter());
     match depth {
         None => {
-            for action in actions {
+            for action in active {
                 if verbose || !action.is_identical() {
                     println!("{}", action);
                 }
             }
         }
         Some(max_depth) => {
-            for line in actions::format_action_lines(actions, verbose, Some(max_depth), base) {
+            for line in actions::format_action_lines(active, verbose, Some(max_depth), base) {
                 println!("{}", line);
             }
         }
+    }
+    if !skipped.is_empty() {
+        let noun = if skipped.len() == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        println!("Skipped {} {} (marked skipped)", skipped.len(), noun);
     }
     if !verbose && num_identical > 0 {
         println!(
@@ -228,7 +263,7 @@ pub fn resolve_sequential(actions: &mut Actions, _verbose: bool) -> Result<AllRe
                 }
             }
         }
-        keep_directories_of_resolved_entries(actions);
+        keep_directories_of_resolved_entries(actions, &HashSet::new());
     }
     confirm(&term)
 }
@@ -275,15 +310,26 @@ struct TreeNode {
 struct InteractiveView {
     nodes: Vec<TreeNode>,
     summaries: Vec<actions::ActionBucketStats>,
+    skipped: Vec<bool>,
+    /// Indices of `Action::Identical` entries omitted from rendering in non-verbose mode,
+    /// tracked so skipping a directory subtree skips them too.
+    hidden_identical: Vec<usize>,
     visible_rows: Vec<VisibleRow>,
     sel: usize,
     scroll_top: usize,
     by_size: bool,
     has_folders: bool,
+    allow_skip: bool,
 }
 
 impl InteractiveView {
-    fn new(actions: &[Action], verbose: bool, initial_depth: Option<usize>, base: &Path) -> Self {
+    fn new(
+        actions: &[Action],
+        verbose: bool,
+        initial_depth: Option<usize>,
+        base: &Path,
+        allow_skip: bool,
+    ) -> Self {
         let mut nodes = vec![TreeNode {
             parent: None,
             path: base.to_path_buf(),
@@ -295,9 +341,11 @@ impl InteractiveView {
         }];
         let mut child_map: HashMap<(usize, std::ffi::OsString), usize> = HashMap::new();
         let mut above_base_map: HashMap<PathBuf, usize> = HashMap::new();
+        let mut hidden_identical = Vec::new();
 
         for (action_idx, action) in actions.iter().enumerate() {
             if !verbose && action.is_identical() {
+                hidden_identical.push(action_idx);
                 continue;
             }
             let path = action.path();
@@ -358,14 +406,18 @@ impl InteractiveView {
         let has_folders =
             show_expanded_root || nodes.iter().skip(1).any(|n| !n.children.is_empty());
         let summaries = vec![actions::ActionBucketStats::default(); nodes.len()];
+        let skipped = vec![false; actions.len()];
         let mut view = Self {
             nodes,
             summaries,
+            skipped,
+            hidden_identical,
             visible_rows: Vec::new(),
             sel: 0,
             scroll_top: 0,
             by_size: false,
             has_folders,
+            allow_skip,
         };
         view.recompute_all_summaries(actions);
         view.sort_all();
@@ -404,12 +456,24 @@ impl InteractiveView {
     fn recompute_node_summary(&mut self, node_id: usize, actions: &[Action]) {
         let mut stats = actions::ActionBucketStats::default();
         if let Some(idx) = self.nodes[node_id].own_action {
-            stats.add_action(&actions[idx]);
+            if self.skipped[idx] {
+                stats.add_skipped(&actions[idx]);
+            } else {
+                stats.add_action(&actions[idx]);
+            }
         }
         for &child in &self.nodes[node_id].children {
             stats.merge(&self.summaries[child]);
         }
         self.summaries[node_id] = stats;
+    }
+
+    fn skipped_paths(&self, actions: &[Action]) -> HashSet<PathBuf> {
+        actions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, action)| self.skipped[idx].then(|| action.path().clone()))
+            .collect()
     }
 
     fn recompute_all_summaries(&mut self, actions: &[Action]) {
@@ -685,7 +749,7 @@ impl InteractiveView {
         match row.kind {
             VisibleRowKind::Leaf | VisibleRowKind::DirSelf => self.nodes[row.node_id]
                 .own_action
-                .map(|idx| actions[idx].is_conflict())
+                .map(|idx| !self.skipped[idx] && actions[idx].is_conflict())
                 .unwrap_or(false),
             VisibleRowKind::Group => {
                 self.nodes[row.node_id].collapsed && self.summaries[row.node_id].has_conflict()
@@ -700,7 +764,22 @@ impl InteractiveView {
                 let idx = self.nodes[row.node_id].own_action?;
                 actions[idx].is_conflict().then_some(false)
             }
-            VisibleRowKind::Group => self.summaries[row.node_id].has_conflict().then_some(true),
+            VisibleRowKind::Group => self.summaries[row.node_id]
+                .has_any_conflict()
+                .then_some(true),
+        }
+    }
+
+    fn selected_is_skipped(&self) -> bool {
+        let Some(row) = self.visible_rows.get(self.sel).copied() else {
+            return false;
+        };
+        match row.kind {
+            VisibleRowKind::Leaf | VisibleRowKind::DirSelf => self.nodes[row.node_id]
+                .own_action
+                .map(|idx| self.skipped[idx])
+                .unwrap_or(false),
+            VisibleRowKind::Group => self.summaries[row.node_id].is_all_skipped(),
         }
     }
 
@@ -768,11 +847,21 @@ impl InteractiveView {
                 } else {
                     String::new()
                 };
-                actions::format_action_with_label(&actions[idx], &format!("{leaf_pad}{name}"))
+                let label = format!("{leaf_pad}{name}");
+                if self.skipped[idx] {
+                    actions::format_skipped_action_with_label(&actions[idx], &label)
+                } else {
+                    actions::format_action_with_label(&actions[idx], &label)
+                }
             }
             VisibleRowKind::DirSelf => {
                 let idx = self.nodes[row.node_id].own_action.unwrap();
-                actions::format_action_with_label(&actions[idx], &format!("{pad}  . (directory)"))
+                let label = format!("{pad}  . (directory)");
+                if self.skipped[idx] {
+                    actions::format_skipped_action_with_label(&actions[idx], &label)
+                } else {
+                    actions::format_action_with_label(&actions[idx], &label)
+                }
             }
         }
     }
@@ -1007,7 +1096,7 @@ impl InteractiveView {
             VisibleRowKind::Leaf => {
                 let idx = self.nodes[row.node_id].own_action.unwrap();
                 let details = actions::details(&actions[idx]);
-                if row.indent > 0 {
+                let base = if row.indent > 0 {
                     format!(
                         "{}  |  {}",
                         actions::show_path(actions[idx].path()),
@@ -1015,15 +1104,25 @@ impl InteractiveView {
                     )
                 } else {
                     details
+                };
+                if self.skipped[idx] {
+                    format!("[skipped] {base}")
+                } else {
+                    base
                 }
             }
             VisibleRowKind::DirSelf => {
                 let idx = self.nodes[row.node_id].own_action.unwrap();
-                format!(
+                let base = format!(
                     "{} (directory)  |  {}",
                     actions::show_path(actions[idx].path()),
                     actions::details(&actions[idx])
-                )
+                );
+                if self.skipped[idx] {
+                    format!("[skipped] {base}")
+                } else {
+                    base
+                }
             }
         }
     }
@@ -1035,6 +1134,13 @@ impl InteractiveView {
         } else {
             ""
         };
+        let skip_help = if !self.allow_skip {
+            ""
+        } else if self.selected_is_skipped() {
+            ", x = unskip"
+        } else {
+            ", x = skip"
+        };
         let conflict_help = match self.selected_has_conflict(actions) {
             Some(true) => {
                 ", left/l = update all local, right/r = update all remote, c = keep all conflicts"
@@ -1043,13 +1149,14 @@ impl InteractiveView {
             None => "",
         };
         format!(
-            "{}{}, s = sort ({}), Shift+Up/Shift+Down = page, n/a = abort, f = force{} [{}]",
+            "{}{}{}, s = sort ({}), Shift+Up/Shift+Down = page, n/a = abort, f = force{} [{}]",
             if num_conflicts == 0 {
                 "y/g = proceed".bright_green()
             } else {
                 "Tab/S-Tab = next/previous conflict".bright_yellow()
             },
             fold_help,
+            skip_help,
             if self.by_size {
                 "size, largest first"
             } else {
@@ -1058,6 +1165,42 @@ impl InteractiveView {
             conflict_help,
             num_conflicts
         )
+    }
+
+    fn toggle_skip(&mut self, actions: &[Action]) -> Option<usize> {
+        if !self.allow_skip {
+            return None;
+        }
+        let row = self.visible_rows[self.sel];
+        let indices = match row.kind {
+            VisibleRowKind::Group => self.subtree_action_indices(row.node_id),
+            VisibleRowKind::Leaf | VisibleRowKind::DirSelf => {
+                self.nodes[row.node_id].own_action.into_iter().collect()
+            }
+        };
+        if indices.is_empty() {
+            return None;
+        }
+        let mark_skipped = indices.iter().any(|&idx| !self.skipped[idx]);
+        for idx in indices {
+            self.skipped[idx] = mark_skipped;
+        }
+        if row.kind == VisibleRowKind::Group && !self.hidden_identical.is_empty() {
+            let node = &self.nodes[row.node_id];
+            for &hidden_idx in &self.hidden_identical {
+                let in_subtree = if row.node_id == 0 {
+                    true
+                } else if node.is_above_base {
+                    actions[hidden_idx].path() == &node.path
+                } else {
+                    actions[hidden_idx].path().starts_with(&node.path)
+                };
+                if in_subtree {
+                    self.skipped[hidden_idx] = mark_skipped;
+                }
+            }
+        }
+        Some(row.node_id)
     }
 
     fn apply_resolution(
@@ -1075,6 +1218,7 @@ impl InteractiveView {
         let mut changed = false;
         for idx in indices {
             if actions[idx].is_conflict() {
+                self.skipped[idx] = false;
                 actions[idx] = resolve_action(&actions[idx], resolution);
                 changed = true;
             }
@@ -1095,7 +1239,11 @@ impl InteractiveView {
             if let Action::ResolvedLocal((lc, rc), _) | Action::ResolvedRemote((lc, rc), _) =
                 &actions[idx]
             {
+                self.skipped[idx] = false;
                 actions[idx] = Action::Conflict(lc.clone(), rc.clone());
+                changed = true;
+            } else if self.skipped[idx] && actions[idx].is_unresolved_conflict() {
+                self.skipped[idx] = false;
                 changed = true;
             }
         }
@@ -1152,6 +1300,18 @@ impl InteractiveView {
             InteractiveKey::Char(ch @ '0'..='9') => {
                 let depth = (ch as u8 - b'0') as usize;
                 self.set_fold_depth(Some(depth));
+            }
+            InteractiveKey::Char('x') => {
+                if let Some(node_id) = self.toggle_skip(actions) {
+                    self.sel = (self.sel + 1) % self.visible_rows.len();
+                    let target = self.visible_rows.get(self.sel).copied();
+                    self.recompute_subtree_and_ancestors(node_id, actions);
+                    if self.by_size {
+                        self.sort_all();
+                    }
+                    self.rebuild_visible_rows();
+                    self.restore_selection(target);
+                }
             }
             InteractiveKey::ArrowLeft | InteractiveKey::Char('l') => {
                 let changed_node = self.apply_resolution(actions, Resolution::Local);
@@ -1253,77 +1413,144 @@ fn fit_to_rows(text: &str, width: u16, max_rows: usize) -> String {
     }
 }
 
+const SYNC_OUTPUT_START: &str = "\x1b[?2026h";
+const SYNC_OUTPUT_END: &str = "\x1b[?2026l";
+
+/// Build a single atomic terminal update that moves over the previous frame and
+/// draws the new frame inside DEC Mode 2026 synchronized output, avoiding flicker.
+fn build_frame_update(
+    prev_height: usize,
+    prev_single_row: bool,
+    lines: &[String],
+    single_row: bool,
+) -> String {
+    let mut buf = String::new();
+    buf.push_str(SYNC_OUTPUT_START);
+    if prev_height > 0 {
+        if prev_single_row {
+            buf.push('\r');
+        } else {
+            use std::fmt::Write;
+            let _ = write!(buf, "\r\x1b[{prev_height}A");
+        }
+        buf.push_str("\x1b[J");
+    }
+    if single_row {
+        if let Some(line) = lines.first() {
+            buf.push_str(line);
+        }
+    } else {
+        for line in lines {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    buf.push_str(SYNC_OUTPUT_END);
+    buf
+}
+
+fn build_frame_clear(prev_height: usize, prev_single_row: bool) -> String {
+    let mut buf = String::new();
+    buf.push_str(SYNC_OUTPUT_START);
+    if prev_height > 0 {
+        if prev_single_row {
+            buf.push_str("\r\x1b[2K");
+        } else {
+            use std::fmt::Write;
+            let _ = write!(buf, "\r\x1b[{prev_height}A\x1b[J");
+        }
+    }
+    buf.push_str(SYNC_OUTPUT_END);
+    buf
+}
+
 pub fn resolve_interactive(
     actions: &mut Actions,
     verbose: bool,
     initial_depth: Option<usize>,
     base: &Path,
-) -> Result<AllResolution> {
+    allow_skip: bool,
+) -> Result<(AllResolution, HashSet<PathBuf>)> {
     use console::Term;
-    let term = Term::stderr();
-    let _cursor_restore = CursorRestore(&term);
+    let term = Term::buffered_stderr();
+    let mut cursor_restore = CursorRestore::new(&term);
 
     assert!(!actions.is_empty());
 
-    let mut view = InteractiveView::new(actions, verbose, initial_depth, base);
+    let mut view = InteractiveView::new(actions, verbose, initial_depth, base, allow_skip);
     assert!(!view.visible_rows.is_empty());
 
-    let (resolution, height, single_row) = loop {
+    term.hide_cursor()?;
+    let mut prev_height = 0usize;
+    let mut prev_single_row = false;
+
+    let clear_and_restore = |term: &Term,
+                             cursor_restore: &mut CursorRestore<'_>,
+                             height: usize,
+                             single_row: bool|
+     -> Result<()> {
+        let clear = build_frame_clear(height, single_row);
+        term.write_str(&clear)?;
+        term.show_cursor()?;
+        term.flush()?;
+        cursor_restore.disarm();
+        Ok(())
+    };
+
+    let resolution = loop {
         let (terminal_height, width) = term.size();
         let single_row = terminal_height <= 1;
         let (lines, rendered_height, capacity) = view.render_frame(actions, width, terminal_height);
-        if single_row {
-            if let Some(line) = lines.first() {
-                term.write_str(line)?;
-            }
-        } else {
-            for line in &lines {
-                term.write_line(line)?;
-            }
-        }
-
-        term.hide_cursor()?;
+        let update = build_frame_update(prev_height, prev_single_row, &lines, single_row);
+        term.write_str(&update)?;
         term.flush()?;
+        prev_height = rendered_height;
+        prev_single_row = single_row;
 
         let key = match read_interactive_key(&term) {
             Ok(key) => key,
             Err(error) => {
-                term.show_cursor()?;
-                term.flush()?;
+                let _ = clear_and_restore(&term, &mut cursor_restore, prev_height, prev_single_row);
                 return Err(error);
             }
         };
         if let Some(resolution) = view.handle_key(key, actions, width, capacity) {
-            if resolution == AllResolution::Interrupted {
-                return Ok(resolution);
-            }
-            break (resolution, rendered_height, single_row);
-        }
-
-        if single_row {
-            term.clear_line()?;
-        } else {
-            term.clear_last_lines(rendered_height)?;
+            break resolution;
         }
     };
 
-    if single_row {
-        term.clear_line()?;
-    } else {
-        term.clear_last_lines(height)?;
-    }
-    term.show_cursor()?;
-    term.flush()?;
+    clear_and_restore(&term, &mut cursor_restore, prev_height, prev_single_row)?;
 
-    Ok(resolution)
+    let skipped = if matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
+        view.skipped_paths(actions)
+    } else {
+        HashSet::new()
+    };
+    Ok((resolution, skipped))
 }
 
-struct CursorRestore<'a>(&'a console::Term);
+struct CursorRestore<'a> {
+    term: &'a console::Term,
+    active: bool,
+}
+
+impl<'a> CursorRestore<'a> {
+    fn new(term: &'a console::Term) -> Self {
+        Self { term, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
 
 impl Drop for CursorRestore<'_> {
     fn drop(&mut self) {
-        let _ = self.0.show_cursor();
-        let _ = self.0.flush();
+        if self.active {
+            let _ = self.term.write_str(SYNC_OUTPUT_END);
+            let _ = self.term.show_cursor();
+            let _ = self.term.flush();
+        }
     }
 }
 
@@ -1778,11 +2005,26 @@ mod tests {
             &conflict("tree/sub/file"),
             Resolution::Local,
         ));
-        keep_directories_of_resolved_entries(&mut actions);
+        let none = HashSet::new();
+        keep_directories_of_resolved_entries(&mut actions, &none);
         assert!(matches!(&actions[0], Action::Local(Change::Added(e)) if e.is_dir()));
         assert!(matches!(&actions[1], Action::ResolvedLocal(_, Change::Added(e)) if e.is_dir()));
         assert!(matches!(&actions[3], Action::Remote(Change::Removed(_))));
         assert!(matches!(&actions[4], Action::Remote(Change::Removed(_))));
+
+        // Skipping the resolved child or an ancestor suppresses restoration.
+        let mut actions = plan(resolve_action(
+            &conflict("tree/sub/file"),
+            Resolution::Local,
+        ));
+        let skipped_child: HashSet<PathBuf> =
+            vec![PathBuf::from("tree/sub/file")].into_iter().collect();
+        keep_directories_of_resolved_entries(&mut actions, &skipped_child);
+        assert!(matches!(&actions[0], Action::Remote(Change::Removed(_))));
+        assert!(matches!(
+            &actions[1],
+            Action::ResolvedRemote(_, Change::Removed(_))
+        ));
 
         // Neither a removal nor an unresolved conflict restores anything.
         for child in [
@@ -1790,7 +2032,7 @@ mod tests {
             conflict("tree/sub/file"),
         ] {
             let mut actions = plan(child);
-            keep_directories_of_resolved_entries(&mut actions);
+            keep_directories_of_resolved_entries(&mut actions, &none);
             assert!(matches!(&actions[0], Action::Remote(Change::Removed(_))));
             assert!(matches!(
                 &actions[1],
@@ -1832,7 +2074,8 @@ mod tests {
                     } else {
                         actions.clone()
                     };
-                    assert!(keep_directories_of_resolved_entries(&mut actions));
+                    let none = HashSet::new();
+                    assert!(keep_directories_of_resolved_entries(&mut actions, &none));
                     match (&actions[0], reversed) {
                         (Action::Remote(change) | Action::ResolvedRemote(_, change), false)
                         | (Action::Local(change) | Action::ResolvedLocal(_, change), true) => {
@@ -1840,12 +2083,15 @@ mod tests {
                         }
                         (action, _) => panic!("unexpected {}", action),
                     }
-                    assert!(!keep_directories_of_resolved_entries(&mut actions));
+                    assert!(!keep_directories_of_resolved_entries(&mut actions, &none));
                 }
 
                 // Accepting the removal of the file accepts the replacement, too.
                 actions[1] = resolve_action(&child, Resolution::Local);
-                assert!(!keep_directories_of_resolved_entries(&mut actions));
+                assert!(!keep_directories_of_resolved_entries(
+                    &mut actions,
+                    &HashSet::new()
+                ));
                 assert!(matches!(
                     &actions[0],
                     Action::Local(_) | Action::ResolvedLocal(_, _)
@@ -1877,13 +2123,14 @@ mod tests {
             ]
         };
 
+        let none = HashSet::new();
         let mut actions = plan(true);
-        assert!(!keep_directories_of_resolved_entries(&mut actions));
+        assert!(!keep_directories_of_resolved_entries(&mut actions, &none));
         assert!(matches!(&actions[0], Action::Local(_)));
         assert!(actions[1].is_unresolved_conflict());
 
         let mut actions = plan(false);
-        assert!(keep_directories_of_resolved_entries(&mut actions));
+        assert!(keep_directories_of_resolved_entries(&mut actions, &none));
         assert!(matches!(&actions[0], Action::Remote(_)));
     }
 
@@ -1911,7 +2158,7 @@ mod tests {
             Action::Remote(Change::Added(entry("first.txt", 1))),
             Action::Remote(Change::Added(entry("second.txt", 2))),
         ];
-        let view = InteractiveView::new(&actions, false, None, Path::new(""));
+        let view = InteractiveView::new(&actions, false, None, Path::new(""), true);
 
         assert_eq!(view.next_conflict_row(&actions, 1), None);
         assert_eq!(view.next_conflict_row(&actions, -1), None);
@@ -1927,7 +2174,7 @@ mod tests {
             ),
             Action::Remote(Change::Added(entry("third.txt", 4))),
         ];
-        let mut view = InteractiveView::new(&actions, false, None, Path::new(""));
+        let mut view = InteractiveView::new(&actions, false, None, Path::new(""), true);
 
         assert_eq!(view.next_conflict_row(&actions, 1), Some(1));
         view.sel = 2;
@@ -1954,7 +2201,7 @@ mod tests {
         ];
 
         // Initial depth 1 starts with top-level directories collapsed: Notes/ and Projects/.
-        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""));
+        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""), true);
         assert_eq!(view.visible_rows.len(), 2);
         let r0 = strip_ansi(&view.render_row(view.visible_rows[0], &actions));
         let r1 = strip_ansi(&view.render_row(view.visible_rows[1], &actions));
@@ -2068,7 +2315,7 @@ mod tests {
             Action::Conflict(Change::Added(file_a), Change::Added(file_b)),
         ];
 
-        let mut view = InteractiveView::new(&actions, false, None, Path::new(""));
+        let mut view = InteractiveView::new(&actions, false, None, Path::new(""), true);
         // Rows: ▾ tree/, . (directory), a.txt
         assert_eq!(view.visible_rows.len(), 3);
         let dir_self = strip_ansi(&view.render_row(view.visible_rows[1], &actions));
@@ -2092,7 +2339,7 @@ mod tests {
             Action::Remote(Change::Added(entry("A/x.txt", 1))),
             Action::Remote(Change::Added(entry("B/C/D/y.txt", 2))),
         ];
-        let mut view = InteractiveView::new(&actions, false, None, Path::new(""));
+        let mut view = InteractiveView::new(&actions, false, None, Path::new(""), true);
         // Collapse A/ manually while B/C/D/ remains fully expanded.
         view.sel = 0;
         view.handle_key(InteractiveKey::Char(' '), &mut actions, 120, 20);
@@ -2123,7 +2370,7 @@ mod tests {
 
         // From the same mixed state (A/ collapsed, B/C/D/ expanded), pressing '+' expands A/
         // without collapsing B/C/D/.
-        let mut view2 = InteractiveView::new(&actions, false, None, Path::new(""));
+        let mut view2 = InteractiveView::new(&actions, false, None, Path::new(""), true);
         view2.sel = 0;
         view2.handle_key(InteractiveKey::Char(' '), &mut actions, 120, 20);
         view2.handle_key(InteractiveKey::Char('+'), &mut actions, 120, 20);
@@ -2154,7 +2401,7 @@ mod tests {
                 Change::Added(entry("tree/file.txt", 2)),
             ),
         ];
-        let mut view = InteractiveView::new(&actions, false, None, Path::new("tree"));
+        let mut view = InteractiveView::new(&actions, false, None, Path::new("tree"), true);
         // Expanded restricted root exposes ▾ tree/, . (directory), and file.txt.
         assert_eq!(view.visible_rows.len(), 3);
         let r0 = strip_ansi(&view.render_row(view.visible_rows[0], &actions));
@@ -2191,7 +2438,7 @@ mod tests {
             let path = format!("very_long_directory_name_{i:02}/nested_file_name.txt");
             actions.push(Action::Remote(Change::Added(entry(&path, i as u32 + 1))));
         }
-        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""));
+        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""), true);
         let width = 40u16;
         let capacity = 12usize;
 
@@ -2222,7 +2469,7 @@ mod tests {
         let mut flat_actions: Vec<Action> = (0..14)
             .map(|i| Action::Remote(Change::Added(entry(&format!("f{i:02}.txt"), i as u32 + 1))))
             .collect();
-        let mut flat_view = InteractiveView::new(&flat_actions, false, None, Path::new(""));
+        let mut flat_view = InteractiveView::new(&flat_actions, false, None, Path::new(""), true);
         flat_view.sel = 2;
         flat_view.handle_key(InteractiveKey::ShiftDown, &mut flat_actions, 120, 5);
         assert_eq!(flat_view.sel, 7);
@@ -2239,7 +2486,7 @@ mod tests {
         let mut short_actions: Vec<Action> = (0..12)
             .map(|i| Action::Remote(Change::Added(entry(&format!("f{i:02}.txt"), i as u32 + 1))))
             .collect();
-        let mut short_view = InteractiveView::new(&short_actions, false, None, Path::new(""));
+        let mut short_view = InteractiveView::new(&short_actions, false, None, Path::new(""), true);
         short_view.scroll_top = 5;
         short_view.sel = 9;
         short_view.handle_key(InteractiveKey::ShiftDown, &mut short_actions, 120, 5);
@@ -2255,7 +2502,8 @@ mod tests {
             };
             mixed_actions.push(Action::Remote(Change::Added(entry(&name, i as u32 + 1))));
         }
-        let mut mixed_view = InteractiveView::new(&mixed_actions, false, Some(1), Path::new(""));
+        let mut mixed_view =
+            InteractiveView::new(&mixed_actions, false, Some(1), Path::new(""), true);
         for key in [
             InteractiveKey::ShiftDown,
             InteractiveKey::ShiftDown,
@@ -2291,7 +2539,7 @@ mod tests {
                 Change::Added(entry(&format!("{dir}/file.txt"), 1)),
                 Change::Added(entry(&format!("{dir}/file.txt"), 2)),
             )];
-            let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""));
+            let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""), true);
 
             for (width, terminal_height) in [(40u16, 16u16), (20, 6), (12, 3), (10, 2), (10, 1)] {
                 let max_budget = usize::from(terminal_height).saturating_sub(1).max(1);
@@ -2334,7 +2582,7 @@ mod tests {
             Action::Remote(Change::Added(entry("a/b/c/d.txt", 2))),
         ];
         // Ancestor "a" and child "a/b/a" must not collide under base "a/b".
-        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new("a/b"));
+        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new("a/b"), true);
         assert_eq!(view.visible_rows.len(), 3);
         let rows: Vec<String> = view
             .visible_rows
@@ -2349,6 +2597,96 @@ mod tests {
         assert_eq!(view.visible_rows.len(), 1);
         let root = strip_ansi(&view.render_row(view.visible_rows[0], &actions));
         assert!(root.contains("▸ a/b/ (3 changes: 3 +)"), "{}", root);
+    }
+
+    #[test]
+    fn interactive_skip_toggles_leaves_and_subtrees_and_clears_conflict_gate() {
+        let mut actions = vec![
+            Action::Remote(Change::Added(entry("Notes/todo.md", 1))),
+            Action::Conflict(
+                Change::Added(entry("Projects/a.rs", 2)),
+                Change::Added(entry("Projects/a.rs", 3)),
+            ),
+            Action::Local(Change::Added(entry("Projects/b.rs", 4))),
+        ];
+
+        // Start folded at depth 1: Notes/ and Projects/.
+        let mut view = InteractiveView::new(&actions, false, Some(1), Path::new(""), true);
+        assert_eq!(view.unresolved_conflicts(), 1);
+        assert!(strip_ansi(&view.render_help(&actions)).contains("x = skip"));
+
+        // Skip Projects/ (subtree contains 1 conflict + 1 local add).
+        view.sel = 1;
+        view.handle_key(InteractiveKey::Char('x'), &mut actions, 120, 20);
+        assert_eq!(view.unresolved_conflicts(), 0);
+        assert_eq!(view.next_conflict_row(&actions, 1), None);
+        let skipped_row = strip_ansi(&view.render_row(view.visible_rows[1], &actions));
+        assert!(
+            skipped_row.contains("* --x-- *") && skipped_row.contains("▸ Projects/ (2 skipped)"),
+            "{}",
+            skipped_row
+        );
+        // Help switches to x = unskip when on the skipped folder, and y can now proceed.
+        view.sel = 1;
+        assert!(strip_ansi(&view.render_help(&actions)).contains("x = unskip"));
+        assert_eq!(
+            view.handle_key(InteractiveKey::Char('y'), &mut actions, 120, 20),
+            Some(AllResolution::Proceed)
+        );
+        let skipped = view.skipped_paths(&actions);
+        assert!(skipped.contains(Path::new("Projects/a.rs")));
+        assert!(skipped.contains(Path::new("Projects/b.rs")));
+        assert!(!skipped.contains(Path::new("Notes/todo.md")));
+
+        // Pressing 'r' on a skipped folder containing a conflict unskips and resolves the conflict
+        // while keeping non-conflict b.rs skipped.
+        view.sel = 1;
+        view.handle_key(InteractiveKey::Char('r'), &mut actions, 120, 20);
+        assert!(matches!(actions[1], Action::ResolvedRemote(_, _)));
+        let skipped_after_resolve = view.skipped_paths(&actions);
+        assert!(!skipped_after_resolve.contains(Path::new("Projects/a.rs")));
+        assert!(skipped_after_resolve.contains(Path::new("Projects/b.rs")));
+
+        // Pressing 'x' on a partially-skipped folder skips all entries, then pressing 'x' again unskips all.
+        view.sel = 1;
+        view.handle_key(InteractiveKey::Char('x'), &mut actions, 120, 20);
+        assert_eq!(view.skipped_paths(&actions).len(), 2);
+        view.sel = 1;
+        view.handle_key(InteractiveKey::Char('x'), &mut actions, 120, 20);
+        assert!(view.skipped_paths(&actions).is_empty());
+
+        // When allow_skip is false (reconcile/migration), 'x' is ignored and omitted from help.
+        let mut locked = InteractiveView::new(&actions, false, Some(1), Path::new(""), false);
+        assert!(!strip_ansi(&locked.render_help(&actions)).contains("x = skip"));
+        locked.handle_key(InteractiveKey::Char('x'), &mut actions, 120, 20);
+        assert!(locked.skipped_paths(&actions).is_empty());
+    }
+
+    #[test]
+    fn frame_update_uses_synchronized_output_and_moves_over_previous_frame() {
+        let lines = vec![
+            "help".to_string(),
+            "details".to_string(),
+            "> row".to_string(),
+        ];
+        let first = build_frame_update(0, false, &lines, false);
+        assert!(first.starts_with(SYNC_OUTPUT_START));
+        assert!(first.ends_with(SYNC_OUTPUT_END));
+        assert!(!first.contains("\x1b[J"));
+
+        let next = build_frame_update(3, false, &lines, false);
+        assert!(next.starts_with(SYNC_OUTPUT_START));
+        assert!(next.contains("\r\x1b[3A\x1b[J"));
+        assert!(next.ends_with(SYNC_OUTPUT_END));
+
+        let single = build_frame_update(1, true, &["> row".to_string()], true);
+        assert!(single.contains("\r\x1b[J> row"));
+        assert!(!single.contains('\n'));
+
+        let clear_multi = build_frame_clear(3, false);
+        assert!(clear_multi.contains("\r\x1b[3A\x1b[J"));
+        let clear_single = build_frame_clear(1, true);
+        assert!(clear_single.contains("\r\x1b[2K"));
     }
 
     #[test]

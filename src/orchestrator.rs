@@ -769,25 +769,33 @@ async fn run_sync(
     // Plans that nobody confirms must not wipe out a side whose files went missing.
     let unattended = options.batch
         || (options.yes && num_unresolved_conflicts(actions.iter()) == 0);
-    let resolution = if options.dry_run {
+    let (resolution, skipped_paths) = if options.dry_run {
         show_dry_run_actions(&actions, options.verbose, options.depth, &scope.restrict);
-        AllResolution::Proceed
+        (AllResolution::Proceed, HashSet::new())
     } else if reconcile && actions.is_empty() {
         if options.depth == Some(0) {
             resolution::show_actions(&actions, options.verbose, options.depth, &scope.restrict);
         }
-        AllResolution::Proceed
+        (AllResolution::Proceed, HashSet::new())
     } else if migration && actions.is_empty() {
         if options.depth == Some(0) {
             resolution::show_actions(&actions, options.verbose, options.depth, &scope.restrict);
         }
         println!("Migrating synchronized state to strong content digests");
-        AllResolution::Proceed
+        (AllResolution::Proceed, HashSet::new())
     } else {
-        resolve_actions(&mut actions, options.clone(), &scope.restrict)?
+        resolve_actions(&mut actions, options.clone(), &scope.restrict, !migration)?
     };
-    performance.counters.unresolved_conflicts = num_unresolved_conflicts(actions.iter());
-    performance.counters.identical_actions = num_identical(actions.iter());
+    performance.counters.unresolved_conflicts = num_unresolved_conflicts(
+        actions
+            .iter()
+            .filter(|action| !skipped_paths.contains(action.path())),
+    );
+    performance.counters.identical_actions = num_identical(
+        actions
+            .iter()
+            .filter(|action| !skipped_paths.contains(action.path())),
+    );
     performance.record_phase("resolve_actions", resolve_start.elapsed());
 
     if resolution == AllResolution::Interrupted {
@@ -845,6 +853,12 @@ async fn run_sync(
         ));
     }
 
+    if migration && !skipped_paths.is_empty() && !options.dry_run {
+        return Err(eyre!(
+            "entries cannot be skipped while reconciling or migrating snapshots"
+        ));
+    }
+
     if let AllResolution::Abort = resolution {
         println!("Aborting");
         return Ok(SyncOutcome::UserAbort);
@@ -866,11 +880,19 @@ async fn run_sync(
 
     if actions.is_empty() && !options.dry_run {
         let save = if reconcile {
-            UnchangedSaves { local: true, remote: true }
+            UnchangedSaves {
+                local: true,
+                remote: true,
+            }
         } else {
             session.unchanged_saves(migration, local_needs_save, remote_needs_save)
         };
-        if save != (UnchangedSaves { local: false, remote: false }) {
+        if save
+            != (UnchangedSaves {
+                local: false,
+                remote: false,
+            })
+        {
             if !interrupt.try_begin_commit() {
                 return Ok(SyncOutcome::Interrupted);
             }
@@ -878,18 +900,28 @@ async fn run_sync(
             let start = Instant::now();
             // Neither snapshot may change unless both can.
             if save.remote {
-                remote.preflight_state_save().await
+                remote
+                    .preflight_state_save()
+                    .await
                     .map_err(|e| remote_rpc_error("Couldn't preflight remote state save", e))?;
             }
             if save.local {
                 sync_ops::preflight_state_save(&local_state)?;
                 local_root.verify_in_place()?;
             }
-            let generation = if reconcile { session.pair.next()? } else { session.pair.unchanged() };
+            let generation = if reconcile {
+                session.pair.next()?
+            } else {
+                session.pair.unchanged()
+            };
             if save.remote {
-                remote.set_state_generation(generation.clone()).await
+                remote
+                    .set_state_generation(generation.clone())
+                    .await
                     .map_err(|e| remote_rpc_error("Couldn't set remote snapshot generation", e))?;
-                remote.save_unchanged_state().await
+                remote
+                    .save_unchanged_state()
+                    .await
                     .map_err(|e| remote_rpc_error("Couldn't save remote state", e))?;
             }
             test_pause_until_interrupt(TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS, &interrupt).await;
@@ -924,11 +956,17 @@ async fn run_sync(
 
     log::debug!("synchronizing");
 
-    let (actions, conflict_dependent_paths) =
-        filter_unresolved_conflict_dependencies(actions);
+    let (actions, conflict_dependent_paths, skipped_dependent_paths) =
+        filter_unapplied_dependencies(actions, &skipped_paths);
     for path in conflict_dependent_paths {
         println!(
             "Skipping {} because it is structurally dependent on an unresolved conflict",
+            crate::actions::show_path(&path)
+        );
+    }
+    for path in skipped_dependent_paths {
+        println!(
+            "Skipping {} because it is structurally dependent on a skipped change",
             crate::actions::show_path(&path)
         );
     }
@@ -967,12 +1005,62 @@ async fn run_sync(
         }
     }
 
-    if options.dry_run && actions.is_empty() {
-        finish_dry_run(
-            performance.counters.total_actions,
-            performance.counters.active_actions,
-            performance.counters.unresolved_conflicts,
-        );
+    if actions.is_empty() {
+        if options.dry_run {
+            finish_dry_run(
+                performance.counters.total_actions,
+                performance.counters.active_actions,
+                performance.counters.unresolved_conflicts,
+            );
+        } else {
+            // Even when every change was skipped or filtered out, persist any required
+            // baseline maintenance (such as newly profile-excluded entries) with the
+            // unchanged generation while preserving all skipped baselines.
+            let save = session.unchanged_saves(migration, local_needs_save, remote_needs_save);
+            if save
+                != (UnchangedSaves {
+                    local: false,
+                    remote: false,
+                })
+            {
+                if !interrupt.try_begin_commit() {
+                    return Ok(SyncOutcome::Interrupted);
+                }
+                progress.set(SyncProgress::Preparing { completed_waves: 0 });
+                let start = Instant::now();
+                if save.remote {
+                    remote
+                        .preflight_state_save()
+                        .await
+                        .map_err(|e| remote_rpc_error("Couldn't preflight remote state save", e))?;
+                }
+                if save.local {
+                    sync_ops::preflight_state_save(&local_state)?;
+                    local_root.verify_in_place()?;
+                }
+                let generation = session.pair.unchanged();
+                if save.remote {
+                    remote
+                        .set_state_generation(generation.clone())
+                        .await
+                        .map_err(|e| {
+                            remote_rpc_error("Couldn't set remote snapshot generation", e)
+                        })?;
+                    remote
+                        .save_unchanged_state()
+                        .await
+                        .map_err(|e| remote_rpc_error("Couldn't save remote state", e))?;
+                }
+                test_pause_until_interrupt(TEST_PAUSE_BEFORE_UNCHANGED_SAVE_MS, &interrupt).await;
+                if save.local {
+                    local_root.verify_in_place()?;
+                    let header = generation.header(local_root.path(), local_scan_started);
+                    state::save_snapshot(&local_state, &local_all_old, &header)?;
+                }
+                performance.record_phase("unchanged_state_save", start.elapsed());
+            }
+            println!("No changes applied");
+        }
         report_performance(performance, total_start, &options)?;
         return Ok(SyncOutcome::Success);
     }
@@ -3072,42 +3160,103 @@ fn build_actions(local_changes: &state::Changes, remote_changes: &state::Changes
         .collect()
 }
 
-fn filter_unresolved_conflict_dependencies(actions: Actions) -> (Actions, Vec<PathBuf>) {
-    let unresolved_paths: Vec<PathBuf> = actions
-        .iter()
-        .filter(|action| action.is_unresolved_conflict())
-        .map(|action| action.path().clone())
-        .collect();
-    let unresolved_path_set: HashSet<&Path> =
-        unresolved_paths.iter().map(PathBuf::as_path).collect();
-    let mut skipped = Vec::new();
-    let active = actions
-        .into_iter()
-        .filter_map(|action| {
-            if action.is_unresolved_conflict() {
-                return None;
-            }
+fn filter_unapplied_dependencies(
+    actions: Actions,
+    skipped_paths: &HashSet<PathBuf>,
+) -> (Actions, Vec<PathBuf>, Vec<PathBuf>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockOrigin {
+        Conflict,
+        Skipped,
+    }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Status {
+        Active,
+        DirectUnapplied,
+        ConflictDependent,
+        SkippedDependent,
+    }
+
+    let mut statuses = vec![Status::Active; actions.len()];
+    let mut blocked_origins: std::collections::HashMap<PathBuf, BlockOrigin> =
+        std::collections::HashMap::new();
+    for (idx, action) in actions.iter().enumerate() {
+        if skipped_paths.contains(action.path()) {
+            statuses[idx] = Status::DirectUnapplied;
+            blocked_origins.insert(action.path().clone(), BlockOrigin::Skipped);
+        } else if action.is_unresolved_conflict() {
+            statuses[idx] = Status::DirectUnapplied;
+            blocked_origins.insert(action.path().clone(), BlockOrigin::Conflict);
+        }
+    }
+
+    // Propagate structural dependencies to a fixed point so actions below a suppressed
+    // directory removal/replacement are also blocked rather than failing preflight or
+    // implicitly recreating a removed parent directory.
+    loop {
+        if blocked_origins.is_empty() {
+            break;
+        }
+        let mut sorted_blocked: Vec<PathBuf> = blocked_origins.keys().cloned().collect();
+        sorted_blocked.sort();
+        let mut newly_blocked: Vec<(usize, PathBuf, BlockOrigin)> = Vec::new();
+
+        for (idx, action) in actions.iter().enumerate() {
+            if statuses[idx] != Status::Active {
+                continue;
+            }
             let path = action.path();
-            let below_unresolved = path
+            let ancestor_origin = path
                 .ancestors()
                 .skip(1)
-                .any(|ancestor| unresolved_path_set.contains(ancestor));
-            let first_descendant =
-                unresolved_paths.partition_point(|conflict| conflict.as_path() <= path.as_path());
-            let removes_unresolved_subtree = action_removes_directory(&action)
-                && unresolved_paths
-                    .get(first_descendant)
-                    .is_some_and(|conflict| conflict.starts_with(path));
-            if below_unresolved || removes_unresolved_subtree {
-                skipped.push(path.clone());
-                None
+                .find_map(|ancestor| blocked_origins.get(ancestor).copied());
+            let descendant_origin = if ancestor_origin.is_none() && action_removes_directory(action)
+            {
+                let first = sorted_blocked.partition_point(|p| p.as_path() <= path.as_path());
+                sorted_blocked[first..]
+                    .iter()
+                    .take_while(|descendant| descendant.starts_with(path))
+                    .filter_map(|descendant| blocked_origins.get(descendant).copied())
+                    .fold(None, |acc, origin| match (acc, origin) {
+                        (Some(BlockOrigin::Conflict), _) | (_, BlockOrigin::Conflict) => {
+                            Some(BlockOrigin::Conflict)
+                        }
+                        (_, origin) => Some(origin),
+                    })
             } else {
-                Some(action)
+                None
+            };
+
+            if let Some(origin) = ancestor_origin.or(descendant_origin) {
+                newly_blocked.push((idx, path.clone(), origin));
             }
-        })
-        .collect();
-    (active, skipped)
+        }
+
+        if newly_blocked.is_empty() {
+            break;
+        }
+        for (idx, path, origin) in newly_blocked {
+            statuses[idx] = match origin {
+                BlockOrigin::Conflict => Status::ConflictDependent,
+                BlockOrigin::Skipped => Status::SkippedDependent,
+            };
+            blocked_origins.insert(path, origin);
+        }
+    }
+
+    let mut active = Vec::new();
+    let mut conflict_dependent = Vec::new();
+    let mut skipped_dependent = Vec::new();
+    for (action, status) in actions.into_iter().zip(statuses) {
+        match status {
+            Status::Active => active.push(action),
+            Status::DirectUnapplied => {}
+            Status::ConflictDependent => conflict_dependent.push(action.path().clone()),
+            Status::SkippedDependent => skipped_dependent.push(action.path().clone()),
+        }
+    }
+    (active, conflict_dependent, skipped_dependent)
 }
 
 fn action_removes_directory(action: &Action) -> bool {
@@ -3274,7 +3423,8 @@ fn resolve_actions(
     actions: &mut Actions,
     options: SyncOptions,
     base: &Path,
-) -> Result<AllResolution> {
+    allow_skip: bool,
+) -> Result<(AllResolution, HashSet<PathBuf>)> {
     let SyncOptions {
         interactive,
         yes,
@@ -3295,15 +3445,15 @@ fn resolve_actions(
             resolution::show_actions(actions, verbose, depth, base);
         }
         println!("No changes detected");
-        return Ok(AllResolution::Proceed);
+        return Ok((AllResolution::Proceed, HashSet::new()));
     }
 
     let num_conflicts = num_unresolved_conflicts(actions.iter());
     let num_identical = num_identical(actions.iter());
 
-    let resolution = if batch {
+    let (resolution, skipped) = if batch {
         resolution::show_actions(&actions, verbose, depth, base);
-        if force {
+        let res = if force {
             AllResolution::Force
         } else if num_conflicts > 0 {
             println!(
@@ -3314,35 +3464,39 @@ fn resolve_actions(
             AllResolution::Abort
         } else {
             AllResolution::Proceed
-        }
-    } else if interactive && (num_identical < actions.len() || verbose) {
-        let resolution = if yes && num_conflicts == 0 {
-            AllResolution::Proceed
-        } else {
-            resolution::resolve_interactive(actions, verbose, depth, base)?
         };
-        let discards = resolution::keep_directories_of_resolved_entries(actions);
-        let summary_depth = if discards { None } else { depth };
-        resolution::show_actions(&actions, verbose, summary_depth, base);
-        if discards && matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
-            // The plan that was accepted did not show this yet.
-            match resolution::confirm(&console::Term::stdout())? {
-                AllResolution::Proceed => resolution,
-                declined => declined,
-            }
+        (res, HashSet::new())
+    } else if interactive && (num_identical < actions.len() || verbose) {
+        let (resolution, skipped) = if yes && num_conflicts == 0 {
+            (AllResolution::Proceed, HashSet::new())
         } else {
-            resolution
-        }
+            resolution::resolve_interactive(actions, verbose, depth, base, allow_skip)?
+        };
+        let discards = resolution::keep_directories_of_resolved_entries(actions, &skipped);
+        let summary_depth = if discards { None } else { depth };
+        resolution::show_actions_with_skipped(&actions, &skipped, verbose, summary_depth, base);
+        let final_resolution =
+            if discards && matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
+                // The plan that was accepted did not show this yet.
+                match resolution::confirm(&console::Term::stdout())? {
+                    AllResolution::Proceed => resolution,
+                    declined => declined,
+                }
+            } else {
+                resolution
+            };
+        (final_resolution, skipped)
     } else {
         resolution::show_actions(&actions, verbose, depth, base);
-        if yes && num_conflicts == 0 {
+        let res = if yes && num_conflicts == 0 {
             AllResolution::Proceed
         } else {
             resolution::resolve_sequential(actions, verbose)?
-        }
+        };
+        (res, HashSet::new())
     };
 
-    Ok(resolution)
+    Ok((resolution, skipped))
 }
 
 fn normalize_path(local_base: &PathBuf, path: &PathBuf) -> Result<PathBuf> {
@@ -3811,11 +3965,13 @@ mod tests {
             ),
         ];
 
-        let (active, skipped) = filter_unresolved_conflict_dependencies(actions);
+        let (active, skipped, skipped_dep) =
+            filter_unapplied_dependencies(actions, &HashSet::new());
 
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].path(), Path::new("independent.txt"));
         assert_eq!(skipped, vec![PathBuf::from("tree")]);
+        assert!(skipped_dep.is_empty());
     }
 
     #[test]
@@ -3832,10 +3988,81 @@ mod tests {
             Action::Remote(Change::Removed(descendant)),
         ];
 
-        let (active, skipped) = filter_unresolved_conflict_dependencies(actions);
+        let (active, skipped, skipped_dep) =
+            filter_unapplied_dependencies(actions, &HashSet::new());
 
         assert!(active.is_empty());
         assert_eq!(skipped, vec![PathBuf::from("tree/child.txt")]);
+        assert!(skipped_dep.is_empty());
+    }
+
+    #[test]
+    fn user_skipped_entries_suppress_structurally_dependent_actions() {
+        let added_dir = scan::DirEntryWithMeta::test_dir(PathBuf::from("newdir"));
+        let added_child = digested_entry("newdir/child.txt", b"new");
+        let removed_dir = scan::DirEntryWithMeta::test_dir(PathBuf::from("olddir"));
+        let removed_child = digested_entry("olddir/keep.txt", b"keep");
+        let independent = digested_entry("ok.txt", b"ok");
+        let actions = vec![
+            Action::Remote(Change::Added(added_dir)),
+            Action::Remote(Change::Added(added_child)),
+            Action::Remote(Change::Removed(removed_dir)),
+            Action::Remote(Change::Removed(removed_child)),
+            Action::Remote(Change::Added(independent)),
+        ];
+        let skipped_paths: HashSet<PathBuf> =
+            vec![PathBuf::from("newdir"), PathBuf::from("olddir/keep.txt")]
+                .into_iter()
+                .collect();
+
+        let (active, conflict_dep, skipped_dep) =
+            filter_unapplied_dependencies(actions, &skipped_paths);
+
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].path(), Path::new("ok.txt"));
+        assert!(conflict_dep.is_empty());
+        assert_eq!(
+            skipped_dep,
+            vec![PathBuf::from("newdir/child.txt"), PathBuf::from("olddir")]
+        );
+    }
+
+    #[test]
+    fn skipped_conflict_propagates_transitively_through_suppressed_parent_to_sibling_adds() {
+        let dir = scan::DirEntryWithMeta::test_dir(PathBuf::from("tree"));
+        let replacement_file = digested_entry("tree", b"file-now");
+        let old_file = digested_entry("tree/old", b"old");
+        let edited_file = digested_entry("tree/old", b"remote-edit");
+        let new_sibling = digested_entry("tree/new", b"new-sibling");
+        let independent = digested_entry("independent.txt", b"ok");
+
+        for parent_action in [
+            Action::Remote(Change::Modified(dir.clone(), replacement_file)),
+            Action::Remote(Change::Removed(dir)),
+        ] {
+            let actions = vec![
+                Action::Remote(Change::Added(independent.clone())),
+                parent_action,
+                Action::Local(Change::Added(new_sibling.clone())),
+                Action::Conflict(
+                    Change::Removed(old_file.clone()),
+                    Change::Modified(old_file.clone(), edited_file.clone()),
+                ),
+            ];
+            let skipped_paths: HashSet<PathBuf> =
+                vec![PathBuf::from("tree/old")].into_iter().collect();
+
+            let (active, conflict_dep, skipped_dep) =
+                filter_unapplied_dependencies(actions, &skipped_paths);
+
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].path(), Path::new("independent.txt"));
+            assert!(conflict_dep.is_empty());
+            assert_eq!(
+                skipped_dep,
+                vec![PathBuf::from("tree"), PathBuf::from("tree/new")]
+            );
+        }
     }
 
     #[test]

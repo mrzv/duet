@@ -2668,6 +2668,28 @@ fn files_that_become_excluded_leave_both_snapshots() {
     write(&case.remote.join("private"), "edited remotely");
     assert_success(case.sync());
     assert_eq!(read(&case.local.join("private")), "edited remotely");
+
+    // Excluding a previously tracked file still drops it from both snapshots even if the
+    // user skips every remaining active change in interactive mode.
+    let gen_before_skip = paired_headers(&case)[0].generation;
+    write(&case.profile, &excluded);
+    write(&case.local.join("a.txt"), "skipped edit");
+    let (ok, output) = interactive_sync(
+        &case,
+        &["-i"],
+        &[("x = skip", b"x"), ("y/g = proceed", b"y")],
+    );
+    assert!(ok, "{}", output);
+    assert_eq!(lists_private(), [false, false]);
+    assert_eq!(paired_headers(&case)[0].generation, gen_before_skip);
+    assert_eq!(read(&case.remote.join("a.txt")), "edited");
+    // Deleting one copy of `private` and re-including it rediscovers the surviving copy
+    // rather than propagating a deletion.
+    fs::remove_file(case.local.join("private")).unwrap();
+    write(&case.profile, &included);
+    assert_success(case.sync());
+    assert_eq!(read(&case.local.join("private")), "edited remotely");
+    assert_eq!(read(&case.remote.join("a.txt")), "skipped edit");
 }
 
 #[test]
@@ -3078,4 +3100,159 @@ fn interactive_depth_zero_shows_full_plan_when_restoring_directory_discards_repl
     );
     assert_eq!(read(&case.remote.join("tree/sub/file.txt")), "edited");
     assert_in_sync(&case);
+}
+
+#[test]
+fn interactive_skip_leaves_skipped_files_and_conflicts_unsynchronized() {
+    let case = SyncCase::new_with_rules("+.\n");
+    write(&case.local.join("keep.txt"), "init");
+    write(&case.local.join("skip_me.txt"), "init");
+    write(&case.local.join("conflict.txt"), "init");
+    assert_success(case.sync());
+
+    write(&case.local.join("keep.txt"), "synced-edit");
+    write(&case.local.join("skip_me.txt"), "skipped-edit");
+    write(&case.local.join("conflict.txt"), "local-conflict");
+    write(&case.remote.join("conflict.txt"), "remote-conflict");
+
+    // Alphabetical order: conflict.txt (0), keep.txt (1), skip_me.txt (2).
+    // 1. Skip conflict.txt with 'x' (advances to keep.txt).
+    // 2. Move down to skip_me.txt with 'j'.
+    // 3. Skip skip_me.txt with 'x'.
+    // 4. Proceed with 'y' (no unresolved conflicts left).
+    let answers: &[(&str, &[u8])] = &[
+        ("x = skip", b"x"),
+        ("y/g = proceed", b"j"),
+        ("skip_me.txt", b"x"),
+        ("[skipped]", b"y"),
+    ];
+    let (succeeded, output) = interactive_sync(&case, &["-i"], answers);
+    assert!(succeeded, "{}", output);
+    assert!(
+        output.contains("Skipped 2 entries (marked skipped)"),
+        "{}",
+        output
+    );
+
+    // keep.txt synchronized, while both skipped entries remain untouched on both sides.
+    assert_eq!(read(&case.remote.join("keep.txt")), "synced-edit");
+    assert_eq!(read(&case.local.join("skip_me.txt")), "skipped-edit");
+    assert_eq!(read(&case.remote.join("skip_me.txt")), "init");
+    assert_eq!(read(&case.local.join("conflict.txt")), "local-conflict");
+    assert_eq!(read(&case.remote.join("conflict.txt")), "remote-conflict");
+
+    // A subsequent dry run still sees both skipped changes (snapshots stayed consistent).
+    let dry = case.sync_with_args(&["-n"]);
+    let dry_text = combined_output(&dry);
+    assert_success(dry);
+    assert!(dry_text.contains("skip_me.txt"), "{}", dry_text);
+    assert!(dry_text.contains("conflict.txt"), "{}", dry_text);
+    assert!(!dry_text.contains("keep.txt"), "{}", dry_text);
+
+    // Skipping all remaining entries and proceeding applies nothing cleanly.
+    let skip_all_answers: &[(&str, &[u8])] = &[("▸ ./ (", b"x"), ("y/g = proceed", b"y")];
+    let (all_ok, all_output) = interactive_sync(&case, &["-i", "-d", "0"], skip_all_answers);
+    assert!(all_ok, "{}", all_output);
+    assert!(all_output.contains("No changes applied"), "{}", all_output);
+    assert_eq!(read(&case.remote.join("skip_me.txt")), "init");
+    assert_eq!(read(&case.remote.join("conflict.txt")), "remote-conflict");
+}
+
+#[test]
+fn interactive_subtree_skip_also_skips_hidden_identical_entries_and_propagates_dependencies() {
+    // 1. Subtree skip must not advance hidden identical entries in either snapshot.
+    let case = SyncCase::new_with_rules("+.\n");
+    fs::create_dir_all(case.local.join("dir")).unwrap();
+    write(&case.local.join("dir/a.txt"), "init");
+    write(&case.local.join("dir/b.txt"), "init");
+    write(&case.local.join("other.txt"), "init");
+    assert_success(case.sync());
+
+    let identical_time = filetime::FileTime::from_unix_time(1_700_000_234, 0);
+    write(&case.local.join("dir/a.txt"), "local-edit");
+    write(&case.local.join("dir/b.txt"), "same-edit");
+    write(&case.remote.join("dir/b.txt"), "same-edit");
+    filetime::set_file_mtime(case.local.join("dir/b.txt"), identical_time).unwrap();
+    filetime::set_file_mtime(case.remote.join("dir/b.txt"), identical_time).unwrap();
+    write(&case.local.join("other.txt"), "synced-other");
+
+    // Folded at depth 1 (non-verbose): `▸ dir/` hides identical `dir/b.txt`.
+    // Skip `dir/` with `x` and proceed with `y`.
+    let (ok, output) = interactive_sync(
+        &case,
+        &["-i", "-d", "1"],
+        &[("▸ dir/", b"x"), ("y/g = proceed", b"y")],
+    );
+    assert!(ok, "{}", output);
+    assert_eq!(read(&case.remote.join("other.txt")), "synced-other");
+    assert_eq!(read(&case.remote.join("dir/a.txt")), "init");
+
+    // Verbose dry run must still see BOTH `dir/a.txt` AND identical `dir/b.txt`
+    // (confirming neither snapshot advanced for `dir/b.txt`).
+    let dry = case.sync_with_args(&["-n", "-v"]);
+    let dry_text = combined_output(&dry);
+    assert_success(dry);
+    assert!(dry_text.contains("dir/a.txt"), "{}", dry_text);
+    assert!(
+        dry_text.contains("--I--") && dry_text.contains("dir/b.txt"),
+        "expected hidden identical entry to remain unapplied in snapshots:\n{}",
+        dry_text
+    );
+
+    // 2. Transitive structural dependency propagation: locally replace/remove `tree` while
+    // remote edits `tree/old` and adds `tree/new`, plus an independent file change.
+    for replace_with_file in [true, false] {
+        let case = SyncCase::new_with_rules("+.\n");
+        fs::create_dir_all(case.local.join("tree")).unwrap();
+        write(&case.local.join("tree/old.txt"), "init");
+        write(&case.local.join("independent.txt"), "init");
+        assert_success(case.sync());
+
+        fs::remove_dir_all(case.local.join("tree")).unwrap();
+        if replace_with_file {
+            write(&case.local.join("tree"), "now a file");
+        }
+        write(&case.remote.join("tree/old.txt"), "remote-edit");
+        write(&case.remote.join("tree/new.txt"), "remote-new");
+        write(&case.local.join("independent.txt"), "synced-independent");
+
+        // Tab jumps to the conflict on `tree/old.txt`, `x` skips it, `y` proceeds.
+        let (ok, output) = interactive_sync(
+            &case,
+            &["-i"],
+            &[
+                ("next/previous conflict", b"\t"),
+                ("c = keep conflict", b"x"),
+                ("y/g = proceed", b"y"),
+            ],
+        );
+        assert!(ok, "replace_with_file={}: {}", replace_with_file, output);
+        assert!(
+            output
+                .contains("Skipping tree because it is structurally dependent on a skipped change"),
+            "{}",
+            output
+        );
+        assert!(
+            output.contains(
+                "Skipping tree/new.txt because it is structurally dependent on a skipped change"
+            ),
+            "{}",
+            output
+        );
+        assert_eq!(
+            read(&case.remote.join("independent.txt")),
+            "synced-independent"
+        );
+        if replace_with_file {
+            assert_eq!(read(&case.local.join("tree")), "now a file");
+        } else {
+            assert!(
+                !case.local.join("tree").exists(),
+                "local deleted directory must not be implicitly recreated"
+            );
+        }
+        assert_eq!(read(&case.remote.join("tree/old.txt")), "remote-edit");
+        assert_eq!(read(&case.remote.join("tree/new.txt")), "remote-new");
+    }
 }

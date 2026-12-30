@@ -169,6 +169,18 @@ pub(crate) fn format_action_with_label(action: &Action, label: &str) -> String {
     format!("{arrow} {size} {label}")
 }
 
+pub(crate) fn format_skipped_action_with_label(action: &Action, label: &str) -> String {
+    let size = ListingSize(action.listing_entry());
+    let arrow = match action {
+        Action::Local(c) | Action::ResolvedLocal(_, c) => format!("  --x-- {}", c),
+        Action::Remote(c) | Action::ResolvedRemote(_, c) => format!("{} --x--  ", c),
+        Action::Conflict(l, r) | Action::Identical(l, r) => format!("{} --x-- {}", l, r),
+    };
+    format!("{arrow} {size} {label} [skipped]")
+        .dimmed()
+        .to_string()
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_action_with_label(self, &show_path(self.path())))
@@ -321,6 +333,8 @@ pub(crate) struct ActionBucketStats {
     conflict_count: usize,
     resolved_conflict_count: usize,
     identical_count: usize,
+    skipped_count: usize,
+    skipped_conflict_count: usize,
     added: usize,
     modified: usize,
     removed: usize,
@@ -359,6 +373,14 @@ impl ActionBucketStats {
         }
     }
 
+    pub(crate) fn add_skipped(&mut self, action: &Action) {
+        self.total += 1;
+        self.skipped_count += 1;
+        if action.is_conflict() {
+            self.skipped_conflict_count += 1;
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.total += other.total;
         self.local_count += other.local_count;
@@ -366,6 +388,8 @@ impl ActionBucketStats {
         self.conflict_count += other.conflict_count;
         self.resolved_conflict_count += other.resolved_conflict_count;
         self.identical_count += other.identical_count;
+        self.skipped_count += other.skipped_count;
+        self.skipped_conflict_count += other.skipped_conflict_count;
         self.added += other.added;
         self.modified += other.modified;
         self.removed += other.removed;
@@ -389,8 +413,16 @@ impl ActionBucketStats {
         self.conflict_count > 0 || self.resolved_conflict_count > 0
     }
 
+    pub(crate) fn has_any_conflict(&self) -> bool {
+        self.has_conflict() || self.skipped_conflict_count > 0
+    }
+
     pub(crate) fn unresolved_conflicts(&self) -> usize {
         self.conflict_count
+    }
+
+    pub(crate) fn is_all_skipped(&self) -> bool {
+        self.total > 0 && self.skipped_count == self.total
     }
 
     fn arrow(&self) -> String {
@@ -404,6 +436,8 @@ impl ActionBucketStats {
             "* ---->  ".to_string()
         } else if self.identical_count > 0 {
             "* --I-- *".to_string()
+        } else if self.skipped_count > 0 {
+            "* --x-- *".to_string()
         } else {
             "  -----  ".to_string()
         }
@@ -418,6 +452,9 @@ impl ActionBucketStats {
         let noun = if total == 1 { "change" } else { "changes" };
         if total == 0 {
             return format!("0 {noun}");
+        }
+        if self.is_all_skipped() {
+            return format!("{total} skipped");
         }
         let mut kinds = Vec::new();
         if self.added > 0 {
@@ -434,6 +471,9 @@ impl ActionBucketStats {
         }
         if self.identical_count > 0 {
             kinds.push(format!("{} I", self.identical_count));
+        }
+        if self.skipped_count > 0 {
+            kinds.push(format!("{} skipped", self.skipped_count));
         }
 
         let mut directions = Vec::new();
@@ -459,12 +499,17 @@ impl ActionBucketStats {
     }
 
     pub(crate) fn format_summary_row(&self, label: &str) -> String {
-        format!(
+        let line = format!(
             "{} {} {label} ({})",
             self.arrow(),
             self.size(),
             self.breakdown()
-        )
+        );
+        if self.is_all_skipped() {
+            line.dimmed().to_string()
+        } else {
+            line
+        }
     }
 
     pub(crate) fn format_summary_details(&self, full_path: &str) -> String {
@@ -490,6 +535,9 @@ impl ActionBucketStats {
                 "resolved conflicts"
             };
             notes.push(format!("{} {}", self.resolved_conflict_count, rn));
+        }
+        if self.skipped_count > 0 {
+            notes.push(format!("{} skipped", self.skipped_count));
         }
         if notes.is_empty() {
             format!("{full_path}  ({total} {noun})")

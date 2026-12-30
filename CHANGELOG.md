@@ -6,6 +6,7 @@
 
 - Added `-d, --depth <N>` to roll up displayed changes deeper than `N` levels below `[path]` into directory summary lines showing direction, total size, change-kind counts, and conflicts (`0` prints a single total summary line; also supported by `_changes`, and sets the initial fold depth in `-i`/`--interactive`).
 - Added expandable directory tree folding in `-i`/`--interactive` mode (`Enter`/`Space` to toggle fold, `Backspace` to jump to parent, `-`/`+`/`=` and `0`–`9` to adjust fold depth, `e` to expand all, `Tab`/`Shift+Tab` stopping on collapsed conflict directories, bulk `l`/`r`/`c` conflict resolution on directory rows, and per-directory aggregate size sorting with `s`).
+- Added `x` in `-i`/`--interactive` mode to skip or unskip individual entries or directory subtrees (including conflicts) for the current sync without modifying either side or their snapshots.
 
 ### Changed
 
@@ -15,6 +16,7 @@
 
 ### Fixed
 
+- Eliminated screen blinking during `-i`/`--interactive` redraws by computing frames before updating the terminal, buffering output on `Term::buffered_stderr()`, and wrapping redraws in DEC Mode 2026 synchronized output.
 - Fixed an excluded special file still failing a scan when a profile also contained a descendant include rule beneath it.
 
 ## 0.10.0 - 2026-12-28

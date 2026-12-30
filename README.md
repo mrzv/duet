@@ -298,6 +298,11 @@ In `--interactive` mode, changes are organized as an expandable directory tree
   reset all conflicts in that subtree, or expand it to inspect and resolve
   entries individually (a directory with its own change also appears as
   `. (directory)` when expanded).
+- Press `x` to skip or unskip the selected entry or directory subtree so it is
+  left unsynchronized for this run (not available during `--reconcile` or
+  legacy snapshot migration, where a shared baseline must be saved). Skipped
+  conflicts no longer block `y`/`g`, and pressing `l`, `r`, or `c` on a skipped
+  conflict clears its skip flag while resolving or restoring it.
 - Press `s` to toggle between filename order and largest-first aggregate size
   order within each directory, and `Shift+Up`/`Shift+Down` to move a page at a
   time.
