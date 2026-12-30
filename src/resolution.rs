@@ -751,9 +751,7 @@ impl InteractiveView {
                 .own_action
                 .map(|idx| !self.skipped[idx] && actions[idx].is_conflict())
                 .unwrap_or(false),
-            VisibleRowKind::Group => {
-                self.nodes[row.node_id].collapsed && self.summaries[row.node_id].has_conflict()
-            }
+            VisibleRowKind::Group => self.summaries[row.node_id].has_conflict(),
         }
     }
 
@@ -2267,8 +2265,15 @@ mod tests {
         // 'e' expands everything, Backspace jumps from a leaf to its parent dir, and '-' folds shallower.
         view.handle_key(InteractiveKey::Char('e'), &mut actions, 120, 20);
         assert!(view.visible_rows.len() > 6);
-        // Tab lands on first conflicting file leaf (b.rs under size sort).
+        // Tab from expanded Projects/ stops on expanded conflicting directories (iPad/, src/)
+        // before landing on the first conflicting file leaf (b.rs under size sort).
         view.sel = 0;
+        view.handle_key(InteractiveKey::Tab, &mut actions, 120, 20);
+        let ipad_row = strip_ansi(&view.render_row(view.visible_rows[view.sel], &actions));
+        assert!(ipad_row.contains("▾ iPad/"), "{}", ipad_row);
+        view.handle_key(InteractiveKey::Tab, &mut actions, 120, 20);
+        let src_row = strip_ansi(&view.render_row(view.visible_rows[view.sel], &actions));
+        assert!(src_row.contains("▾ src/"), "{}", src_row);
         view.handle_key(InteractiveKey::Tab, &mut actions, 120, 20);
         let leaf_row = strip_ansi(&view.render_row(view.visible_rows[view.sel], &actions));
         assert!(leaf_row.contains("b.rs"), "{}", leaf_row);

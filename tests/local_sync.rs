@@ -2290,9 +2290,15 @@ fn restoring_a_conflicting_entry_keeps_the_directories_above_it() {
             let answer = if local_removed == restore { b"l" } else { b"r" };
             let resolve: (&str, &[u8]) = ("c = keep conflict", answer);
             let (succeeded, output) = if interactive {
-                let select: (&str, &[u8]) = ("next/previous conflict", b"\t");
+                let select_sub: (&str, &[u8]) = ("▾ tree/", b"\t");
+                let select_deeper: (&str, &[u8]) = ("tree/sub/", b"\t");
+                let select_file: (&str, &[u8]) = ("tree/sub/deeper/", b"\t");
                 let confirm: (&str, &[u8]) = ("y/g = proceed", b"y");
-                interactive_sync(&case, &["--interactive"], &[select, resolve, confirm])
+                interactive_sync(
+                    &case,
+                    &["--interactive"],
+                    &[select_sub, select_deeper, select_file, resolve, confirm],
+                )
             } else {
                 let confirm: (&str, &[u8]) = ("Do you want to continue?", b"y");
                 interactive_sync(&case, &[], &[resolve, confirm])
@@ -2358,7 +2364,8 @@ fn restoring_a_conflicting_entry_undoes_the_replacement_of_its_directory() {
                 let declines = answer.starts_with("decline");
                 let last: &[u8] = if declines { b"n" } else { b"y" };
                 let confirm = ("Do you want to continue?", last);
-                let select: (&str, &[u8]) = ("next/previous conflict", b"\t");
+                let select_sub: (&str, &[u8]) = ("▾ tree/", b"\t");
+                let select_file: (&str, &[u8]) = ("tree/sub/", b"\t");
                 let accept: &[u8] = if answer.ends_with("force") {
                     b"f"
                 } else {
@@ -2369,10 +2376,14 @@ fn restoring_a_conflicting_entry_undoes_the_replacement_of_its_directory() {
                     interactive_sync(&case, &[], &[resolve, confirm])
                 } else if restore {
                     // The plan changed after it was accepted, so it is confirmed again.
-                    let answers = [select, resolve, proceed, confirm];
+                    let answers = [select_sub, select_file, resolve, proceed, confirm];
                     interactive_sync(&case, &["--interactive"], &answers)
                 } else {
-                    interactive_sync(&case, &["--interactive"], &[select, resolve, proceed])
+                    interactive_sync(
+                        &case,
+                        &["--interactive"],
+                        &[select_sub, select_file, resolve, proceed],
+                    )
                 };
 
                 let notice = format!(
@@ -3216,12 +3227,13 @@ fn interactive_subtree_skip_also_skips_hidden_identical_entries_and_propagates_d
         write(&case.remote.join("tree/new.txt"), "remote-new");
         write(&case.local.join("independent.txt"), "synced-independent");
 
-        // Tab jumps to the conflict on `tree/old.txt`, `x` skips it, `y` proceeds.
+        // Tab stops on `▾ tree/` first, then on the conflict leaf `tree/old.txt`; `x` skips it and `y` proceeds.
         let (ok, output) = interactive_sync(
             &case,
             &["-i"],
             &[
                 ("next/previous conflict", b"\t"),
+                ("c = keep all conflicts", b"\t"),
                 ("c = keep conflict", b"x"),
                 ("y/g = proceed", b"y"),
             ],

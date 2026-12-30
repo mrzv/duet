@@ -292,8 +292,8 @@ In `--interactive` mode, changes are organized as an expandable directory tree
   to jump to the parent directory, `-` / `+` (or `=`) to fold shallower / expand
   deeper a level at a time, `0`–`9` to fold to an exact depth, and `e` to expand
   everything.
-- Press `Tab` / `Shift+Tab` to jump between conflicts (stopping on collapsed
-  directories that contain conflicts).
+- Press `Tab` / `Shift+Tab` to jump between conflicts (stopping on directories
+  that contain conflicts, whether collapsed or expanded).
 - Press `Left`/`l`, `Right`/`r`, or `c` on a directory row to bulk-resolve or
   reset all conflicts in that subtree, or expand it to inspect and resolve
   entries individually (a directory with its own change also appears as

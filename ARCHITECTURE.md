@@ -527,8 +527,8 @@ Conflict handling depends on flags:
 - `--interactive`: paged, expandable directory-tree terminal UI (`Enter`/`Space`
   to toggle fold, `Backspace` to jump to parent, `-`/`+`/`=` and `0`–`9`/`e` for
   fold depth, `-d <N>` for initial fold depth, `Tab`/`Shift+Tab` stopping on
-  collapsed conflict folders, `x` to skip/unskip entries or subtrees on normal
-  syncs, bulk `l`/`r`/`c` subtree resolution, `s` to toggle per-directory
+  conflict directories (collapsed or expanded) and conflict entries, `x` to
+  skip/unskip entries or subtrees on normal syncs, bulk `l`/`r`/`c` subtree resolution, `s` to toggle per-directory
   filename vs. largest-first aggregate size order, and `Shift+Up`/`Shift+Down`
   paging), buffered with DEC Mode 2026 synchronized output and `libc::poll`
   (with a macOS `select` fallback) so high file descriptors work reliably.
