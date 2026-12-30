@@ -48,8 +48,12 @@ async fn run() -> Result<()> {
             return commands::snapshot(profile, statefile).await;
         }
         Command::Inspect { statefile } => return commands::inspect(statefile),
-        Command::Changes { profile, statefile } => {
-            return commands::changes(profile, statefile).await;
+        Command::Changes {
+            profile,
+            statefile,
+            depth,
+        } => {
+            return commands::changes(profile, statefile, depth).await;
         }
         Command::Info { profile } => return commands::info(profile),
         Command::Walk { path } => return commands::walk(path).await,

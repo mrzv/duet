@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use color_eyre::eyre::{Result, WrapErr};
 use colored::*;
 
-use crate::actions::listing_size;
 use crate::baseline::BaselineUse;
 use crate::recovery::{self, Status};
 use crate::root::SyncRoot;
@@ -33,6 +32,8 @@ FLAGS:
     -f, --force         in batch mode, apply what's possible, even if there are conflicts
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
+    -d, --depth <N>     summarize changes deeper than N levels below [path]
+                         (0 prints a single total summary line; not valid with -i)
         --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
@@ -165,7 +166,11 @@ pub(crate) async fn snapshot(name: String, statefile: Option<PathBuf>) -> Result
     Ok(())
 }
 
-pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<()> {
+pub(crate) async fn changes(
+    name: String,
+    statefile: Option<PathBuf>,
+    depth: Option<usize>,
+) -> Result<()> {
     let prf = profile::parse(&name).wrap_err_with(|| format!("Failed to read profile {}", name))?;
     println!("Using profile: {}", escape_control_chars(&name).cyan());
 
@@ -188,8 +193,22 @@ pub(crate) async fn changes(name: String, statefile: Option<PathBuf>) -> Result<
     )
     .await?;
 
-    for c in changes.changes {
-        println!("{} {} {}", c, listing_size(&c), display_path(c.path()));
+    match depth {
+        None => {
+            for c in changes.changes {
+                println!(
+                    "{} {} {}",
+                    c,
+                    crate::actions::listing_size(&c),
+                    display_path(c.path())
+                );
+            }
+        }
+        Some(max_depth) => {
+            for line in crate::actions::format_change_lines(&changes.changes, Some(max_depth)) {
+                println!("{}", line);
+            }
+        }
     }
 
     Ok(())

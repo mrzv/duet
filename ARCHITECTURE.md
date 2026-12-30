@@ -246,7 +246,7 @@ src/scan/change.rs
 
 src/actions.rs
   Per-path action model, conflict/identical classification, size formatting,
-  and local/remote action reversal.
+  depth-rolled-up summary listings (`--depth`), and local/remote action reversal.
 
 src/resolution.rs
   Conflict display, prompts, ancestor restoration on conflict resolution,

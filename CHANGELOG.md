@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Added `-d, --depth <N>` to roll up displayed changes deeper than `N` levels below `[path]` into directory summary lines showing direction, total size, change-kind counts, and conflicts (`0` prints a single total summary line; rejected with `-i`/`--interactive`; also supported by `_changes`).
+
 ### Changed
 
 - CLI errors now print in a cleaner, human-readable format (`Error:` with indented causes and standalone `Hint:`/`Next:` copy-pasteable commands without backticks) instead of Rust's numbered crash-dump frames, source locations, and backtrace prompt; setting `RUST_BACKTRACE=1` (or `full`) still prints the full debug report.

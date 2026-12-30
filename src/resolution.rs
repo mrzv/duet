@@ -121,11 +121,20 @@ pub fn keep_directories_of_resolved_entries(actions: &mut Actions) -> bool {
     discards
 }
 
-pub fn show_actions(actions: &Actions, verbose: bool) {
+pub fn show_actions(actions: &Actions, verbose: bool, depth: Option<usize>, base: &Path) {
     let num_identical = num_identical(actions.iter());
-    for a in actions {
-        if verbose || !a.is_identical() {
-            println!("{}", a);
+    match depth {
+        None => {
+            for action in actions {
+                if verbose || !action.is_identical() {
+                    println!("{}", action);
+                }
+            }
+        }
+        Some(max_depth) => {
+            for line in actions::format_action_lines(actions, verbose, Some(max_depth), base) {
+                println!("{}", line);
+            }
         }
     }
     if !verbose && num_identical > 0 {

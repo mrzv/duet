@@ -2755,3 +2755,259 @@ fn cli_errors_are_readable_and_hide_rust_boilerplate_unless_backtrace_enabled() 
         fs::remove_file(&socket).unwrap();
     }
 }
+
+#[test]
+fn depth_flag_summarizes_display_without_limiting_sync_and_rejects_interactive() {
+    let case = SyncCase::new_with_rules("+.\n");
+    fs::create_dir_all(case.local.join("Projects/iPad/src")).unwrap();
+    fs::create_dir_all(case.local.join("Notes")).unwrap();
+    write(&case.local.join("Projects/iPad/src/a.rs"), "aaaa");
+    write(&case.local.join("Projects/iPad/src/b.rs"), "bbbbbbbb");
+    write(&case.local.join("Notes/todo.md"), "todo");
+
+    // -i + -d is rejected before running.
+    let rejected = case.sync_with_args(&["-i", "-d", "2"]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(
+        combined_output(&rejected).contains("--depth cannot be used with --interactive"),
+        "{}",
+        combined_output(&rejected)
+    );
+
+    // -n -d 0 produces a single total summary line.
+    let d0 = case.sync_with_args(&["-n", "-d", "0"]);
+    let d0_text = combined_output(&d0);
+    assert_success(d0);
+    assert!(d0_text.contains("./ (7 changes: 7 +)"), "{}", d0_text);
+    assert!(!d0_text.contains("a.rs"), "{}", d0_text);
+
+    // -n -d 2 shows Notes/todo.md directly and rolls up Projects/iPad/.
+    let d2 = case.sync_with_args(&["-n", "-d", "2"]);
+    let d2_text = combined_output(&d2);
+    assert_success(d2);
+    assert!(d2_text.contains("Notes/todo.md"), "{}", d2_text);
+    assert!(
+        d2_text.contains("Projects/iPad/ (4 changes: 4 +)"),
+        "{}",
+        d2_text
+    );
+    assert!(!d2_text.contains("a.rs"), "{}", d2_text);
+
+    // Restricted -n -d 1 on Projects counts depth relative to Projects.
+    let rel1 = case.sync_with_args(&["-n", "-d", "1", "Projects"]);
+    let rel1_text = combined_output(&rel1);
+    assert_success(rel1);
+    assert!(
+        rel1_text.contains("Projects/iPad/ (4 changes: 4 +)"),
+        "{}",
+        rel1_text
+    );
+    assert!(!rel1_text.contains("Notes"), "{}", rel1_text);
+
+    // -b -d 1 still synchronizes all deeper files even though output is rolled up.
+    let sync = case.sync_with_args(&["-d", "1"]);
+    let sync_text = combined_output(&sync);
+    assert_success(sync);
+    assert!(
+        sync_text.contains("Projects/ (5 changes: 5 +)"),
+        "{}",
+        sync_text
+    );
+    assert!(
+        sync_text.contains("Notes/ (2 changes: 2 +)"),
+        "{}",
+        sync_text
+    );
+    assert_eq!(read(&case.remote.join("Projects/iPad/src/a.rs")), "aaaa");
+    assert_eq!(
+        read(&case.remote.join("Projects/iPad/src/b.rs")),
+        "bbbbbbbb"
+    );
+    assert_eq!(read(&case.remote.join("Notes/todo.md")), "todo");
+
+    // -d 0 on an unchanged tree still prints the single 0-changes summary line in both -n and sync modes.
+    let empty_dry = case.sync_with_args(&["-n", "-d", "0"]);
+    let empty_dry_text = combined_output(&empty_dry);
+    assert_success(empty_dry);
+    assert!(
+        empty_dry_text.contains("./ (0 changes)"),
+        "{}",
+        empty_dry_text
+    );
+    assert!(
+        empty_dry_text.contains("Dry run completed: no changes detected"),
+        "{}",
+        empty_dry_text
+    );
+
+    let empty_sync = case.sync_with_args(&["-d", "0"]);
+    let empty_sync_text = combined_output(&empty_sync);
+    assert_success(empty_sync);
+    assert!(
+        empty_sync_text.contains("./ (0 changes)"),
+        "{}",
+        empty_sync_text
+    );
+    assert!(
+        empty_sync_text.contains("No changes detected"),
+        "{}",
+        empty_sync_text
+    );
+
+    // Identical-only changes at -n -d 0 without -v show 0 visible changes plus the skipped-identical note.
+    let identical_time = filetime::FileTime::from_unix_time(1_700_000_123, 0);
+    write(&case.local.join("Notes/todo.md"), "same update");
+    write(&case.remote.join("Notes/todo.md"), "same update");
+    filetime::set_file_mtime(case.local.join("Notes/todo.md"), identical_time).unwrap();
+    filetime::set_file_mtime(case.remote.join("Notes/todo.md"), identical_time).unwrap();
+    let ident_dry = case.sync_with_args(&["-n", "-d", "0"]);
+    let ident_dry_text = combined_output(&ident_dry);
+    assert_success(ident_dry);
+    assert!(
+        ident_dry_text.contains("./ (0 changes)"),
+        "{}",
+        ident_dry_text
+    );
+    assert!(
+        ident_dry_text.contains("Skipped 1 identical changes"),
+        "{}",
+        ident_dry_text
+    );
+
+    // Sync identical change to return to a clean baseline.
+    assert_success(case.sync());
+
+    // Restricted -n -d 0 on a single modified file does not add a trailing slash.
+    write(&case.local.join("Notes/todo.md"), "local edit only");
+    let single_file = case.sync_with_args(&["-n", "-d", "0", "Notes/todo.md"]);
+    let single_file_text = combined_output(&single_file);
+    assert_success(single_file);
+    assert!(
+        single_file_text.contains("Notes/todo.md (1 change: 1 M)")
+            && !single_file_text.contains("Notes/todo.md/"),
+        "{}",
+        single_file_text
+    );
+
+    // Conflicts are rolled up with * <===> * and still abort batch mode.
+    write(
+        &case.remote.join("Notes/todo.md"),
+        "remote conflicting edit",
+    );
+    let conflict = case.sync_with_args(&["-d", "1"]);
+    let conflict_text = combined_output(&conflict);
+    assert_eq!(conflict.status.code(), Some(1), "{}", conflict_text);
+    assert!(
+        conflict_text.contains("* <===> *") && conflict_text.contains("Notes/ (1 change: 1 !)"),
+        "{}",
+        conflict_text
+    );
+    assert!(
+        conflict_text.contains("1 conflicts found"),
+        "{}",
+        conflict_text
+    );
+
+    // Resolve the conflict back to matching state before testing bulk deletion.
+    write(&case.local.join("Notes/todo.md"), "resolved");
+    write(&case.remote.join("Notes/todo.md"), "resolved");
+    filetime::set_file_mtime(case.local.join("Notes/todo.md"), identical_time).unwrap();
+    filetime::set_file_mtime(case.remote.join("Notes/todo.md"), identical_time).unwrap();
+    assert_success(case.sync());
+
+    // Deleting everything tracked in scope is still blocked by the bulk-deletion guard under -d 0.
+    fs::remove_dir_all(case.local.join("Projects")).unwrap();
+    fs::remove_dir_all(case.local.join("Notes")).unwrap();
+    let bulk_del = case.sync_with_args(&["-d", "0"]);
+    let bulk_del_text = combined_output(&bulk_del);
+    assert_eq!(bulk_del.status.code(), Some(1), "{}", bulk_del_text);
+    assert!(
+        bulk_del_text.contains("./ (7 changes: 7 -)"),
+        "{}",
+        bulk_del_text
+    );
+    assert!(
+        bulk_del_text.contains("--allow-bulk-delete"),
+        "{}",
+        bulk_del_text
+    );
+    assert!(case.remote.join("Notes/todo.md").exists());
+}
+
+#[test]
+fn changes_subcommand_supports_depth_with_empty_and_explicit_statefile() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let config = home.join(".config").join("duet");
+    let local = temp.path().join("local");
+    let remote = temp.path().join("remote");
+
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(local.join("dir/sub")).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    write(&local.join("dir/sub/a.txt"), "hello");
+    fs::write(
+        config.join("work.prf"),
+        format!(
+            "{}\n{} {}\n+.\n[staging]\nreserve = 0%\n",
+            local.display(),
+            duet_bin().display(),
+            remote.display()
+        ),
+    )
+    .unwrap();
+
+    // Establish initial snapshot.
+    let sync = Command::new(duet_bin())
+        .args(["work", "-b"])
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_success(sync);
+
+    // _changes -d 0 on an unchanged tree prints ./ (0 changes).
+    let unchanged = Command::new(duet_bin())
+        .args(["_changes", "-d", "0", "work"])
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let unchanged_text = combined_output(&unchanged);
+    assert_success(unchanged);
+    assert!(
+        unchanged_text.contains("./ (0 changes)"),
+        "{}",
+        unchanged_text
+    );
+
+    // Copy statefile to an explicit path, add deeper files, and run _changes -d 1 with explicit statefile.
+    let statefile = config.join("work.snp");
+    let explicit_state = temp.path().join("explicit-state.snp");
+    fs::copy(&statefile, &explicit_state).unwrap();
+
+    write(&local.join("dir/sub/b.txt"), "world");
+    write(&local.join("top.txt"), "top");
+
+    let rolled = Command::new(duet_bin())
+        .args([
+            "_changes",
+            "-d",
+            "1",
+            "work",
+            explicit_state.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let rolled_text = combined_output(&rolled);
+    assert_success(rolled);
+    assert!(
+        rolled_text.contains("dir/ (1 change: 1 +)"),
+        "{}",
+        rolled_text
+    );
+    assert!(rolled_text.contains("top.txt"), "{}", rolled_text);
+    assert!(!rolled_text.contains("b.txt"), "{}", rolled_text);
+}

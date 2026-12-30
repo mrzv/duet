@@ -770,15 +770,21 @@ async fn run_sync(
     let unattended = options.batch
         || (options.yes && num_unresolved_conflicts(actions.iter()) == 0);
     let resolution = if options.dry_run {
-        show_dry_run_actions(&actions, options.verbose);
+        show_dry_run_actions(&actions, options.verbose, options.depth, &scope.restrict);
         AllResolution::Proceed
     } else if reconcile && actions.is_empty() {
+        if options.depth == Some(0) {
+            resolution::show_actions(&actions, options.verbose, options.depth, &scope.restrict);
+        }
         AllResolution::Proceed
     } else if migration && actions.is_empty() {
+        if options.depth == Some(0) {
+            resolution::show_actions(&actions, options.verbose, options.depth, &scope.restrict);
+        }
         println!("Migrating synchronized state to strong content digests");
         AllResolution::Proceed
     } else {
-        resolve_actions(&mut actions, options.clone())?
+        resolve_actions(&mut actions, options.clone(), &scope.restrict)?
     };
     performance.counters.unresolved_conflicts = num_unresolved_conflicts(actions.iter());
     performance.counters.identical_actions = num_identical(actions.iter());
@@ -3243,9 +3249,9 @@ fn migration_change(
     }
 }
 
-fn show_dry_run_actions(actions: &Actions, verbose: bool) {
-    if !actions.is_empty() {
-        resolution::show_actions(actions, verbose);
+fn show_dry_run_actions(actions: &Actions, verbose: bool, depth: Option<usize>, base: &Path) {
+    if !actions.is_empty() || depth == Some(0) {
+        resolution::show_actions(actions, verbose, depth, base);
     }
 }
 
@@ -3264,7 +3270,11 @@ fn finish_dry_run(total_actions: usize, active_actions: usize, unresolved_confli
     }
 }
 
-fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllResolution> {
+fn resolve_actions(
+    actions: &mut Actions,
+    options: SyncOptions,
+    base: &Path,
+) -> Result<AllResolution> {
     let SyncOptions {
         interactive,
         yes,
@@ -3272,6 +3282,7 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
         batch,
         force,
         verbose,
+        depth,
         debug_info: _,
         prune_ignored: _,
         profile_performance: _,
@@ -3280,6 +3291,9 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
     } = options;
 
     if actions.is_empty() {
+        if depth == Some(0) {
+            resolution::show_actions(actions, verbose, depth, base);
+        }
         println!("No changes detected");
         return Ok(AllResolution::Proceed);
     }
@@ -3288,7 +3302,7 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
     let num_identical = num_identical(actions.iter());
 
     let resolution = if batch {
-        resolution::show_actions(&actions, verbose);
+        resolution::show_actions(&actions, verbose, depth, base);
         if force {
             AllResolution::Force
         } else if num_conflicts > 0 {
@@ -3308,7 +3322,7 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
             resolution::resolve_interactive(actions, verbose)?
         };
         let discards = resolution::keep_directories_of_resolved_entries(actions);
-        resolution::show_actions(&actions, verbose);
+        resolution::show_actions(&actions, verbose, None, base);
         if discards && matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
             // The plan that was accepted did not show this yet.
             match resolution::confirm(&console::Term::stdout())? {
@@ -3319,7 +3333,7 @@ fn resolve_actions(actions: &mut Actions, options: SyncOptions) -> Result<AllRes
             resolution
         }
     } else {
-        resolution::show_actions(&actions, verbose);
+        resolution::show_actions(&actions, verbose, depth, base);
         if yes && num_conflicts == 0 {
             AllResolution::Proceed
         } else {
@@ -3554,6 +3568,7 @@ mod tests {
             allow_root_change: false,
             allow_bulk_delete: false,
             reconcile: false,
+            depth: None,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,

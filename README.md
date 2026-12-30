@@ -19,6 +19,8 @@ FLAGS:
     -f, --force         in batch mode, apply what's possible, even if there are conflicts
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
+    -d, --depth <N>     summarize changes deeper than N levels below [path]
+                         (0 prints a single total summary line; not valid with -i)
         --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
@@ -286,6 +288,13 @@ duet --exclude build --exclude ./private/cache my_profile src
 In `--interactive` mode, press `s` to toggle between filename order and
 largest-first file size order, and `Shift+Up`/`Shift+Down` to move a page at a
 time.
+
+In non-interactive modes (especially `--dry-run`), pass `-d <N>` / `--depth <N>`
+to roll up displayed changes deeper than `N` levels below `[path]` into summary
+lines showing direction, aggregate file size, change-kind counts, and conflicts
+(`-d 0` prints a single total summary line). `--depth` only summarizes printed
+output — Duet still scans and synchronizes the full selected `[path]` — and
+cannot be combined with `--interactive`.
 
 ## Staging Capacity
 

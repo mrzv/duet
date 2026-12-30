@@ -18,6 +18,7 @@ pub struct SyncOptions {
     pub allow_root_change: bool,
     pub allow_bulk_delete: bool,
     pub reconcile: bool,
+    pub depth: Option<usize>,
     pub excludes: Vec<PathBuf>,
     pub profile_performance: bool,
     pub profile_performance_json: Option<PathBuf>,
@@ -44,6 +45,7 @@ pub enum Command {
     Changes {
         profile: String,
         statefile: Option<PathBuf>,
+        depth: Option<usize>,
     },
     Info {
         profile: String,
@@ -96,6 +98,10 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
     let staging_limit: Option<StagingLimit> = pargs.opt_value_from_str("--staging-limit")?;
     let staging_reserve = pargs.opt_value_from_str("--staging-reserve")?;
     let excludes = pargs.values_from_os_str("--exclude", parse_path)?;
+    // Extract `-d`/`--depth` before boolean short-flag splitting so malformed attached
+    // values like `-d1y2` cannot silently activate `-y`/`-b`/`-f`, and repeated clusters
+    // like `-nd1 -nd2` cannot escape duplicate detection.
+    let (depth, mut pargs) = extract_depth(pargs)?;
 
     let staging_policy_explicit = staging_limit.is_some() || staging_reserve.is_some();
     let options = SyncOptions {
@@ -110,6 +116,7 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
         allow_root_change: pargs.contains("--allow-root-change"),
         allow_bulk_delete: pargs.contains("--allow-bulk-delete"),
         reconcile: pargs.contains("--reconcile"),
+        depth,
         excludes,
         profile_performance: pargs.contains("--profile-performance"),
         profile_performance_json,
@@ -132,6 +139,7 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
         if path_is_recover {
             return Err(eyre!("recover is a subcommand, not a profile-file path"));
         }
+        validate_sync_options(&options)?;
         ensure_no_args(pargs)?;
         return Ok(Command::Sync {
             profile: ProfileSource::File(profile_file),
@@ -163,10 +171,11 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
             }
         }
         "_changes" => {
-            reject_sync_options(&options)?;
+            reject_sync_options_except_depth(&options)?;
             Command::Changes {
                 profile: pargs.free_from_str()?,
                 statefile: pargs.opt_free_from_os_str(parse_path)?,
+                depth: options.depth,
             }
         }
         "_info" => {
@@ -192,17 +201,134 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
                 yes: options.yes,
             }
         }
-        _ => Command::Sync {
-            profile: ProfileSource::Named(profile),
-            path: pargs.opt_free_from_os_str(parse_path)?,
-            options,
-        },
+        _ => {
+            validate_sync_options(&options)?;
+            Command::Sync {
+                profile: ProfileSource::Named(profile),
+                path: pargs.opt_free_from_os_str(parse_path)?,
+                options,
+            }
+        }
     };
     ensure_no_args(pargs)?;
     Ok(command)
 }
 
+fn parse_depth_os_str(flag: &str, arg: &std::ffi::OsStr) -> Result<usize> {
+    let text = arg
+        .to_str()
+        .ok_or_else(|| eyre!("invalid value for {flag}: {}", arg.to_string_lossy()))?;
+    text.parse::<usize>()
+        .map_err(|err| eyre!("invalid value for {flag} ({text:?}): {err}"))
+}
+
+fn extract_depth(pargs: pico_args::Arguments) -> Result<(Option<usize>, pico_args::Arguments)> {
+    let mut depths: Vec<usize> = Vec::new();
+    let mut rest = Vec::new();
+    let mut iter = pargs.finish().into_iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(iter);
+            break;
+        }
+
+        if arg == "--depth" {
+            let value = iter
+                .next()
+                .ok_or_else(|| eyre!("the '--depth' option doesn't have an associated value"))?;
+            depths.push(parse_depth_os_str("--depth", &value)?);
+            continue;
+        }
+
+        let bytes = arg.as_encoded_bytes();
+        if bytes.starts_with(b"--depth=") {
+            let text = arg
+                .to_str()
+                .ok_or_else(|| eyre!("invalid value for --depth: {}", arg.to_string_lossy()))?;
+            let value = &text["--depth=".len()..];
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|err| eyre!("invalid value for --depth ({value:?}): {err}"))?;
+            depths.push(parsed);
+            continue;
+        }
+
+        if arg == "-d" {
+            let value = iter
+                .next()
+                .ok_or_else(|| eyre!("the '-d' option doesn't have an associated value"))?;
+            depths.push(parse_depth_os_str("-d", &value)?);
+            continue;
+        }
+
+        if bytes.starts_with(b"-") && !bytes.starts_with(b"--") && bytes.len() > 1 {
+            if let Some(d_pos) = bytes[1..].iter().position(|&b| b == b'd') {
+                let before = &bytes[1..1 + d_pos];
+                if !before
+                    .iter()
+                    .all(|b| matches!(b, b'i' | b'y' | b'n' | b'b' | b'f' | b'v'))
+                {
+                    return Err(eyre!("unexpected argument: {}", arg.to_string_lossy()));
+                }
+                if !before.is_empty() {
+                    let mut prefix = String::with_capacity(1 + before.len());
+                    prefix.push('-');
+                    for &b in before {
+                        prefix.push(b as char);
+                    }
+                    rest.push(prefix.into());
+                }
+
+                let after = &bytes[1 + d_pos + 1..];
+                if after.is_empty() {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| eyre!("the '-d' option doesn't have an associated value"))?;
+                    depths.push(parse_depth_os_str("-d", &value)?);
+                } else {
+                    let text = arg
+                        .to_str()
+                        .ok_or_else(|| eyre!("invalid value for -d: {}", arg.to_string_lossy()))?;
+                    let value = &text[1 + d_pos + 1..];
+                    let parsed = value
+                        .parse::<usize>()
+                        .map_err(|err| eyre!("invalid value for -d ({value:?}): {err}"))?;
+                    depths.push(parsed);
+                }
+                continue;
+            }
+        }
+
+        rest.push(arg);
+    }
+
+    if depths.len() > 1 {
+        return Err(eyre!("--depth may only be specified once"));
+    }
+
+    Ok((
+        depths.into_iter().next(),
+        pico_args::Arguments::from_vec(rest),
+    ))
+}
+
+fn validate_sync_options(options: &SyncOptions) -> Result<()> {
+    if options.interactive && options.depth.is_some() {
+        return Err(eyre!("--depth cannot be used with --interactive"));
+    }
+    Ok(())
+}
+
 fn reject_sync_options(options: &SyncOptions) -> Result<()> {
+    if options.depth.is_some() {
+        return Err(eyre!("sync options are not supported for this command"));
+    }
+    reject_sync_options_except_depth(options)
+}
+
+fn reject_sync_options_except_depth(options: &SyncOptions) -> Result<()> {
     if options.interactive
         || options.yes
         || options.dry_run
@@ -236,6 +362,7 @@ fn reject_recover_options(options: &SyncOptions, clear: bool) -> Result<()> {
         || options.allow_root_change
         || options.allow_bulk_delete
         || options.reconcile
+        || options.depth.is_some()
         || !options.excludes.is_empty()
         || options.profile_performance
         || options.profile_performance_json.is_some()
@@ -381,6 +508,7 @@ mod tests {
             allow_root_change: false,
             allow_bulk_delete: false,
             reconcile: false,
+            depth: None,
             excludes: Vec::new(),
             profile_performance: false,
             profile_performance_json: None,
@@ -440,6 +568,7 @@ mod tests {
                     allow_root_change: false,
                     allow_bulk_delete: false,
                     reconcile: false,
+                    depth: None,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -563,6 +692,7 @@ mod tests {
                     allow_root_change: false,
                     allow_bulk_delete: false,
                     reconcile: false,
+                    depth: None,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -598,6 +728,7 @@ mod tests {
                     allow_root_change: false,
                     allow_bulk_delete: false,
                     reconcile: false,
+                    depth: None,
                     excludes: Vec::new(),
                     profile_performance: true,
                     profile_performance_json: Some(PathBuf::from("profile.json")),
@@ -628,6 +759,7 @@ mod tests {
                     allow_root_change: false,
                     allow_bulk_delete: false,
                     reconcile: false,
+                    depth: None,
                     excludes: Vec::new(),
                     profile_performance: false,
                     profile_performance_json: None,
@@ -737,6 +869,15 @@ mod tests {
             Command::Changes {
                 profile: "work".to_string(),
                 statefile: Some(PathBuf::from("state.bin")),
+                depth: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&["-d", "2", "_changes", "work", "state.bin"]),
+            Command::Changes {
+                profile: "work".to_string(),
+                statefile: Some(PathBuf::from("state.bin")),
+                depth: Some(2),
             }
         );
         assert_eq!(
@@ -836,5 +977,94 @@ mod tests {
         );
         assert!(parse_args_error(&["preflight", "work", "path1", "path2"])
             .contains("unexpected argument"));
+    }
+
+    #[test]
+    fn parses_depth_for_sync_and_changes_and_rejects_interactive_or_other_commands() {
+        let Command::Sync { options, path, .. } = parse_args(&["-n", "-d", "2", "work", "docs"])
+        else {
+            panic!("expected sync command");
+        };
+        assert_eq!(options.depth, Some(2));
+        assert_eq!(path, Some(PathBuf::from("docs")));
+
+        let Command::Sync { options, .. } = parse_args(&["--depth", "0", "work"]) else {
+            panic!("expected sync command");
+        };
+        assert_eq!(options.depth, Some(0));
+
+        let Command::Sync { options, .. } = parse_args(&["-nd", "1", "work"]) else {
+            panic!("expected sync command");
+        };
+        assert!(options.dry_run);
+        assert_eq!(options.depth, Some(1));
+
+        let Command::Sync { options, .. } = parse_args(&["-nd2", "work"]) else {
+            panic!("expected sync command");
+        };
+        assert!(options.dry_run);
+        assert_eq!(options.depth, Some(2));
+
+        let Command::Sync { options, .. } = parse_args(&["--depth=3", "work"]) else {
+            panic!("expected sync command");
+        };
+        assert_eq!(options.depth, Some(3));
+
+        let Command::Changes {
+            profile,
+            statefile,
+            depth,
+        } = parse_args(&["_changes", "-d", "2", "work", "state.bin"])
+        else {
+            panic!("expected _changes command");
+        };
+        assert_eq!(profile, "work");
+        assert_eq!(statefile, Some(PathBuf::from("state.bin")));
+        assert_eq!(depth, Some(2));
+
+        assert!(parse_args_error(&["-id", "2", "work"]).contains("--depth cannot be used"));
+        assert!(parse_args_error(&["-id2", "work"]).contains("--depth cannot be used"));
+        assert!(parse_args_error(&["-i", "--depth=2", "work"]).contains("--depth cannot be used"));
+        assert!(parse_args_error(&["-i", "-d", "2", "work"]).contains("--depth cannot be used"));
+        assert!(parse_args_error(&["--interactive", "--depth", "0", "work"])
+            .contains("--depth cannot be used"));
+        assert!(
+            parse_args_error(&["--profile-file", "p.prf", "-i", "-d", "1"])
+                .contains("--depth cannot be used")
+        );
+        assert!(parse_args_error(&["-d", "1", "-d", "2", "work"])
+            .contains("may only be specified once"));
+        assert!(parse_args_error(&["-d", "1", "--depth=2", "work"])
+            .contains("may only be specified once"));
+        assert!(parse_args_error(&["work", "-d", "1", "-d"]).contains("associated value"));
+        assert!(
+            parse_args_error(&["_changes", "work", "-d", "1", "--depth"])
+                .contains("associated value")
+        );
+        assert!(parse_args_error(&["work", "--depth="]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "--depth=-1"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-d-1"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-dfoo"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-d1y2"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-d1b2"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-d1f2"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-dn", "1"]).contains("invalid value"));
+        assert!(parse_args_error(&["work", "-xd1"]).contains("unexpected argument"));
+        assert!(parse_args_error(&["work", "-nd1", "-nd2"]).contains("may only be specified once"));
+        assert!(
+            parse_args_error(&["--profile-file", "p.prf", "-nd1", "-nd2"])
+                .contains("may only be specified once")
+        );
+        assert!(parse_args_error(&["work", "-nd"]).contains("associated value"));
+        assert!(
+            parse_args_error(&["--depth", "-1", "work"]).contains("invalid")
+                || parse_args_error(&["--depth", "-1", "work"]).contains("parse")
+                || !parse_args_error(&["--depth", "-1", "work"]).is_empty()
+        );
+        assert!(parse_args_error(&["-d", "2", "_info", "work"]).contains("sync options"));
+        assert!(parse_args_error(&["--depth=2", "_info", "work"]).contains("sync options"));
+        assert!(parse_args_error(&["-d", "2", "_snapshot", "work"]).contains("sync options"));
+        assert!(parse_args_error(&["-d", "2", "recover", "work"]).contains("only --clear"));
+        assert!(parse_args_error(&["--depth=2", "recover", "work"]).contains("only --clear"));
     }
 }

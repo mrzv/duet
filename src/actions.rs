@@ -3,8 +3,9 @@ use super::scan::DirEntryWithMeta as Entry;
 use super::sync_error::{display_path, escape_control_chars};
 use colored::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
@@ -170,6 +171,292 @@ impl fmt::Display for Action {
     }
 }
 
+/// Format actions for terminal display, optionally rolling up entries deeper
+/// than `depth` levels below `base` into ancestor directory summary lines.
+/// When `depth` is `Some(0)`, all visible actions roll up into a single total
+/// summary line.
+pub(crate) fn format_action_lines(
+    actions: &[Action],
+    verbose: bool,
+    depth: Option<usize>,
+    base: &Path,
+) -> Vec<String> {
+    let Some(max_depth) = depth else {
+        return actions
+            .iter()
+            .filter(|a| verbose || !a.is_identical())
+            .map(|a| format!("{a}"))
+            .collect();
+    };
+
+    struct Bucket<'a> {
+        actions: Vec<&'a Action>,
+        has_deeper: bool,
+    }
+
+    let mut buckets: BTreeMap<PathBuf, Bucket<'_>> = BTreeMap::new();
+    for action in actions.iter().filter(|a| verbose || !a.is_identical()) {
+        let (bucket_path, deeper) = bucket_path_for(action.path(), base, max_depth);
+        let entry = buckets.entry(bucket_path).or_insert_with(|| Bucket {
+            actions: Vec::new(),
+            has_deeper: false,
+        });
+        entry.actions.push(action);
+        entry.has_deeper |= deeper;
+    }
+
+    if buckets.is_empty() && max_depth == 0 {
+        let size = ListingSizeBytes(None);
+        let shown_path = format_bucket_path(&base.to_path_buf(), false);
+        return vec![format!("  -----   {size} {shown_path} (0 changes)")];
+    }
+
+    buckets
+        .into_iter()
+        .map(|(bucket_path, bucket)| {
+            if max_depth > 0 && !bucket.has_deeper && bucket.actions.len() == 1 {
+                format!("{}", bucket.actions[0])
+            } else {
+                format_action_bucket(&bucket_path, &bucket.actions, bucket.has_deeper)
+            }
+        })
+        .collect()
+}
+
+/// Format local `Change` items (for `_changes`), optionally rolled up to `depth`.
+pub(crate) fn format_change_lines(changes: &[Change], depth: Option<usize>) -> Vec<String> {
+    let Some(max_depth) = depth else {
+        return changes
+            .iter()
+            .map(|c| format!("{} {} {}", c, listing_size(c), display_path(c.path())))
+            .collect();
+    };
+
+    struct Bucket<'a> {
+        changes: Vec<&'a Change>,
+        has_deeper: bool,
+    }
+
+    let base = Path::new("");
+    let mut buckets: BTreeMap<PathBuf, Bucket<'_>> = BTreeMap::new();
+    for change in changes {
+        let (bucket_path, deeper) = bucket_path_for(change.path(), base, max_depth);
+        let entry = buckets.entry(bucket_path).or_insert_with(|| Bucket {
+            changes: Vec::new(),
+            has_deeper: false,
+        });
+        entry.changes.push(change);
+        entry.has_deeper |= deeper;
+    }
+
+    if buckets.is_empty() && max_depth == 0 {
+        let size = ListingSizeBytes(None);
+        let shown_path = format_bucket_path(&base.to_path_buf(), true);
+        return vec![format!("  {size} {shown_path} (0 changes)")];
+    }
+
+    buckets
+        .into_iter()
+        .map(|(bucket_path, bucket)| {
+            if max_depth > 0 && !bucket.has_deeper && bucket.changes.len() == 1 {
+                let c = bucket.changes[0];
+                format!("{} {} {}", c, listing_size(c), display_path(c.path()))
+            } else {
+                format_change_bucket(&bucket_path, &bucket.changes, bucket.has_deeper)
+            }
+        })
+        .collect()
+}
+
+fn bucket_path_for(path: &Path, base: &Path, max_depth: usize) -> (PathBuf, bool) {
+    if max_depth == 0 {
+        return (base.to_path_buf(), path != base);
+    }
+    let Ok(rel) = path.strip_prefix(base) else {
+        return (path.to_path_buf(), false);
+    };
+    let rel_depth = rel.components().count();
+    if rel_depth <= max_depth {
+        (path.to_path_buf(), false)
+    } else {
+        let mut prefix = base.to_path_buf();
+        for component in rel.components().take(max_depth) {
+            prefix.push(component.as_os_str());
+        }
+        (prefix, true)
+    }
+}
+
+fn action_is_dir_entry(action: &Action) -> bool {
+    match action {
+        Action::Local(c)
+        | Action::Remote(c)
+        | Action::ResolvedLocal(_, c)
+        | Action::ResolvedRemote(_, c) => change_entry(c).is_dir(),
+        Action::Conflict(l, r) | Action::Identical(l, r) => {
+            change_entry(l).is_dir() && change_entry(r).is_dir()
+        }
+    }
+}
+
+fn format_bucket_path(path: &PathBuf, is_dir_or_group: bool) -> String {
+    if path.as_os_str().is_empty() {
+        "./".to_string()
+    } else if is_dir_or_group {
+        format!("{}/", show_path(path))
+    } else {
+        show_path(path)
+    }
+}
+
+fn format_action_bucket(bucket_path: &PathBuf, actions: &[&Action], has_deeper: bool) -> String {
+    let mut local_count = 0usize;
+    let mut remote_count = 0usize;
+    let mut conflict_count = 0usize;
+    let mut identical_count = 0usize;
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut removed = 0usize;
+    let mut total_bytes = 0u64;
+    let mut has_file = false;
+
+    for action in actions {
+        if let Some(bytes) = action.listing_size_bytes() {
+            total_bytes = total_bytes.saturating_add(bytes);
+            has_file = true;
+        }
+        match action {
+            Action::Local(c) | Action::ResolvedLocal(_, c) => {
+                local_count += 1;
+                count_change_kind(c, &mut added, &mut modified, &mut removed);
+            }
+            Action::Remote(c) | Action::ResolvedRemote(_, c) => {
+                remote_count += 1;
+                count_change_kind(c, &mut added, &mut modified, &mut removed);
+            }
+            Action::Conflict(_, _) => conflict_count += 1,
+            Action::Identical(_, _) => identical_count += 1,
+        }
+    }
+
+    let arrow = if conflict_count > 0 {
+        format!("* {} *", "<===>".bright_red())
+    } else if local_count > 0 && remote_count > 0 {
+        "* <---> *".to_string()
+    } else if local_count > 0 {
+        "  <---- *".to_string()
+    } else if remote_count > 0 {
+        "* ---->  ".to_string()
+    } else {
+        "* --I-- *".to_string()
+    };
+
+    let size = ListingSizeBytes(has_file.then_some(total_bytes));
+    let is_dir_or_group = has_deeper || actions.len() > 1 || action_is_dir_entry(actions[0]);
+    let shown_path = format_bucket_path(bucket_path, is_dir_or_group);
+
+    let total = actions.len();
+    let noun = if total == 1 { "change" } else { "changes" };
+    let mut kinds = Vec::new();
+    if added > 0 {
+        kinds.push(format!("{added} {}", "+".green()));
+    }
+    if modified > 0 {
+        kinds.push(format!("{modified} {}", "M".yellow()));
+    }
+    if removed > 0 {
+        kinds.push(format!("{removed} {}", "-".red()));
+    }
+    if conflict_count > 0 {
+        kinds.push(format!("{conflict_count} {}", "!".bright_red()));
+    }
+    if identical_count > 0 {
+        kinds.push(format!("{identical_count} I"));
+    }
+
+    let mut directions = Vec::new();
+    if (local_count > 0 && remote_count > 0)
+        || (conflict_count > 0 && (local_count > 0 || remote_count > 0))
+    {
+        if remote_count > 0 {
+            directions.push(format!("{remote_count} -->"));
+        }
+        if local_count > 0 {
+            directions.push(format!("{local_count} <--"));
+        }
+    }
+    let breakdown = if directions.is_empty() {
+        format!("{total} {noun}: {}", kinds.join(", "))
+    } else {
+        format!(
+            "{total} {noun}: {}; {}",
+            directions.join(", "),
+            kinds.join(", ")
+        )
+    };
+
+    format!("{arrow} {size} {shown_path} ({breakdown})")
+}
+
+fn format_change_bucket(bucket_path: &PathBuf, changes: &[&Change], has_deeper: bool) -> String {
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut removed = 0usize;
+    let mut total_bytes = 0u64;
+    let mut has_file = false;
+
+    for change in changes {
+        let entry = change_entry(change);
+        if entry.is_file() {
+            total_bytes = total_bytes.saturating_add(entry.size());
+            has_file = true;
+        }
+        count_change_kind(change, &mut added, &mut modified, &mut removed);
+    }
+
+    let symbol = match (added > 0, modified > 0, removed > 0) {
+        (true, false, false) => "+".green().to_string(),
+        (false, true, false) => "M".yellow().to_string(),
+        (false, false, true) => "-".red().to_string(),
+        _ => "*".to_string(),
+    };
+
+    let size = ListingSizeBytes(has_file.then_some(total_bytes));
+    let is_dir_or_group = has_deeper || changes.len() > 1 || change_entry(changes[0]).is_dir();
+    let shown_path = format_bucket_path(bucket_path, is_dir_or_group);
+
+    let total = changes.len();
+    let noun = if total == 1 { "change" } else { "changes" };
+    let mut kinds = Vec::new();
+    if added > 0 {
+        kinds.push(format!("{added} {}", "+".green()));
+    }
+    if modified > 0 {
+        kinds.push(format!("{modified} {}", "M".yellow()));
+    }
+    if removed > 0 {
+        kinds.push(format!("{removed} {}", "-".red()));
+    }
+
+    format!(
+        "{symbol} {size} {shown_path} ({total} {noun}: {})",
+        kinds.join(", ")
+    )
+}
+
+fn count_change_kind(
+    change: &Change,
+    added: &mut usize,
+    modified: &mut usize,
+    removed: &mut usize,
+) {
+    match change {
+        Change::Added(_) => *added += 1,
+        Change::Modified(_, _) => *modified += 1,
+        Change::Removed(_) => *removed += 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +506,229 @@ mod tests {
             assert_eq!(show_mtime(&link(mtime)), format!("unix:{}", mtime));
         }
         assert!(!show_mtime(&link(0)).starts_with("unix:"));
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn depth_rollup_aggregates_by_depth_relative_to_base_and_supports_zero() {
+        let strip_lines = |lines: Vec<String>| -> Vec<String> {
+            lines.into_iter().map(|line| strip_ansi(&line)).collect()
+        };
+        let file = |p: &str, sz: u64| Entry::test_file_with_size(PathBuf::from(p), sz, 1);
+        let actions = vec![
+            Action::Remote(Change::Added(file("Notes/todo.md", 1024))),
+            Action::Remote(Change::Added(file("Projects/iPad/src/a.rs", 2048))),
+            Action::Local(Change::Modified(
+                file("Projects/iPad/src/b.rs", 1024),
+                file("Projects/iPad/src/b.rs", 4096),
+            )),
+            Action::Conflict(
+                Change::Added(file("Projects/Mac/c.rs", 512)),
+                Change::Added(file("Projects/Mac/c.rs", 1024)),
+            ),
+            Action::Identical(
+                Change::Added(file("Same/x.txt", 100)),
+                Change::Added(file("Same/x.txt", 100)),
+            ),
+        ];
+
+        // Depth 0 rolls all visible actions into a single total summary line (excluding Identical unless verbose).
+        let d0 = strip_lines(format_action_lines(&actions, false, Some(0), Path::new("")));
+        assert_eq!(d0.len(), 1, "{:?}", d0);
+        assert!(
+            d0[0].contains("./ (4 changes: 2 -->, 1 <--; 2 +, 1 M, 1 !)"),
+            "{}",
+            d0[0]
+        );
+        assert!(d0[0].contains("* <===> *"), "{}", d0[0]);
+        assert!(d0[0].contains("8 KiB"), "{}", d0[0]);
+
+        // Depth 0 with verbose includes Identical.
+        let d0v = strip_lines(format_action_lines(&actions, true, Some(0), Path::new("")));
+        assert_eq!(d0v.len(), 1, "{:?}", d0v);
+        assert!(d0v[0].contains("5 changes"), "{}", d0v[0]);
+        assert!(d0v[0].contains("1 I"), "{}", d0v[0]);
+
+        // Depth 0 with zero visible actions (empty or non-verbose identical-only) still emits one summary line.
+        let empty0 = strip_lines(format_action_lines(&[], false, Some(0), Path::new("")));
+        assert_eq!(empty0.len(), 1, "{:?}", empty0);
+        assert!(
+            empty0[0].contains("  -----  ") && empty0[0].contains("./ (0 changes)"),
+            "{}",
+            empty0[0]
+        );
+        let empty0_sub = strip_lines(format_action_lines(
+            &[],
+            false,
+            Some(0),
+            Path::new("Projects"),
+        ));
+        assert_eq!(empty0_sub.len(), 1, "{:?}", empty0_sub);
+        assert!(
+            empty0_sub[0].contains("Projects (0 changes)") && !empty0_sub[0].contains("Projects/"),
+            "{}",
+            empty0_sub[0]
+        );
+        let identical_only = vec![Action::Identical(
+            Change::Added(file("Same/x.txt", 100)),
+            Change::Added(file("Same/x.txt", 100)),
+        )];
+        let ident0 = strip_lines(format_action_lines(
+            &identical_only,
+            false,
+            Some(0),
+            Path::new(""),
+        ));
+        assert_eq!(ident0.len(), 1, "{:?}", ident0);
+        assert!(ident0[0].contains("./ (0 changes)"), "{}", ident0[0]);
+        let ident0v = strip_lines(format_action_lines(
+            &identical_only,
+            true,
+            Some(0),
+            Path::new(""),
+        ));
+        assert_eq!(ident0v.len(), 1, "{:?}", ident0v);
+        assert!(ident0v[0].contains("./ (1 change: 1 I)"), "{}", ident0v[0]);
+
+        // Depth 2 shows Notes/todo.md directly, and rolls up Projects/Mac/ and Projects/iPad/
+        // (sorted lexicographically by path).
+        let d2 = strip_lines(format_action_lines(&actions, false, Some(2), Path::new("")));
+        assert_eq!(d2.len(), 3, "{:?}", d2);
+        assert!(
+            d2[0].contains("+ ---->  ") && d2[0].contains("Notes/todo.md"),
+            "{}",
+            d2[0]
+        );
+        assert!(
+            d2[1].contains("* <===> *") && d2[1].contains("Projects/Mac/ (1 change: 1 !)"),
+            "{}",
+            d2[1]
+        );
+        assert!(
+            d2[2].contains("* <---> *")
+                && d2[2].contains("Projects/iPad/ (2 changes: 1 -->, 1 <--; 1 +, 1 M)")
+                && d2[2].contains("6 KiB"),
+            "{}",
+            d2[2]
+        );
+
+        // Depth relative to a restricted base ("Projects"): depth 1 splits into Projects/Mac/ and Projects/iPad/.
+        let sub_actions: Actions = actions
+            .iter()
+            .filter(|a| a.path().starts_with("Projects"))
+            .cloned()
+            .collect();
+        let rel1 = strip_lines(format_action_lines(
+            &sub_actions,
+            false,
+            Some(1),
+            Path::new("Projects"),
+        ));
+        assert_eq!(rel1.len(), 2, "{:?}", rel1);
+        assert!(rel1[0].contains("Projects/Mac/"), "{}", rel1[0]);
+        assert!(rel1[1].contains("Projects/iPad/"), "{}", rel1[1]);
+
+        let rel0 = strip_lines(format_action_lines(
+            &sub_actions,
+            false,
+            Some(0),
+            Path::new("Projects"),
+        ));
+        assert_eq!(rel0.len(), 1, "{:?}", rel0);
+        assert!(rel0[0].contains("Projects/ (3 changes"), "{}", rel0[0]);
+
+        // Ancestor entry above a restricted base stays untouched at depth > 0 and rolls into base at depth 0.
+        let ancestor_actions = vec![
+            Action::Remote(Change::Added(Entry::test_dir(PathBuf::from("a/b")))),
+            Action::Remote(Change::Added(file("a/b/c/d/e.txt", 512))),
+        ];
+        let anc1 = strip_lines(format_action_lines(
+            &ancestor_actions,
+            false,
+            Some(1),
+            Path::new("a/b/c"),
+        ));
+        assert_eq!(anc1.len(), 2, "{:?}", anc1);
+        assert!(
+            anc1[0].contains("a/b") && !anc1[0].contains("a/b/c/a"),
+            "{}",
+            anc1[0]
+        );
+        assert!(anc1[1].contains("a/b/c/d/ (1 change: 1 +)"), "{}", anc1[1]);
+        let anc0 = strip_lines(format_action_lines(
+            &ancestor_actions,
+            false,
+            Some(0),
+            Path::new("a/b/c"),
+        ));
+        assert_eq!(anc0.len(), 1, "{:?}", anc0);
+        assert!(anc0[0].contains("a/b/c/ (2 changes: 2 +)"), "{}", anc0[0]);
+
+        // Directory replaced by a file does not get a trailing slash on a singleton depth-0 summary,
+        // while a file replaced by a directory does.
+        let dir_to_file = vec![Action::Remote(Change::Modified(
+            Entry::test_dir(PathBuf::from("foo")),
+            file("foo", 1024),
+        ))];
+        let dtf0 = strip_lines(format_action_lines(
+            &dir_to_file,
+            false,
+            Some(0),
+            Path::new("foo"),
+        ));
+        assert_eq!(dtf0.len(), 1, "{:?}", dtf0);
+        assert!(
+            dtf0[0].contains("foo (1 change: 1 M)") && !dtf0[0].contains("foo/"),
+            "{}",
+            dtf0[0]
+        );
+        let file_to_dir = vec![Action::Remote(Change::Modified(
+            file("foo", 1024),
+            Entry::test_dir(PathBuf::from("foo")),
+        ))];
+        let ftd0 = strip_lines(format_action_lines(
+            &file_to_dir,
+            false,
+            Some(0),
+            Path::new("foo"),
+        ));
+        assert_eq!(ftd0.len(), 1, "{:?}", ftd0);
+        assert!(ftd0[0].contains("foo/ (1 change: 1 M)"), "{}", ftd0[0]);
+
+        // Local _changes formatting with depth 0 (empty and non-empty), depth 1, and dir->file.
+        let c_empty = strip_lines(format_change_lines(&[], Some(0)));
+        assert_eq!(c_empty.len(), 1, "{:?}", c_empty);
+        assert!(c_empty[0].contains("./ (0 changes)"), "{}", c_empty[0]);
+
+        let changes = vec![
+            Change::Added(file("dir/sub/a.txt", 1024)),
+            Change::Removed(file("dir/sub/b.txt", 2048)),
+            Change::Added(file("top.txt", 512)),
+        ];
+        let c0 = strip_lines(format_change_lines(&changes, Some(0)));
+        assert_eq!(c0.len(), 1, "{:?}", c0);
+        assert!(c0[0].contains("./ (3 changes: 2 +, 1 -)"), "{}", c0[0]);
+        let c1 = strip_lines(format_change_lines(&changes, Some(1)));
+        assert_eq!(c1.len(), 2, "{:?}", c1);
+        assert!(c1[0].contains("dir/ (2 changes: 1 +, 1 -)"), "{}", c1[0]);
+        assert!(c1[1].contains("top.txt"), "{}", c1[1]);
     }
 }
 
@@ -271,9 +781,22 @@ struct ListingSize<'a>(Option<&'a Entry>);
 
 impl fmt::Display for ListingSize<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.filter(|entry| entry.is_file()) {
-            Some(entry) => {
-                let size = byte_unit::Byte::from_u64(entry.size().into())
+        ListingSizeBytes(
+            self.0
+                .filter(|entry| entry.is_file())
+                .map(|entry| entry.size()),
+        )
+        .fmt(f)
+    }
+}
+
+struct ListingSizeBytes(Option<u64>);
+
+impl fmt::Display for ListingSizeBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(bytes) => {
+                let size = byte_unit::Byte::from_u64(bytes)
                     .get_appropriate_unit(byte_unit::UnitType::Binary);
                 let value = size.get_value();
                 let precision = if value.fract() == 0.0 { 0 } else { 1 };
