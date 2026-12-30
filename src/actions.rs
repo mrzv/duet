@@ -156,18 +156,22 @@ impl Action {
     }
 }
 
+pub(crate) fn format_action_with_label(action: &Action, label: &str) -> String {
+    let size = ListingSize(action.listing_entry());
+    let arrow = match action {
+        Action::Local(c) => format!("  <---- {}", c),
+        Action::Remote(c) => format!("{} ---->  ", c),
+        Action::Conflict(l, r) => format!("{} {} {}", l, "<===>".bright_red(), r),
+        Action::ResolvedLocal(_, c) => format!("  <==== {}", c),
+        Action::ResolvedRemote(_, c) => format!("{} ====>  ", c),
+        Action::Identical(l, r) => format!("{} --I-- {}", l, r),
+    };
+    format!("{arrow} {size} {label}")
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let size = ListingSize(self.listing_entry());
-        match self {
-            Action::Local(c) => write!(f, "  <---- {}", c)?,
-            Action::Remote(c) => write!(f, "{} ---->  ", c)?,
-            Action::Conflict(l, r) => write!(f, "{} {} {}", l, "<===>".bright_red(), r)?,
-            Action::ResolvedLocal(_, c) => write!(f, "  <==== {}", c)?,
-            Action::ResolvedRemote(_, c) => write!(f, "{} ====>  ", c)?,
-            Action::Identical(l, r) => write!(f, "{} --I-- {}", l, r)?,
-        }
-        write!(f, " {} {}", size, show_path(self.path()))
+        f.write_str(&format_action_with_label(self, &show_path(self.path())))
     }
 }
 
@@ -309,93 +313,196 @@ fn format_bucket_path(path: &PathBuf, is_dir_or_group: bool) -> String {
     }
 }
 
-fn format_action_bucket(bucket_path: &PathBuf, actions: &[&Action], has_deeper: bool) -> String {
-    let mut local_count = 0usize;
-    let mut remote_count = 0usize;
-    let mut conflict_count = 0usize;
-    let mut identical_count = 0usize;
-    let mut added = 0usize;
-    let mut modified = 0usize;
-    let mut removed = 0usize;
-    let mut total_bytes = 0u64;
-    let mut has_file = false;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActionBucketStats {
+    total: usize,
+    local_count: usize,
+    remote_count: usize,
+    conflict_count: usize,
+    resolved_conflict_count: usize,
+    identical_count: usize,
+    added: usize,
+    modified: usize,
+    removed: usize,
+    total_bytes: u64,
+    has_file: bool,
+}
 
-    for action in actions {
+impl ActionBucketStats {
+    pub(crate) fn add_action(&mut self, action: &Action) {
+        self.total += 1;
         if let Some(bytes) = action.listing_size_bytes() {
-            total_bytes = total_bytes.saturating_add(bytes);
-            has_file = true;
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.has_file = true;
         }
         match action {
-            Action::Local(c) | Action::ResolvedLocal(_, c) => {
-                local_count += 1;
-                count_change_kind(c, &mut added, &mut modified, &mut removed);
+            Action::Local(c) => {
+                self.local_count += 1;
+                count_change_kind(c, &mut self.added, &mut self.modified, &mut self.removed);
             }
-            Action::Remote(c) | Action::ResolvedRemote(_, c) => {
-                remote_count += 1;
-                count_change_kind(c, &mut added, &mut modified, &mut removed);
+            Action::ResolvedLocal(_, c) => {
+                self.local_count += 1;
+                self.resolved_conflict_count += 1;
+                count_change_kind(c, &mut self.added, &mut self.modified, &mut self.removed);
             }
-            Action::Conflict(_, _) => conflict_count += 1,
-            Action::Identical(_, _) => identical_count += 1,
+            Action::Remote(c) => {
+                self.remote_count += 1;
+                count_change_kind(c, &mut self.added, &mut self.modified, &mut self.removed);
+            }
+            Action::ResolvedRemote(_, c) => {
+                self.remote_count += 1;
+                self.resolved_conflict_count += 1;
+                count_change_kind(c, &mut self.added, &mut self.modified, &mut self.removed);
+            }
+            Action::Conflict(_, _) => self.conflict_count += 1,
+            Action::Identical(_, _) => self.identical_count += 1,
         }
     }
 
-    let arrow = if conflict_count > 0 {
-        format!("* {} *", "<===>".bright_red())
-    } else if local_count > 0 && remote_count > 0 {
-        "* <---> *".to_string()
-    } else if local_count > 0 {
-        "  <---- *".to_string()
-    } else if remote_count > 0 {
-        "* ---->  ".to_string()
-    } else {
-        "* --I-- *".to_string()
-    };
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.total += other.total;
+        self.local_count += other.local_count;
+        self.remote_count += other.remote_count;
+        self.conflict_count += other.conflict_count;
+        self.resolved_conflict_count += other.resolved_conflict_count;
+        self.identical_count += other.identical_count;
+        self.added += other.added;
+        self.modified += other.modified;
+        self.removed += other.removed;
+        self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
+        self.has_file |= other.has_file;
+    }
 
-    let size = ListingSizeBytes(has_file.then_some(total_bytes));
+    fn collect(actions: &[&Action]) -> Self {
+        let mut stats = Self::default();
+        for action in actions {
+            stats.add_action(action);
+        }
+        stats
+    }
+
+    pub(crate) fn size_bytes(&self) -> Option<u64> {
+        self.has_file.then_some(self.total_bytes)
+    }
+
+    pub(crate) fn has_conflict(&self) -> bool {
+        self.conflict_count > 0 || self.resolved_conflict_count > 0
+    }
+
+    pub(crate) fn unresolved_conflicts(&self) -> usize {
+        self.conflict_count
+    }
+
+    fn arrow(&self) -> String {
+        if self.conflict_count > 0 {
+            format!("* {} *", "<===>".bright_red())
+        } else if self.local_count > 0 && self.remote_count > 0 {
+            "* <---> *".to_string()
+        } else if self.local_count > 0 {
+            "  <---- *".to_string()
+        } else if self.remote_count > 0 {
+            "* ---->  ".to_string()
+        } else if self.identical_count > 0 {
+            "* --I-- *".to_string()
+        } else {
+            "  -----  ".to_string()
+        }
+    }
+
+    fn size(&self) -> ListingSizeBytes {
+        ListingSizeBytes(self.size_bytes())
+    }
+
+    fn breakdown(&self) -> String {
+        let total = self.total;
+        let noun = if total == 1 { "change" } else { "changes" };
+        if total == 0 {
+            return format!("0 {noun}");
+        }
+        let mut kinds = Vec::new();
+        if self.added > 0 {
+            kinds.push(format!("{} {}", self.added, "+".green()));
+        }
+        if self.modified > 0 {
+            kinds.push(format!("{} {}", self.modified, "M".yellow()));
+        }
+        if self.removed > 0 {
+            kinds.push(format!("{} {}", self.removed, "-".red()));
+        }
+        if self.conflict_count > 0 {
+            kinds.push(format!("{} {}", self.conflict_count, "!".bright_red()));
+        }
+        if self.identical_count > 0 {
+            kinds.push(format!("{} I", self.identical_count));
+        }
+
+        let mut directions = Vec::new();
+        if (self.local_count > 0 && self.remote_count > 0)
+            || (self.conflict_count > 0 && (self.local_count > 0 || self.remote_count > 0))
+        {
+            if self.remote_count > 0 {
+                directions.push(format!("{} -->", self.remote_count));
+            }
+            if self.local_count > 0 {
+                directions.push(format!("{} <--", self.local_count));
+            }
+        }
+        if directions.is_empty() {
+            format!("{total} {noun}: {}", kinds.join(", "))
+        } else {
+            format!(
+                "{total} {noun}: {}; {}",
+                directions.join(", "),
+                kinds.join(", ")
+            )
+        }
+    }
+
+    pub(crate) fn format_summary_row(&self, label: &str) -> String {
+        format!(
+            "{} {} {label} ({})",
+            self.arrow(),
+            self.size(),
+            self.breakdown()
+        )
+    }
+
+    pub(crate) fn format_summary_details(&self, full_path: &str) -> String {
+        let total = self.total;
+        let noun = if total == 1 { "change" } else { "changes" };
+        let mut notes = Vec::new();
+        if self.conflict_count > 0 {
+            let cn = if self.conflict_count == 1 {
+                "unresolved conflict"
+            } else {
+                "unresolved conflicts"
+            };
+            notes.push(
+                format!("{} {}", self.conflict_count, cn)
+                    .bright_red()
+                    .to_string(),
+            );
+        }
+        if self.resolved_conflict_count > 0 {
+            let rn = if self.resolved_conflict_count == 1 {
+                "resolved conflict"
+            } else {
+                "resolved conflicts"
+            };
+            notes.push(format!("{} {}", self.resolved_conflict_count, rn));
+        }
+        if notes.is_empty() {
+            format!("{full_path}  ({total} {noun})")
+        } else {
+            format!("{full_path}  ({total} {noun}, {})", notes.join(", "))
+        }
+    }
+}
+
+fn format_action_bucket(bucket_path: &PathBuf, actions: &[&Action], has_deeper: bool) -> String {
     let is_dir_or_group = has_deeper || actions.len() > 1 || action_is_dir_entry(actions[0]);
     let shown_path = format_bucket_path(bucket_path, is_dir_or_group);
-
-    let total = actions.len();
-    let noun = if total == 1 { "change" } else { "changes" };
-    let mut kinds = Vec::new();
-    if added > 0 {
-        kinds.push(format!("{added} {}", "+".green()));
-    }
-    if modified > 0 {
-        kinds.push(format!("{modified} {}", "M".yellow()));
-    }
-    if removed > 0 {
-        kinds.push(format!("{removed} {}", "-".red()));
-    }
-    if conflict_count > 0 {
-        kinds.push(format!("{conflict_count} {}", "!".bright_red()));
-    }
-    if identical_count > 0 {
-        kinds.push(format!("{identical_count} I"));
-    }
-
-    let mut directions = Vec::new();
-    if (local_count > 0 && remote_count > 0)
-        || (conflict_count > 0 && (local_count > 0 || remote_count > 0))
-    {
-        if remote_count > 0 {
-            directions.push(format!("{remote_count} -->"));
-        }
-        if local_count > 0 {
-            directions.push(format!("{local_count} <--"));
-        }
-    }
-    let breakdown = if directions.is_empty() {
-        format!("{total} {noun}: {}", kinds.join(", "))
-    } else {
-        format!(
-            "{total} {noun}: {}; {}",
-            directions.join(", "),
-            kinds.join(", ")
-        )
-    };
-
-    format!("{arrow} {size} {shown_path} ({breakdown})")
+    ActionBucketStats::collect(actions).format_summary_row(&shown_path)
 }
 
 fn format_change_bucket(bucket_path: &PathBuf, changes: &[&Change], has_deeper: bool) -> String {

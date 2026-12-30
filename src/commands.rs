@@ -33,7 +33,7 @@ FLAGS:
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
     -d, --depth <N>     summarize changes deeper than N levels below [path]
-                         (0 prints a single total summary line; not valid with -i)
+                         (0 prints a single total summary line; with -i, sets initial fold depth)
         --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated

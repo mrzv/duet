@@ -2757,22 +2757,13 @@ fn cli_errors_are_readable_and_hide_rust_boilerplate_unless_backtrace_enabled() 
 }
 
 #[test]
-fn depth_flag_summarizes_display_without_limiting_sync_and_rejects_interactive() {
+fn depth_flag_summarizes_display_without_limiting_sync() {
     let case = SyncCase::new_with_rules("+.\n");
     fs::create_dir_all(case.local.join("Projects/iPad/src")).unwrap();
     fs::create_dir_all(case.local.join("Notes")).unwrap();
     write(&case.local.join("Projects/iPad/src/a.rs"), "aaaa");
     write(&case.local.join("Projects/iPad/src/b.rs"), "bbbbbbbb");
     write(&case.local.join("Notes/todo.md"), "todo");
-
-    // -i + -d is rejected before running.
-    let rejected = case.sync_with_args(&["-i", "-d", "2"]);
-    assert_eq!(rejected.status.code(), Some(1));
-    assert!(
-        combined_output(&rejected).contains("--depth cannot be used with --interactive"),
-        "{}",
-        combined_output(&rejected)
-    );
 
     // -n -d 0 produces a single total summary line.
     let d0 = case.sync_with_args(&["-n", "-d", "0"]);
@@ -3010,4 +3001,81 @@ fn changes_subcommand_supports_depth_with_empty_and_explicit_statefile() {
     );
     assert!(rolled_text.contains("top.txt"), "{}", rolled_text);
     assert!(!rolled_text.contains("b.txt"), "{}", rolled_text);
+}
+
+#[test]
+fn interactive_tree_folding_starts_at_depth_expands_and_bulk_resolves_conflicts() {
+    let case = SyncCase::new_with_rules("+.\n");
+    fs::create_dir_all(case.local.join("Notes")).unwrap();
+    fs::create_dir_all(case.local.join("Projects/iPad")).unwrap();
+    fs::create_dir_all(case.local.join("Projects/Mac")).unwrap();
+    write(&case.local.join("Notes/todo.md"), "init");
+    write(&case.local.join("Projects/iPad/a.rs"), "init-a");
+    write(&case.local.join("Projects/iPad/b.rs"), "init-b");
+    write(&case.local.join("Projects/Mac/c.rs"), "init-c");
+    assert_success(case.sync());
+
+    // Create two conflicts under Projects/iPad and a normal edit under Notes.
+    write(&case.local.join("Notes/todo.md"), "updated-note");
+    write(&case.local.join("Projects/iPad/a.rs"), "local-a");
+    write(&case.remote.join("Projects/iPad/a.rs"), "remote-a");
+    write(&case.local.join("Projects/iPad/b.rs"), "local-b");
+    write(&case.remote.join("Projects/iPad/b.rs"), "remote-b");
+
+    // Start folded at depth 1: Notes/ and Projects/ are collapsed.
+    // 1. Tab jumps to collapsed Projects/ (2 conflicts).
+    // 2. Space expands Projects/ to show collapsed iPad/.
+    // 3. Tab lands on collapsed iPad/.
+    // 4. 'r' bulk-resolves both conflicts under iPad/ to update remote (keep local).
+    // 5. 'y' proceeds and synchronizes everything.
+    let answers: &[(&str, &[u8])] = &[
+        ("▸ Projects/", b"\t"),
+        ("c = keep all conflicts", b" "),
+        ("▸ iPad/", b"\t"),
+        ("iPad/  (2 changes", b"r"),
+        ("y/g = proceed", b"y"),
+    ];
+    let (succeeded, output) = interactive_sync(&case, &["-i", "-d", "1"], answers);
+    assert!(succeeded, "{}", output);
+    assert_eq!(read(&case.remote.join("Notes/todo.md")), "updated-note");
+    assert_eq!(read(&case.remote.join("Projects/iPad/a.rs")), "local-a");
+    assert_eq!(read(&case.remote.join("Projects/iPad/b.rs")), "local-b");
+    assert_in_sync(&case);
+}
+
+#[test]
+fn interactive_depth_zero_shows_full_plan_when_restoring_directory_discards_replacement() {
+    let case = SyncCase::new_with_rules("+.\n");
+    fs::create_dir_all(case.local.join("tree/sub")).unwrap();
+    write(&case.local.join("tree/sub/file.txt"), "initial");
+    assert_success(case.sync());
+
+    // Remote replaces `tree` directory with a file, while local edits `tree/sub/file.txt`.
+    fs::remove_dir_all(case.remote.join("tree")).unwrap();
+    write(&case.remote.join("tree"), "replacement file");
+    write(&case.local.join("tree/sub/file.txt"), "edited");
+
+    // Start folded at depth 0, bulk-resolve to update remote (keeping local's edited file),
+    // accept with 'y', and verify the full revised plan (not folded) is printed before confirming.
+    let answers: &[(&str, &[u8])] = &[
+        ("▸ ./ (", b"r"),
+        ("y/g = proceed", b"y"),
+        ("Do you want to continue?", b"y"),
+    ];
+    let (succeeded, output) = interactive_sync(&case, &["-i", "-d", "0"], answers);
+    assert!(succeeded, "{}", output);
+    let warning = "Keeping directory tree and discarding the file that replaced it";
+    let warning_pos = output.find(warning).expect("discard warning");
+    let confirm_pos = output[warning_pos..]
+        .find("Do you want to continue?")
+        .expect("confirmation prompt after discard warning")
+        + warning_pos;
+    let revised_plan = &output[warning_pos..confirm_pos];
+    assert!(
+        revised_plan.contains("tree/sub/file.txt"),
+        "expected full revised plan between discard warning and confirmation prompt: {}",
+        revised_plan
+    );
+    assert_eq!(read(&case.remote.join("tree/sub/file.txt")), "edited");
+    assert_in_sync(&case);
 }

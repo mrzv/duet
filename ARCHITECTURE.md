@@ -250,7 +250,8 @@ src/actions.rs
 
 src/resolution.rs
   Conflict display, prompts, ancestor restoration on conflict resolution,
-  libc::poll readiness checks, and interactive TUI (including size sorting).
+  libc::poll readiness checks, and interactive TUI (expandable directory tree
+  folding, subtree bulk conflict resolution, and per-directory size sorting).
 
 src/sync/
   Staged synchronization engine, split into focused submodules:
@@ -522,9 +523,13 @@ Conflict handling depends on flags:
 - `--force`: in batch mode, apply non-conflicting actions and skip unresolved
   conflicts (cannot bypass unresolved conflicts during V1 migration or
   reconciliation).
-- `--interactive`: paged terminal UI (`Shift+Up`/`Shift+Down` paging, `s` to
-  toggle filename vs. largest-first size order), using `libc::poll` (with a
-  macOS `select` fallback) so high file descriptors work reliably.
+- `--interactive`: paged, expandable directory-tree terminal UI (`Enter`/`Space`
+  to toggle fold, `Backspace` to jump to parent, `-`/`+`/`=` and `0`–`9`/`e` for
+  fold depth, `-d <N>` for initial fold depth, `Tab`/`Shift+Tab` stopping on
+  collapsed conflict folders, bulk `l`/`r`/`c` subtree resolution, `s` to toggle
+  per-directory filename vs. largest-first aggregate size order, and
+  `Shift+Up`/`Shift+Down` paging), using `libc::poll` (with a macOS `select`
+  fallback) so high file descriptors work reliably.
 - default mode: ask about conflicts sequentially, then confirm before applying.
 - `--yes`: proceed automatically only when there are no unresolved conflicts.
 - `--dry-run`: print actions, run non-mutating local/remote preflight checks,

@@ -139,7 +139,6 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
         if path_is_recover {
             return Err(eyre!("recover is a subcommand, not a profile-file path"));
         }
-        validate_sync_options(&options)?;
         ensure_no_args(pargs)?;
         return Ok(Command::Sync {
             profile: ProfileSource::File(profile_file),
@@ -201,14 +200,11 @@ fn parse(mut pargs: pico_args::Arguments) -> Result<Command> {
                 yes: options.yes,
             }
         }
-        _ => {
-            validate_sync_options(&options)?;
-            Command::Sync {
-                profile: ProfileSource::Named(profile),
-                path: pargs.opt_free_from_os_str(parse_path)?,
-                options,
-            }
-        }
+        _ => Command::Sync {
+            profile: ProfileSource::Named(profile),
+            path: pargs.opt_free_from_os_str(parse_path)?,
+            options,
+        },
     };
     ensure_no_args(pargs)?;
     Ok(command)
@@ -312,13 +308,6 @@ fn extract_depth(pargs: pico_args::Arguments) -> Result<(Option<usize>, pico_arg
         depths.into_iter().next(),
         pico_args::Arguments::from_vec(rest),
     ))
-}
-
-fn validate_sync_options(options: &SyncOptions) -> Result<()> {
-    if options.interactive && options.depth.is_some() {
-        return Err(eyre!("--depth cannot be used with --interactive"));
-    }
-    Ok(())
 }
 
 fn reject_sync_options(options: &SyncOptions) -> Result<()> {
@@ -980,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_depth_for_sync_and_changes_and_rejects_interactive_or_other_commands() {
+    fn parses_depth_for_sync_and_changes_and_rejects_other_commands() {
         let Command::Sync { options, path, .. } = parse_args(&["-n", "-d", "2", "work", "docs"])
         else {
             panic!("expected sync command");
@@ -1022,16 +1011,22 @@ mod tests {
         assert_eq!(statefile, Some(PathBuf::from("state.bin")));
         assert_eq!(depth, Some(2));
 
-        assert!(parse_args_error(&["-id", "2", "work"]).contains("--depth cannot be used"));
-        assert!(parse_args_error(&["-id2", "work"]).contains("--depth cannot be used"));
-        assert!(parse_args_error(&["-i", "--depth=2", "work"]).contains("--depth cannot be used"));
-        assert!(parse_args_error(&["-i", "-d", "2", "work"]).contains("--depth cannot be used"));
-        assert!(parse_args_error(&["--interactive", "--depth", "0", "work"])
-            .contains("--depth cannot be used"));
-        assert!(
-            parse_args_error(&["--profile-file", "p.prf", "-i", "-d", "1"])
-                .contains("--depth cannot be used")
-        );
+        // Interactive mode accepts --depth / -d as initial fold depth in all forms.
+        for (args, expected) in [
+            (&["-id", "2", "work"][..], 2),
+            (&["-id2", "work"], 2),
+            (&["-i", "--depth=2", "work"], 2),
+            (&["-i", "-d", "2", "work"], 2),
+            (&["--interactive", "--depth", "0", "work"], 0),
+            (&["--profile-file", "p.prf", "-i", "-d", "1"], 1),
+        ] {
+            let Command::Sync { options, .. } = parse_args(args) else {
+                panic!("expected sync command for {:?}", args);
+            };
+            assert!(options.interactive, "{:?}", args);
+            assert_eq!(options.depth, Some(expected), "{:?}", args);
+        }
+
         assert!(parse_args_error(&["-d", "1", "-d", "2", "work"])
             .contains("may only be specified once"));
         assert!(parse_args_error(&["-d", "1", "--depth=2", "work"])
@@ -1056,11 +1051,7 @@ mod tests {
                 .contains("may only be specified once")
         );
         assert!(parse_args_error(&["work", "-nd"]).contains("associated value"));
-        assert!(
-            parse_args_error(&["--depth", "-1", "work"]).contains("invalid")
-                || parse_args_error(&["--depth", "-1", "work"]).contains("parse")
-                || !parse_args_error(&["--depth", "-1", "work"]).is_empty()
-        );
+        assert!(parse_args_error(&["--depth", "-1", "work"]).contains("invalid value"));
         assert!(parse_args_error(&["-d", "2", "_info", "work"]).contains("sync options"));
         assert!(parse_args_error(&["--depth=2", "_info", "work"]).contains("sync options"));
         assert!(parse_args_error(&["-d", "2", "_snapshot", "work"]).contains("sync options"));

@@ -3319,10 +3319,11 @@ fn resolve_actions(
         let resolution = if yes && num_conflicts == 0 {
             AllResolution::Proceed
         } else {
-            resolution::resolve_interactive(actions, verbose)?
+            resolution::resolve_interactive(actions, verbose, depth, base)?
         };
         let discards = resolution::keep_directories_of_resolved_entries(actions);
-        resolution::show_actions(&actions, verbose, None, base);
+        let summary_depth = if discards { None } else { depth };
+        resolution::show_actions(&actions, verbose, summary_depth, base);
         if discards && matches!(resolution, AllResolution::Proceed | AllResolution::Force) {
             // The plan that was accepted did not show this yet.
             match resolution::confirm(&console::Term::stdout())? {

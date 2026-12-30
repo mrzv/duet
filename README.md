@@ -20,7 +20,7 @@ FLAGS:
     -v, --verbose       verbose output
     -n, --dry-run       check what sync would do without applying changes
     -d, --depth <N>     summarize changes deeper than N levels below [path]
-                         (0 prints a single total summary line; not valid with -i)
+                         (0 prints a single total summary line; with -i, sets initial fold depth)
         --debug-info    print the versions, protocol, and tuning in use
         --exclude <path>
                          exclude a subtree from this sync; may be repeated
@@ -285,16 +285,28 @@ duet my_profile .
 duet --exclude build --exclude ./private/cache my_profile src
 ```
 
-In `--interactive` mode, press `s` to toggle between filename order and
-largest-first file size order, and `Shift+Up`/`Shift+Down` to move a page at a
-time.
+In `--interactive` mode, changes are organized as an expandable directory tree
+(expanded by default, or initially folded to depth `N` when `-d <N>` /
+`--depth <N>` is passed):
+- Press `Enter` or `Space` to collapse or expand the selected directory, `Backspace`
+  to jump to the parent directory, `-` / `+` (or `=`) to fold shallower / expand
+  deeper a level at a time, `0`–`9` to fold to an exact depth, and `e` to expand
+  everything.
+- Press `Tab` / `Shift+Tab` to jump between conflicts (stopping on collapsed
+  directories that contain conflicts).
+- Press `Left`/`l`, `Right`/`r`, or `c` on a directory row to bulk-resolve or
+  reset all conflicts in that subtree, or expand it to inspect and resolve
+  entries individually (a directory with its own change also appears as
+  `. (directory)` when expanded).
+- Press `s` to toggle between filename order and largest-first aggregate size
+  order within each directory, and `Shift+Up`/`Shift+Down` to move a page at a
+  time.
 
 In non-interactive modes (especially `--dry-run`), pass `-d <N>` / `--depth <N>`
 to roll up displayed changes deeper than `N` levels below `[path]` into summary
 lines showing direction, aggregate file size, change-kind counts, and conflicts
 (`-d 0` prints a single total summary line). `--depth` only summarizes printed
-output — Duet still scans and synchronizes the full selected `[path]` — and
-cannot be combined with `--interactive`.
+output — Duet still scans and synchronizes the full selected `[path]`.
 
 ## Staging Capacity
 
