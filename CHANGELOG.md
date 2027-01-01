@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.10.1 - 2027-01-01
+
+Protocol V6, snapshot V3, and journal V4 are unchanged; `0.10.1` interoperates
+with `0.10.0` peers without upgrading both sides at once.
+
 ### Added
 
 - Added `-d, --depth <N>` to roll up displayed changes deeper than `N` levels below `[path]` into directory summary lines showing direction, total size, change-kind counts, and conflicts (`0` prints a single total summary line; also supported by `_changes`, and sets the initial fold depth in `-i`/`--interactive`).
